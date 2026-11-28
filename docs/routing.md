@@ -484,7 +484,12 @@ response to a HEAD carries content, whatever answered it.
 HEAD as an operation of its own: the GET's, as the router finished it, with no
 response carrying content and every header kept. Range handling is defined for
 GET alone (RFC 9110 §14.2) and a HEAD's `Range` is ignored, so the GET's
-`Range` and `If-Range` and its 206 and 416 are left out. It is opt-in because
+`Range` and `If-Range` and its 206 and 416 are left out. A
+[`map_openapi`](#editing-the-description) edit sees that HEAD. One it leaves
+unchanged is derived again from the components the edits leave, so a `$ref` to
+a response or parameter an edit declares is resolved as one the router
+declared is; one it changes is the application's account of it, left as the
+edit wrote it, content included. It is opt-in because
 a default would add an operation, and an `operationId`, for every `GET` in
 every document. A bare `head` names it after the handler (`get_file` describes
 `head_file`); beside an explicit `operation_id` it is named, `head = "..."`.
