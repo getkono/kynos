@@ -14,7 +14,7 @@ use crate::router::operation::OperationIdCase;
 /// Each `HEAD` a `GET` describes, held until every declared operation is in
 /// `paths`: its key, its `operationId` and the `GET`.
 #[derive(Default)]
-pub(super) struct Heads(Vec<(String, String, Operation)>);
+pub(super) struct Heads(pub(super) Vec<(String, String, Operation)>);
 
 impl Heads {
     /// Holds the `HEAD` `mounted` describes, if any, from `operation`, its

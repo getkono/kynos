@@ -911,11 +911,11 @@ mod mixed_guards {
 /// content to remove.
 mod derived_head {
     use kynos_openapi::{
-        Components, Header, MediaType, Operation, Parameter, Ref, RefOr, Response, Schema,
-        model::schema::types::SchemaType,
+        Components, Header, MediaType, Method, Operation, Parameter, Paths, Ref, RefOr, Response,
+        Schema, model::schema::types::SchemaType,
     };
 
-    use super::super::head::derived_head;
+    use super::super::head::{Heads, derived_head};
 
     fn carrying(description: &str) -> Response {
         Response::with_content(
@@ -1026,6 +1026,36 @@ mod derived_head {
             head.responses.responses.keys().collect::<Vec<_>>(),
             ["200", "304"]
         );
+    }
+
+    /// A `Range` parameter the `GET` references, to a component only an edit
+    /// declares, is left out of the `HEAD` once the edits ran, as one the
+    /// router declared is. `add_parameter` declares every parameter inline,
+    /// so no route reaches this, and it is pinned here.
+    #[test]
+    fn a_derived_heads_range_ref_to_an_edited_in_component_is_left_out() {
+        let string = || Schema::of_type(SchemaType::String);
+        let byte_range = RefOr::Ref(Ref::new("#/components/parameters/ByteRange"));
+        let get = Operation {
+            parameters: vec![byte_range.clone()],
+            ..Operation::default()
+        };
+        let heads = Heads(vec![("/file".to_owned(), "head_file".to_owned(), get)]);
+
+        let mut paths = Paths::default();
+        let mut components = Components::default();
+        let derived = heads.describe(&mut paths, &components, &mut Vec::new());
+        let head = |paths: &Paths| paths.items["/file"].operation(Method::Head).cloned();
+        // Unresolved when it is derived, so kept until the edits declare it.
+        assert_eq!(head(&paths).expect("the HEAD").parameters, [byte_range]);
+
+        components.parameters.insert(
+            "ByteRange".to_owned(),
+            RefOr::Item(Parameter::header("Range", string())),
+        );
+        derived.after_edits(&mut paths, &components);
+
+        assert!(head(&paths).expect("the HEAD").parameters.is_empty());
     }
 }
 
