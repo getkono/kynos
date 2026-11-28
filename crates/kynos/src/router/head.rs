@@ -59,12 +59,11 @@ impl Heads {
         violations: &mut Vec<Violation<RouterError>>,
     ) -> Derived {
         let mut derived = Derived::default();
-        let mut keys: HashSet<String> = HashSet::new();
         for (key, head, get) in self.0 {
             let operation = derived_head(get, &head, components);
             let item: &mut PathItem = paths.items.entry(key.clone()).or_default();
             if item.operation(Method::Head).is_some() {
-                if !keys.contains(&key) {
+                if !derived.paths.contains(&key) {
                     violations.push(error_at(
                         format!("{}/head", path_location(&key)),
                         RouterError::HeadDescribedTwice { path: key },
@@ -73,8 +72,8 @@ impl Heads {
                 continue;
             }
             item.set_operation(Method::Head, operation.clone());
-            keys.insert(key.clone());
-            derived.0.push((key, operation));
+            derived.paths.insert(key.clone());
+            derived.heads.push((key, operation));
         }
         derived
     }
@@ -83,18 +82,29 @@ impl Heads {
 /// Each `HEAD` [`Heads::describe`] added: its path, and the operation as it
 /// was derived.
 #[derive(Default)]
-pub(super) struct Derived(Vec<(String, Operation)>);
+pub(super) struct Derived {
+    heads: Vec<(String, Operation)>,
+    paths: HashSet<String>,
+}
 
 impl Derived {
+    /// Each path a `HEAD` was added at.
+    pub(super) fn paths(&self) -> &HashSet<String> {
+        &self.paths
+    }
+
     /// Derives each added `HEAD` again from the `components` the
-    /// application's edits left, where no edit changed that `HEAD`: a
+    /// application's edits left, where nothing since changed that `HEAD`: a
     /// reference to a response, or a parameter, an edit declared is resolved
     /// as one the router declared is.
     ///
     /// A `HEAD` an edit rewrote, or removed, is the application's own account
     /// of it, and is left as the edit left it.
+    /// [`Placed::file`](super::referred::Placed::file) calls this once it
+    /// filed its headers, so one filed on a component a `HEAD` refers to is
+    /// inlined with it.
     pub(super) fn after_edits(self, paths: &mut Paths, components: &Components) {
-        for (key, derived) in self.0 {
+        for (key, derived) in self.heads {
             let Some(head) = paths
                 .items
                 .get_mut(&key)
@@ -212,15 +222,8 @@ fn without_content(response: &mut RefOr<Response>, components: &Components) {
             else {
                 return;
             };
-            let mut inlined = target.clone();
+            let mut inlined = super::referred::in_place(reference, target);
             inlined.content.clear();
-            if let Some(description) = &reference.description {
-                inlined.description = Some(description.clone());
-            }
-            #[cfg(feature = "openapi32")]
-            if let Some(summary) = &reference.summary {
-                inlined.summary = Some(summary.clone());
-            }
             *response = RefOr::Item(inlined);
         }
     }

@@ -911,11 +911,12 @@ mod mixed_guards {
 /// content to remove.
 mod derived_head {
     use kynos_openapi::{
-        Components, Header, MediaType, Method, Operation, Parameter, Paths, Ref, RefOr, Response,
-        Schema, model::schema::types::SchemaType,
+        Components, Document, Header, Info, MediaType, Method, Operation, Parameter, Ref, RefOr,
+        Response, Schema, SpecVersion, model::schema::types::SchemaType,
     };
 
     use super::super::head::{Heads, derived_head};
+    use super::super::referred::Placed;
 
     fn carrying(description: &str) -> Response {
         Response::with_content(
@@ -1042,20 +1043,24 @@ mod derived_head {
         };
         let heads = Heads(vec![("/file".to_owned(), "head_file".to_owned(), get)]);
 
-        let mut paths = Paths::default();
-        let mut components = Components::default();
-        let derived = heads.describe(&mut paths, &components, &mut Vec::new());
-        let head = |paths: &Paths| paths.items["/file"].operation(Method::Head).cloned();
+        let mut document = Document::new(SpecVersion::V3_1, Info::new("Test", "1"));
+        let derived = heads.describe(&mut document.paths, &document.components, &mut Vec::new());
+        let head = |document: &Document| {
+            document.paths.items["/file"]
+                .operation(Method::Head)
+                .cloned()
+                .expect("the HEAD")
+        };
         // Unresolved when it is derived, so kept until the edits declare it.
-        assert_eq!(head(&paths).expect("the HEAD").parameters, [byte_range]);
+        assert_eq!(head(&document).parameters, [byte_range]);
 
-        components.parameters.insert(
+        document.components.parameters.insert(
             "ByteRange".to_owned(),
             RefOr::Item(Parameter::header("Range", string())),
         );
-        derived.after_edits(&mut paths, &components);
+        Placed::default().file(&mut document, derived);
 
-        assert!(head(&paths).expect("the HEAD").parameters.is_empty());
+        assert!(head(&document).parameters.is_empty());
     }
 }
 
