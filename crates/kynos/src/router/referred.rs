@@ -41,13 +41,18 @@ impl Placed {
     }
 
     /// Files each held header on the response component its `$ref` names,
-    /// then has `derived` derive its `HEAD`s again from the components the
-    /// edits left, so a `HEAD` refers to a component, a header filed on it
-    /// included, while it is counted, and is inlined without its content
-    /// after ([`Derived::after_edits`]).
+    /// then derives each `HEAD` in `derived` the edits left unchanged again
+    /// from the components they left, so a `HEAD` refers to a component, a
+    /// header filed on it included, while it is counted, and is inlined
+    /// without its content after.
+    ///
+    /// Which `HEAD`s an edit changed is read first
+    /// ([`Derived::after_edits`]): filing changes a `HEAD` too, where it
+    /// copies a reference, and that `HEAD` is still derived again.
     pub(super) fn file(self, document: &mut Document, derived: Derived) {
-        self.file_headers(document, derived.paths());
-        derived.after_edits(&mut document.paths, &document.components);
+        let unedited = derived.after_edits(&document.paths);
+        self.file_headers(document, unedited.paths());
+        unedited.derive_again(&mut document.paths, &document.components);
     }
 
     /// Files each held header on the response component its `$ref` names.

@@ -88,31 +88,58 @@ pub(super) struct Derived {
 }
 
 impl Derived {
-    /// Each path a `HEAD` was added at.
+    /// Each added `HEAD` the application's edits, which have just run in
+    /// `paths`, left as it was derived.
+    ///
+    /// A `HEAD` an edit rewrote, or removed, is the application's own account
+    /// of it, and is left as the edit left it. Read before anything the
+    /// router does after the edits, so a copy
+    /// [`Placed::file`](super::referred::Placed::file) writes in place of a
+    /// `HEAD`'s `$ref` is not taken for an edit.
+    pub(super) fn after_edits(self, paths: &Paths) -> Unedited {
+        let heads = self
+            .heads
+            .into_iter()
+            .filter(|(key, derived)| {
+                paths
+                    .items
+                    .get(key)
+                    .and_then(|item| item.operation(Method::Head))
+                    == Some(derived)
+            })
+            .map(|(key, _)| key)
+            .collect();
+        Unedited {
+            heads,
+            paths: self.paths,
+        }
+    }
+}
+
+/// The paths of each `HEAD` [`Heads::describe`] added, and of those the
+/// application's edits left unchanged, from [`Derived::after_edits`].
+pub(super) struct Unedited {
+    heads: Vec<String>,
+    paths: HashSet<String>,
+}
+
+impl Unedited {
+    /// Each path a `HEAD` was added at, an edited one's included.
     pub(super) fn paths(&self) -> &HashSet<String> {
         &self.paths
     }
 
-    /// Derives each added `HEAD` again from the `components` the
-    /// application's edits left, where nothing since changed that `HEAD`: a
-    /// reference to a response, or a parameter, an edit declared is resolved
-    /// as one the router declared is.
-    ///
-    /// A `HEAD` an edit rewrote, or removed, is the application's own account
-    /// of it, and is left as the edit left it.
-    /// [`Placed::file`](super::referred::Placed::file) calls this once it
-    /// filed its headers, so one filed on a component a `HEAD` refers to is
-    /// inlined with it.
-    pub(super) fn after_edits(self, paths: &mut Paths, components: &Components) {
-        for (key, derived) in self.heads {
-            let Some(head) = paths
+    /// Derives each unedited `HEAD` again from the `components` the edits
+    /// left: a reference to a response, or a parameter, an edit declared is
+    /// resolved as one the router declared is, and one a header was filed on
+    /// is inlined with that header.
+    pub(super) fn derive_again(self, paths: &mut Paths, components: &Components) {
+        for key in self.heads {
+            if let Some(head) = paths
                 .items
                 .get_mut(&key)
                 .and_then(|item| item.operation_mut(Method::Head))
-            else {
-                continue;
-            };
-            if *head == derived {
+            {
                 without_ranges_or_content(head, components);
             }
         }
