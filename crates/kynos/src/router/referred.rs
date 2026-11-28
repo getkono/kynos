@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use kynos_openapi::{Document, Header, Map, Method, Ref, RefOr, Response};
 use serde_json::Value;
 
+use super::head::Derived;
 use super::operation::{OperationCx, Referred};
 
 /// Where a response component's `$ref` points, before its name.
@@ -39,6 +40,21 @@ impl Placed {
         operation
     }
 
+    /// Files each held header on the response component its `$ref` names,
+    /// then derives each `HEAD` in `derived` the edits left unchanged again
+    /// from the components they left, so a `HEAD` refers to a component, a
+    /// header filed on it included, while it is counted, and is inlined
+    /// without its content after.
+    ///
+    /// Which `HEAD`s an edit changed is read first
+    /// ([`Derived::after_edits`]): filing changes a `HEAD` too, where it
+    /// copies a reference, and that `HEAD` is still derived again.
+    pub(super) fn file(self, document: &mut Document, derived: Derived) {
+        let unedited = derived.after_edits(&document.paths);
+        self.file_headers(document, unedited.paths());
+        unedited.derive_again(&mut document.paths, &document.components);
+    }
+
     /// Files each held header on the response component its `$ref` names.
     ///
     /// A header every reference to the component carries alike is declared
@@ -57,7 +73,7 @@ impl Placed {
     /// The `HEAD` the `GET` at each path in `heads` describes holds what that
     /// `GET` placed: it is the `GET`, served by the same chain, so it refers
     /// where the `GET` does.
-    pub(super) fn file(self, document: &mut Document, heads: &HashSet<String>) {
+    fn file_headers(self, document: &mut Document, heads: &HashSet<String>) {
         let derived = self
             .0
             .iter()

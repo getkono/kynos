@@ -1617,7 +1617,9 @@ fn a_ref_an_uncovered_operation_shares_is_copied_where_the_header_rides() {
 
 /// The `HEAD` a covered `GET` describes refers where the `GET` does under the
 /// same chain, so it counts as a covered reference rather than as one that
-/// keeps the header off the component.
+/// keeps the header off the component. The `GET` still refers; the `HEAD`
+/// is then derived again from the filed component, so it declares that
+/// header and none of the component's content.
 #[test]
 fn a_head_a_covered_get_describes_is_a_covered_reference() {
     let document = Router::<()>::new()
@@ -1628,13 +1630,26 @@ fn a_head_a_covered_get_describes_is_a_covered_reference() {
         .expect("a describable router");
 
     assert_eq!(unavailable_headers(&document), vec!["X-Stamp".to_owned()]);
-    for method in [kynos::openapi::Method::Get, kynos::openapi::Method::Head] {
-        assert_eq!(
-            written(&document, "/referencing-head", method, "503"),
-            unavailable(),
-            "{method:?} still refers"
-        );
-    }
+    assert_eq!(
+        written(
+            &document,
+            "/referencing-head",
+            kynos::openapi::Method::Get,
+            "503"
+        ),
+        unavailable(),
+        "the GET still refers"
+    );
+    let kynos::openapi::RefOr::Item(head) = written(
+        &document,
+        "/referencing-head",
+        kynos::openapi::Method::Head,
+        "503",
+    ) else {
+        panic!("the HEAD's reference to a component with content is inlined");
+    };
+    assert!(head.content.is_empty(), "{head:?}");
+    assert_eq!(head.headers.keys().collect::<Vec<_>>(), vec!["X-Stamp"]);
 }
 
 /// The copy written in place of a covered `HEAD`'s reference is its `GET`'s
@@ -1672,6 +1687,87 @@ fn a_heads_copy_of_a_ref_carries_no_content() {
         head, expected,
         "the `HEAD` copy is its `GET`'s, less content"
     );
+}
+
+/// An extractor declaring its 200 as a `$ref` to `Report`, a component only
+/// an edit adds, whose content a `Problems` placement does not reach.
+struct Reporting;
+
+impl kynos::extract::describe::Describe for Reporting {
+    fn describe(operation: &mut kynos::router::operation::OperationCx<'_>) {
+        operation.add_responses(&kynos::openapi::Responses::new().with_pattern(
+            kynos::openapi::StatusPattern::Code(200),
+            kynos::openapi::RefOr::Ref(kynos::openapi::Ref::response("Report")),
+        ));
+    }
+}
+
+impl<C: Sync> kynos::extract::FromRequestParts<C> for Reporting {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut kynos::http::Parts,
+        context: &C,
+    ) -> Result<Self, Self::Rejection> {
+        let _ = (parts, context);
+        Ok(Self)
+    }
+}
+
+/// `referencing_head`, whose `GET` also declares `Reporting`'s 200.
+#[kynos::get("/reporting-head", head)]
+async fn reporting_head(checked: Referencing, report: Reporting) -> NoContent {
+    let _ = (checked, report);
+    NoContent
+}
+
+/// Filing a header by copying a covered `HEAD`'s reference is not an edit
+/// of that `HEAD`: its other `$ref`, to a component an edit adds with
+/// content no placement reaches, is still inlined without that content.
+#[test]
+fn a_heads_ref_beside_a_copied_one_is_inlined_without_content() {
+    let document = Router::<()>::new()
+        .mount(kynos::routes![referencing])
+        .group(
+            Group::<()>::new("/backed-off")
+                .intercept(BackingOff)
+                .mount(kynos::routes![reporting_head]),
+        )
+        .map_openapi(|document| {
+            declaring_unavailable(unavailable_problem())(document);
+            document.components.responses.insert(
+                "Report".to_owned(),
+                kynos::openapi::RefOr::Item(kynos::openapi::Response::with_content(
+                    "the report",
+                    "application/json",
+                    kynos::openapi::MediaType::new(kynos::openapi::Schema::Bool(true)),
+                )),
+            );
+        })
+        .openapi()
+        .expect("a describable router");
+
+    let path = "/backed-off/reporting-head";
+    assert_eq!(
+        written(&document, path, kynos::openapi::Method::Get, "200"),
+        kynos::openapi::RefOr::Ref(kynos::openapi::Ref::response("Report")),
+        "the GET still refers"
+    );
+    let inlined = |status| {
+        let kynos::openapi::RefOr::Item(response) =
+            written(&document, path, kynos::openapi::Method::Head, status)
+        else {
+            panic!("the HEAD's {status} is inlined");
+        };
+        assert!(response.content.is_empty(), "{response:?}");
+        response
+    };
+    assert_eq!(
+        inlined("503").headers.keys().collect::<Vec<_>>(),
+        vec!["X-Backoff"],
+        "the copy filing wrote"
+    );
+    assert_eq!(inlined("200").description.as_deref(), Some("the report"));
 }
 
 /// Where every reference is covered but one operation's header differs from
@@ -4351,6 +4447,91 @@ fn a_route_attributes_head_describes_what_the_builders_does() {
             .clone()
     };
     assert_eq!(head(&attributed), head(&built));
+}
+
+/// `referencing`, describing the HEAD it answers; its 503 is the `$ref`
+/// `Referencing` declares, to a component only an edit adds.
+#[kynos::get("/referencing/described-head", head)]
+async fn referencing_described_head(checked: Referencing) -> NoContent {
+    let _ = checked;
+    NoContent
+}
+
+/// The described HEAD's 503 at `/referencing/described-head`, if any.
+fn described_head_503(
+    document: &Document,
+) -> Option<kynos::openapi::RefOr<kynos::openapi::Response>> {
+    document.paths.items["/referencing/described-head"]
+        .operation(kynos::openapi::Method::Head)
+        .map(|head| head.responses.responses["503"].clone())
+}
+
+/// A described HEAD's `$ref` to a component an edit adds with content is
+/// inlined without that content, as one to a component the router declared
+/// is, while the GET keeps its `$ref`: the HEAD sends no body (RFC 9110
+/// section 9.3.2) whichever declared the component.
+#[test]
+fn a_described_heads_ref_to_an_edited_in_component_is_inlined_without_content() {
+    let document = Router::<()>::new()
+        .mount(kynos::routes![referencing_described_head])
+        .map_openapi(declaring_unavailable(unavailable_problem()))
+        .openapi()
+        .expect("a describable router");
+
+    let get = &document.paths.items["/referencing/described-head"]
+        .operation(kynos::openapi::Method::Get)
+        .expect("the GET")
+        .responses
+        .responses["503"];
+    assert_eq!(get, &unavailable());
+
+    let Some(kynos::openapi::RefOr::Item(head)) = described_head_503(&document) else {
+        panic!("the HEAD's 503 is inlined");
+    };
+    assert!(head.content.is_empty(), "{head:?}");
+    assert_eq!(head.description.as_deref(), Some(UNAVAILABLE_DESCRIPTION));
+}
+
+/// A described HEAD an edit rewrote is the application's account of it, so
+/// its `$ref` stays as the edit left it; one an edit removed is not derived
+/// back, and stays refused as the removal of an operation the router serves.
+#[test]
+fn a_described_head_an_edit_rewrote_or_removed_is_left_as_edited() {
+    let rewritten = Router::<()>::new()
+        .mount(kynos::routes![referencing_described_head])
+        .map_openapi(|document| {
+            declaring_unavailable(unavailable_problem())(document);
+            let head = document
+                .paths
+                .items
+                .get_mut("/referencing/described-head")
+                .and_then(|item| item.operation_mut(kynos::openapi::Method::Head))
+                .expect("the described HEAD");
+            head.summary = Some("Whether the report is available.".to_owned());
+        })
+        .openapi()
+        .expect("a describable router");
+    assert_eq!(described_head_503(&rewritten), Some(unavailable()));
+
+    let removed = Router::<()>::new()
+        .mount(kynos::routes![referencing_described_head])
+        .map_openapi(|document| {
+            declaring_unavailable(unavailable_problem())(document);
+            let item = document
+                .paths
+                .items
+                .get_mut("/referencing/described-head")
+                .expect("the path");
+            assert!(item.head.take().is_some(), "the described HEAD");
+        });
+    let located = violations_like(&removed, |error| {
+        matches!(
+            error,
+            RouterError::MappedOperation { method: kynos::openapi::Method::Head, path }
+                if path == "/referencing/described-head"
+        )
+    });
+    assert_eq!(located, ["#/paths/~1referencing~1described-head/head"]);
 }
 
 /// The router's violations of `error`'s kind, by location.

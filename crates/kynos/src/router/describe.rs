@@ -330,7 +330,7 @@ impl<C, P: PanicPolicy, I, S> Router<C, P, I, S> {
         // Before the version is chosen and the document validated, so both
         // read what the application publishes.
         super::map::apply(&self.document_edits, &mut document, &mut violations);
-        referred.file(&mut document, &derived);
+        referred.file(&mut document, derived);
 
         // From what the document uses, never from a (unified) cargo feature.
         let mut document = lowest_expressing(&document)?;
