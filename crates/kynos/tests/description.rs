@@ -1689,6 +1689,87 @@ fn a_heads_copy_of_a_ref_carries_no_content() {
     );
 }
 
+/// An extractor declaring its 200 as a `$ref` to `Report`, a component only
+/// an edit adds, whose content a `Problems` placement does not reach.
+struct Reporting;
+
+impl kynos::extract::describe::Describe for Reporting {
+    fn describe(operation: &mut kynos::router::operation::OperationCx<'_>) {
+        operation.add_responses(&kynos::openapi::Responses::new().with_pattern(
+            kynos::openapi::StatusPattern::Code(200),
+            kynos::openapi::RefOr::Ref(kynos::openapi::Ref::response("Report")),
+        ));
+    }
+}
+
+impl<C: Sync> kynos::extract::FromRequestParts<C> for Reporting {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut kynos::http::Parts,
+        context: &C,
+    ) -> Result<Self, Self::Rejection> {
+        let _ = (parts, context);
+        Ok(Self)
+    }
+}
+
+/// `referencing_head`, whose `GET` also declares `Reporting`'s 200.
+#[kynos::get("/reporting-head", head)]
+async fn reporting_head(checked: Referencing, report: Reporting) -> NoContent {
+    let _ = (checked, report);
+    NoContent
+}
+
+/// Filing a header by copying a covered `HEAD`'s reference is not an edit
+/// of that `HEAD`: its other `$ref`, to a component an edit adds with
+/// content no placement reaches, is still inlined without that content.
+#[test]
+fn a_heads_ref_beside_a_copied_one_is_inlined_without_content() {
+    let document = Router::<()>::new()
+        .mount(kynos::routes![referencing])
+        .group(
+            Group::<()>::new("/backed-off")
+                .intercept(BackingOff)
+                .mount(kynos::routes![reporting_head]),
+        )
+        .map_openapi(|document| {
+            declaring_unavailable(unavailable_problem())(document);
+            document.components.responses.insert(
+                "Report".to_owned(),
+                kynos::openapi::RefOr::Item(kynos::openapi::Response::with_content(
+                    "the report",
+                    "application/json",
+                    kynos::openapi::MediaType::new(kynos::openapi::Schema::Bool(true)),
+                )),
+            );
+        })
+        .openapi()
+        .expect("a describable router");
+
+    let path = "/backed-off/reporting-head";
+    assert_eq!(
+        written(&document, path, kynos::openapi::Method::Get, "200"),
+        kynos::openapi::RefOr::Ref(kynos::openapi::Ref::response("Report")),
+        "the GET still refers"
+    );
+    let inlined = |status| {
+        let kynos::openapi::RefOr::Item(response) =
+            written(&document, path, kynos::openapi::Method::Head, status)
+        else {
+            panic!("the HEAD's {status} is inlined");
+        };
+        assert!(response.content.is_empty(), "{response:?}");
+        response
+    };
+    assert_eq!(
+        inlined("503").headers.keys().collect::<Vec<_>>(),
+        vec!["X-Backoff"],
+        "the copy filing wrote"
+    );
+    assert_eq!(inlined("200").description.as_deref(), Some("the report"));
+}
+
 /// Where every reference is covered but one operation's header differs from
 /// another's under the same name, filing either on the component describes
 /// the other operation wrongly, so the component stays bare and each
