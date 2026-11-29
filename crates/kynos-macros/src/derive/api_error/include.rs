@@ -5,8 +5,9 @@
 //! The `From` is generic over that source, so it overlaps any other `From`
 //! whose source could convert into the shared enum. Two `include`s always
 //! overlap, and an `include` beside a `from` holding its type always does,
-//! so both are refused here by name; whether a `From` of another type
-//! overlaps is the trait solver's to say, at the enum.
+//! so both are refused here by name; whether a `From` of another type, or
+//! what a `subset_of` or `variant_of` generates, overlaps is the trait
+//! solver's to say, at the enum.
 
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::quote;

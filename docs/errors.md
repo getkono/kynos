@@ -430,9 +430,20 @@ overlap on an error converting into both; a `from` on the variant, on its
 transparent enum, or on another variant holding the same type, and
 `thiserror`'s `#[from]` on its field, are refused by name. A `From` of another
 type beside it — a sibling's `#[from]`, or one written by hand — is the trait
-solver's to accept, which it does wherever that type or the shared enum is the
-crate's own, and otherwise refuses with E0119, since the type's crate could
-make it convert later.
+solver's to accept, which it does where that type does not convert into the
+shared enum and no other crate could make it: where the type is the crate's
+own, or the shared enum is and no `include` nested in it, at any depth, holds a
+foreign type. Otherwise it refuses the enum with E0119.
+
+A shared enum may include another, and either may hold a foreign type: `?`
+carries in what converts into the innermost. A `subset_of` the shared enum
+converts in through it, and an enum with an `include` may be narrowed by
+`subset_of` or have the marked variant taken by `variant_of`. Two generated
+conversions overlap the generic `From`, and are E0119 as well: a `subset_of`
+listing both the shared enum and the enum including it, where naming the shared
+enum alone reaches both, and, beside the `include`, a `variant_of` taking a
+variant of the shared enum, or of an enum that converts into it or that another
+crate could make convert, since the value it would take converts whole.
 
 **An operation that cannot fail every way names a subset.** A rejection
 type's statuses are declared on every operation returning it, so a `HEAD`

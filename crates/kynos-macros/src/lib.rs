@@ -982,8 +982,11 @@ pub fn name_instantiation(item: TokenStream) -> TokenStream {
 /// shared enum, since two such `From`s overlap; `from` beside it, on it or on
 /// its transparent enum, and `thiserror`'s `#[from]` on its field are refused,
 /// as is a `from` variant holding the same type. A `From` of another type
-/// beside it compiles wherever the trait solver can tell that type does not
-/// convert into the shared enum: always where either is the crate's own.
+/// beside it compiles where that type does not convert into the shared enum
+/// and no other crate could make it: where the type is the crate's own, or the
+/// shared enum is and no `include` nested in it holds a foreign type. A
+/// `subset_of` listing the shared enum beside the enum including it, and a
+/// `variant_of` the shared enum beside its `include`, overlap it too.
 ///
 /// A status's description joins the `title` of every variant answering with
 /// it, in declaration order. An enum writes its own with `describe`, which

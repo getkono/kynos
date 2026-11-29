@@ -8074,6 +8074,176 @@ fn include_builds_a_variant_from_every_error_converting_into_the_shared_enum() {
     );
 }
 
+/// A shared enum that includes another.
+#[derive(Debug, thiserror::Error, ApiError)]
+enum EdgeError {
+    #[error("the gateway timed out")]
+    #[problem(status = 504)]
+    TimedOut,
+
+    #[error(transparent)]
+    #[problem(include)]
+    Server(ServerError),
+}
+
+/// `include` of a shared enum that includes another, beside a `#[from]` and a
+/// `variant_of`.
+#[derive(Debug, thiserror::Error, ApiError)]
+enum IncludesNested {
+    #[error(transparent)]
+    Lookup(#[from] LookupError),
+
+    #[error("the chunk was written concurrently")]
+    #[problem(variant_of = ChunkRejection::Conflict)]
+    Conflict,
+
+    #[error(transparent)]
+    #[problem(include)]
+    Gateway(EdgeError),
+}
+
+/// A subset of the shared enum `IncludesNested` includes.
+#[derive(Debug, ApiError)]
+#[problem(subset_of = EdgeError)]
+enum SharedSubset {
+    TimedOut,
+}
+
+/// A subset keeping the variant `include` marks.
+#[derive(Debug, ApiError)]
+#[problem(subset_of = IncludesNested)]
+enum IncludedSubset {
+    Gateway(EdgeError),
+}
+
+/// Beside `include`, another enum's variant taken from the marked variant.
+#[derive(Debug, thiserror::Error, ApiError)]
+enum TakesIncluded {
+    #[error("the gateway's answer is stale")]
+    #[problem(status = 410)]
+    Stale,
+
+    #[error("the gateway failed")]
+    #[problem(variant_of = IncludesNested::Gateway)]
+    Gateway(EdgeError),
+}
+
+/// `include` of a foreign type, beside a local type's `From`.
+#[derive(Debug, thiserror::Error, ApiError)]
+enum IncludesForeign {
+    #[error(transparent)]
+    Lookup(#[from] LookupError),
+
+    #[error(transparent)]
+    #[problem(include)]
+    Auth(kynos::error::rejection::AuthRejection),
+}
+
+/// `include` of a shared enum whose own holds a foreign type, beside a local
+/// type's `From`.
+#[derive(Debug, thiserror::Error, ApiError)]
+enum IncludesNestedForeign {
+    #[error("the store failed")]
+    #[problem(status = 500)]
+    Store,
+
+    #[error(transparent)]
+    #[problem(include)]
+    Shared(IncludesForeign),
+}
+
+impl From<StoreFailure> for IncludesNestedForeign {
+    fn from(_: StoreFailure) -> Self {
+        Self::Store
+    }
+}
+
+/// `include` of the crate's own shared enum, beside a foreign type's `From`.
+#[derive(Debug, thiserror::Error, ApiError)]
+enum IncludesBesideForeign {
+    #[error("the upload broke off")]
+    #[problem(status = 400)]
+    Io(#[from] std::io::Error),
+
+    #[error(transparent)]
+    #[problem(include)]
+    Server(ServerError),
+}
+
+/// `?` carries an error through each `include` nested in a shared enum, a
+/// subset of that enum among them, whether the innermost holds a type of the
+/// crate's own or a foreign one; every status on the way is declared once.
+#[test]
+fn include_composes_with_a_nested_include_a_foreign_type_a_subset_and_a_variant_of() {
+    use kynos::{
+        error::{problem::IntoProblem, rejection::AuthRejection},
+        response::ShortCircuit,
+    };
+
+    fn carry<S, E: From<S>>(source: S) -> Result<(), E> {
+        Err(source)?;
+        Ok(())
+    }
+
+    assert!(matches!(
+        carry(StoreFailure { outage: true }),
+        Err(IncludesNested::Gateway(EdgeError::Server(
+            ServerError::Unavailable
+        )))
+    ));
+    assert!(matches!(
+        carry(SharedSubset::TimedOut),
+        Err(IncludesNested::Gateway(EdgeError::TimedOut))
+    ));
+    assert!(matches!(
+        carry(IncludedSubset::Gateway(EdgeError::TimedOut)),
+        Err(IncludesNested::Gateway(EdgeError::TimedOut))
+    ));
+    assert!(matches!(
+        carry(LookupError::UserUnknown),
+        Err(IncludesNested::Lookup(LookupError::UserUnknown))
+    ));
+    assert!(matches!(
+        IncludesNested::try_from(ChunkRejection::Conflict),
+        Ok(IncludesNested::Conflict)
+    ));
+    assert!(matches!(
+        TakesIncluded::try_from(IncludesNested::from(EdgeError::TimedOut)),
+        Ok(TakesIncluded::Gateway(EdgeError::TimedOut))
+    ));
+
+    assert_eq!(IncludesNested::STATUSES, [404, 409, 504, 500, 503]);
+    assert_eq!(IncludedSubset::STATUSES, EdgeError::STATUSES);
+    assert_eq!(TakesIncluded::STATUSES, [410, 504, 500, 503]);
+    assert_eq!(
+        IncludedSubset::Gateway(EdgeError::TimedOut).into_problem(),
+        EdgeError::TimedOut.into_problem()
+    );
+
+    assert!(matches!(
+        carry(AuthRejection::forbidden()),
+        Err(IncludesForeign::Auth(AuthRejection::Forbidden { .. }))
+    ));
+    assert!(matches!(
+        carry(AuthRejection::forbidden()),
+        Err(IncludesNestedForeign::Shared(IncludesForeign::Auth(
+            AuthRejection::Forbidden { .. }
+        )))
+    ));
+    assert!(matches!(
+        carry(StoreFailure { outage: true }),
+        Err(IncludesNestedForeign::Store)
+    ));
+    assert!(matches!(
+        carry(StoreFailure { outage: true }),
+        Err(IncludesBesideForeign::Server(ServerError::Unavailable))
+    ));
+    assert!(matches!(
+        carry(std::io::Error::other("reset")),
+        Err(IncludesBesideForeign::Io(_))
+    ));
+}
+
 /// The wider enum `subset_of` cases narrow: an extension member, a status two
 /// variants share, a header group on one of two variants sharing a status,
 /// and a transparent variant whose 404 joins one of its own.
