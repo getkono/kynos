@@ -172,7 +172,7 @@ author knows, so the author declares it:
 the interceptor is described is still reached. `Success` is filed on the spot,
 as it always was, so a default interceptor's document is unchanged. None of the
 three mints a response, and a header the response already declares under that
-name keeps its entry. A Kynos refusal is no `$ref` here: it is described in
+name, in any case, keeps its entry. A Kynos refusal is no `$ref` here: it is described in
 place, and only the finished document shares it under `components/responses`,
 under a separate entry for operations declaring it with different headers.
 

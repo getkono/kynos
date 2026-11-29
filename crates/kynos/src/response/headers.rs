@@ -120,6 +120,15 @@ pub(crate) fn declare_on_each(
     }
 }
 
+/// Whether `response` declares a header under `name`, in any case (RFC 9110
+/// section 5.1).
+pub(crate) fn declares(response: &kynos_openapi::Response, name: &str) -> bool {
+    response
+        .headers
+        .keys()
+        .any(|held| held.eq_ignore_ascii_case(name))
+}
+
 /// A header whose value is described as `text/plain` constrained by
 /// `schema`, as OpenAPI 3.2's Appendix D describes one.
 pub(crate) fn text_header(schema: kynos_openapi::Schema) -> Header {
