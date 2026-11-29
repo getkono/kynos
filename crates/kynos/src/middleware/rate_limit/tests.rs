@@ -780,16 +780,21 @@ struct Unavailable;
 impl RateLimitStore for PartlyDown {
     type Error = Unavailable;
 
-    async fn read(&self, key: &str) -> Result<u64, Self::Error> {
-        if key.contains("|unreachable|") {
+    fn read(&self, key: &str) -> impl Future<Output = Result<u64, Self::Error>> {
+        std::future::ready(if key.contains("|unreachable|") {
             Err(Unavailable)
         } else {
             Ok(1)
-        }
+        })
     }
 
-    async fn increment(&self, _: &str, by: u64, _: Duration) -> Result<u64, Self::Error> {
-        Ok(1 + by)
+    fn increment(
+        &self,
+        _: &str,
+        by: u64,
+        _: Duration,
+    ) -> impl Future<Output = Result<u64, Self::Error>> {
+        std::future::ready(Ok(1 + by))
     }
 }
 
@@ -860,16 +865,21 @@ struct Counting(std::sync::Mutex<std::collections::HashMap<String, u64>>);
 impl RateLimitStore for Counting {
     type Error = Unavailable;
 
-    async fn read(&self, key: &str) -> Result<u64, Self::Error> {
+    fn read(&self, key: &str) -> impl Future<Output = Result<u64, Self::Error>> {
         let counters = self.0.lock().expect("no test panics while holding this");
-        Ok(counters.get(key).copied().unwrap_or(0))
+        std::future::ready(Ok(counters.get(key).copied().unwrap_or(0)))
     }
 
-    async fn increment(&self, key: &str, by: u64, _: Duration) -> Result<u64, Self::Error> {
+    fn increment(
+        &self,
+        key: &str,
+        by: u64,
+        _: Duration,
+    ) -> impl Future<Output = Result<u64, Self::Error>> {
         let mut counters = self.0.lock().expect("no test panics while holding this");
         let counter = counters.entry(key.to_owned()).or_insert(0);
         *counter += by;
-        Ok(*counter)
+        std::future::ready(Ok(*counter))
     }
 }
 
@@ -1131,13 +1141,15 @@ struct NoTokens;
 impl Authenticator<Bearer, Accounts> for NoTokens {
     type Error = crate::error::rejection::AuthRejection;
 
-    async fn authenticate(
+    fn authenticate(
         &self,
         _: Presented<BearerToken>,
         _: Head<'_>,
         _: &Accounts,
-    ) -> Result<String, Self::Error> {
-        Err(crate::error::rejection::AuthRejection::unauthenticated())
+    ) -> impl Future<Output = Result<String, Self::Error>> {
+        std::future::ready(Err(
+            crate::error::rejection::AuthRejection::unauthenticated(),
+        ))
     }
 }
 

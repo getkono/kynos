@@ -576,15 +576,24 @@ mod a_wrapper_declares_the_body_it_forwards {
     /// knowing nothing.
     #[test]
     fn a_body_declaring_two_representations_leaves_the_wrapper_empty() {
-        assert!(representations::<Created<TwoRepresentations>>(201).is_empty());
+        assert_eq!(
+            representations::<Created<TwoRepresentations>>(201),
+            [] as [String; 0]
+        );
     }
 
     /// A 4xx or 5xx goes out under its own status, so a representation
     /// declared there is not one the wrapper's status ever sends.
     #[test]
     fn a_sole_error_is_not_carried_onto_the_wrappers_status() {
-        assert!(representations::<Created<OnlyAnError>>(201).is_empty());
-        assert!(representations::<Accepted<OnlyAnError>>(202).is_empty());
+        assert_eq!(
+            representations::<Created<OnlyAnError>>(201),
+            [] as [String; 0]
+        );
+        assert_eq!(
+            representations::<Accepted<OnlyAnError>>(202),
+            [] as [String; 0]
+        );
     }
 
     /// For the same reason an error is not a second response the wrapper's
@@ -606,8 +615,14 @@ mod a_wrapper_declares_the_body_it_forwards {
     /// tree -- so this is what says the fallback stays out of their way.
     #[test]
     fn a_body_with_no_representation_leaves_the_wrapper_empty() {
-        assert!(representations::<Created<NoRepresentationAtAll>>(201).is_empty());
-        assert!(representations::<Created<NothingDeclared>>(201).is_empty());
+        assert_eq!(
+            representations::<Created<NoRepresentationAtAll>>(201),
+            [] as [String; 0]
+        );
+        assert_eq!(
+            representations::<Created<NothingDeclared>>(201),
+            [] as [String; 0]
+        );
     }
 
     /// A `default` is the body's response for every status it did not name, so
@@ -626,7 +641,10 @@ mod a_wrapper_declares_the_body_it_forwards {
     /// representation the wrapper cannot read is one it cannot promise.
     #[test]
     fn a_sole_reference_leaves_the_wrapper_empty() {
-        assert!(representations::<Created<OnlyAReference>>(201).is_empty());
+        assert_eq!(
+            representations::<Created<OnlyAReference>>(201),
+            [] as [String; 0]
+        );
     }
 
     /// A representation is the wrapper's to declare only where every value it

@@ -188,6 +188,10 @@ impl Scope for Grant {
 impl<C: Sync, P: Scope> Authenticator<Bearer<Caller, P>, C> for Tokens {
     type Error = AuthRejection;
 
+    #[allow(
+        clippy::unused_async_trait_impl,
+        reason = "`?` refuses early, which `async fn` states plainly"
+    )]
     async fn authenticate(
         &self,
         presented: Presented<BearerToken>,
@@ -226,17 +230,17 @@ impl<C: Sync> Authorizer<Bearer<Caller, Grant>, C, Grant> for Tokens {
     /// refuses one caller with each. `assert_conformance` checks both bodies
     /// against that one entry, so a declaration narrowed to either alone fails
     /// against the other.
-    async fn authorize(
+    fn authorize(
         &self,
         credential: &Caller,
         _: &[Grant],
         _: &C,
-    ) -> Result<(), AuthRejection> {
-        match credential.subject.as_str() {
+    ) -> impl Future<Output = Result<(), AuthRejection>> {
+        std::future::ready(match credential.subject.as_str() {
             "user-unscoped" => Err(AuthRejection::forbidden_as(INSUFFICIENT_SCOPE)),
             "user-denied" => Err(AuthRejection::forbidden()),
             _ => Ok(()),
-        }
+        })
     }
 }
 
@@ -271,32 +275,33 @@ struct Keys;
 impl<C: Sync> Authenticator<ServiceKey, C> for Keys {
     type Error = AuthRejection;
 
-    async fn authenticate(
+    fn authenticate(
         &self,
         presented: Presented<ApiKey>,
         _: Head<'_>,
         _: &C,
-    ) -> Result<Caller, AuthRejection> {
-        let presented = presented.require()?;
-        // Constant time, because this is a shared secret compared against a
-        // stored one — the case `constant_time_eq` exists for.
-        let matches = |issued: &[u8]| {
-            kynos::security::constant_time_eq(presented.as_str().as_bytes(), issued)
-        };
+    ) -> impl Future<Output = Result<Caller, AuthRejection>> {
+        std::future::ready(presented.require().and_then(|presented| {
+            // Constant time, because this is a shared secret compared against a
+            // stored one — the case `constant_time_eq` exists for.
+            let matches = |issued: &[u8]| {
+                kynos::security::constant_time_eq(presented.as_str().as_bytes(), issued)
+            };
 
-        if matches(b"k_ok") {
-            Ok(Caller {
-                subject: "integration-1".to_owned(),
-            })
-        } else if matches(b"k_revoked") {
-            // A key that is known and no longer permitted, which is how this
-            // operation reaches the 403 `Auth<S>` declares. Without it the
-            // status would be a promise this fixture could not keep — and
-            // `assert_declared_responses_covered` says so.
-            Err(AuthRejection::forbidden())
-        } else {
-            Err(AuthRejection::unauthenticated())
-        }
+            if matches(b"k_ok") {
+                Ok(Caller {
+                    subject: "integration-1".to_owned(),
+                })
+            } else if matches(b"k_revoked") {
+                // A key that is known and no longer permitted, which is how this
+                // operation reaches the 403 `Auth<S>` declares. Without it the
+                // status would be a promise this fixture could not keep — and
+                // `assert_declared_responses_covered` says so.
+                Err(AuthRejection::forbidden())
+            } else {
+                Err(AuthRejection::unauthenticated())
+            }
+        }))
     }
 }
 
@@ -342,14 +347,19 @@ impl RateLimitPolicy<App> for AllowsOnce {
         AdmittedReads::none()
     }
 
-    async fn check(&self, _: &kynos::http::Request, _: Route<'_>, _: &App) -> Decision {
+    fn check(
+        &self,
+        _: &kynos::http::Request,
+        _: Route<'_>,
+        _: &App,
+    ) -> impl Future<Output = Decision> {
         let seen = self.seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        if seen == 0 {
+        std::future::ready(if seen == 0 {
             Decision::allow(Self::limit(0))
         } else {
             Decision::deny(Duration::from_secs(60), Self::limit(0))
-        }
+        })
     }
 }
 

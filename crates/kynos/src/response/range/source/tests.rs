@@ -29,17 +29,18 @@ impl Counting {
 impl ByteSource for Counting {
     type Error = std::convert::Infallible;
 
-    async fn complete_length(&self) -> Result<u64, Self::Error> {
-        Ok(self.length)
+    fn complete_length(&self) -> impl Future<Output = Result<u64, Self::Error>> {
+        std::future::ready(Ok(self.length))
     }
 
-    async fn read_span(&self, first: u64, last: u64) -> Result<Bytes, Self::Error> {
+    fn read_span(&self, first: u64, last: u64) -> impl Future<Output = Result<Bytes, Self::Error>> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         self.widest.fetch_max(last - first + 1, Ordering::Relaxed);
-        Ok(Bytes::from(vec![
+        std::future::ready(Ok(Bytes::from(vec![
             b'x';
-            usize::try_from(last - first + 1).unwrap()
-        ]))
+            usize::try_from(last - first + 1)
+                .unwrap()
+        ])))
     }
 }
 
@@ -152,19 +153,23 @@ async fn a_source_that_returns_nothing_fails_the_body() {
     impl ByteSource for Empty {
         type Error = std::convert::Infallible;
 
-        async fn complete_length(&self) -> Result<u64, Self::Error> {
-            Ok(1_000)
+        fn complete_length(&self) -> impl Future<Output = Result<u64, Self::Error>> {
+            std::future::ready(Ok(1_000))
         }
 
-        async fn read_span(&self, _first: u64, _last: u64) -> Result<Bytes, Self::Error> {
-            Ok(Bytes::new())
+        fn read_span(
+            &self,
+            _first: u64,
+            _last: u64,
+        ) -> impl Future<Output = Result<Bytes, Self::Error>> {
+            std::future::ready(Ok(Bytes::new()))
         }
     }
 
     let mut body = Spans::new(Arc::new(Empty), 0, 999);
     let (octets, failure) = collect(&mut body).await;
 
-    assert!(octets.is_empty());
+    assert_eq!(octets, [] as [u8; 0]);
     let failure = failure.expect("a source that reads nothing cannot fill the length it named");
     let truncated = failure
         .downcast_ref::<Truncated>()
@@ -179,7 +184,7 @@ async fn a_source_that_returns_nothing_fails_the_body() {
     // the body, so the replacement owes the same property: a driver that polls
     // on past the failure is ended, not read from again.
     let (after, failure) = collect(&mut body).await;
-    assert!(after.is_empty());
+    assert_eq!(after, [] as [u8; 0]);
     assert!(
         failure.is_none(),
         "the failure is reported once, not forever"
@@ -202,14 +207,18 @@ async fn a_short_read_is_finished_on_the_next_poll() {
     impl ByteSource for Trickling {
         type Error = std::convert::Infallible;
 
-        async fn complete_length(&self) -> Result<u64, Self::Error> {
-            Ok(4_096)
+        fn complete_length(&self) -> impl Future<Output = Result<u64, Self::Error>> {
+            std::future::ready(Ok(4_096))
         }
 
-        async fn read_span(&self, first: u64, last: u64) -> Result<Bytes, Self::Error> {
+        fn read_span(
+            &self,
+            first: u64,
+            last: u64,
+        ) -> impl Future<Output = Result<Bytes, Self::Error>> {
             self.reads.fetch_add(1, Ordering::Relaxed);
             let width = usize::try_from(last - first + 1).unwrap().min(1_024);
-            Ok(Bytes::from(vec![b'y'; width]))
+            std::future::ready(Ok(Bytes::from(vec![b'y'; width])))
         }
     }
 
@@ -249,13 +258,17 @@ async fn a_long_read_is_cut_to_the_span() {
     impl ByteSource for Overreaching {
         type Error = std::convert::Infallible;
 
-        async fn complete_length(&self) -> Result<u64, Self::Error> {
-            Ok(SPAN * 2 + 5)
+        fn complete_length(&self) -> impl Future<Output = Result<u64, Self::Error>> {
+            std::future::ready(Ok(SPAN * 2 + 5))
         }
 
-        async fn read_span(&self, first: u64, last: u64) -> Result<Bytes, Self::Error> {
+        fn read_span(
+            &self,
+            first: u64,
+            last: u64,
+        ) -> impl Future<Output = Result<Bytes, Self::Error>> {
             self.asked.lock().unwrap().push((first, last));
-            Ok((first..=last + 2).map(octet).collect())
+            std::future::ready(Ok((first..=last + 2).map(octet).collect()))
         }
     }
 

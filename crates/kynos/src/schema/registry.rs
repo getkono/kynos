@@ -168,7 +168,7 @@ impl Registry {
         {
             // Rivals file on the outermost reservation of a name, so one with
             // a holder beneath it never collected any.
-            debug_assert!(reservation.rivals.is_empty());
+            debug_assert_eq!(reservation.rivals, [] as [kynos_openapi::Schema; 0]);
             holder.rivals.push(schema);
             return reference;
         }

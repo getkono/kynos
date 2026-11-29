@@ -335,7 +335,10 @@ fn a_ranged_operation_declares_the_field_it_reads() {
 
     // The control declares no such parameter.
     let whole = operation(&document, "/recordings/whole");
-    assert!(whole.parameters.is_empty());
+    assert_eq!(
+        whole.parameters,
+        [] as [kynos::openapi::RefOr<kynos::openapi::Parameter>; 0]
+    );
 }
 
 /// The three statuses, and each field on exactly the statuses that give it a
@@ -679,7 +682,10 @@ fn a_localized_operation_declares_the_field_it_reads() {
     assert!(schema.pattern.is_none(), "{:?}", schema.pattern);
 
     // The control declares no such parameter.
-    assert!(operation(&document, "/plain").parameters.is_empty());
+    assert_eq!(
+        operation(&document, "/plain").parameters,
+        [] as [kynos::openapi::RefOr<kynos::openapi::Parameter>; 0]
+    );
 }
 
 /// The offer is stated where it is true, on the field that carries one tag.
@@ -1291,12 +1297,12 @@ impl kynos::extract::describe::Describe for Failing {
 impl<C: Sync> kynos::extract::FromRequestParts<C> for Failing {
     type Rejection = std::convert::Infallible;
 
-    async fn from_request_parts(
+    fn from_request_parts(
         parts: &mut kynos::http::Parts,
         context: &C,
-    ) -> Result<Self, Self::Rejection> {
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> {
         let _ = (parts, context);
-        Ok(Self)
+        std::future::ready(Ok(Self))
     }
 }
 
@@ -1356,12 +1362,12 @@ impl kynos::extract::describe::Describe for Unprocessable {
 impl<C: Sync> kynos::extract::FromRequestParts<C> for Unprocessable {
     type Rejection = std::convert::Infallible;
 
-    async fn from_request_parts(
+    fn from_request_parts(
         parts: &mut kynos::http::Parts,
         context: &C,
-    ) -> Result<Self, Self::Rejection> {
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> {
         let _ = (parts, context);
-        Ok(Self)
+        std::future::ready(Ok(Self))
     }
 }
 
@@ -1433,12 +1439,12 @@ impl kynos::extract::describe::Describe for Referencing {
 impl<C: Sync> kynos::extract::FromRequestParts<C> for Referencing {
     type Rejection = std::convert::Infallible;
 
-    async fn from_request_parts(
+    fn from_request_parts(
         parts: &mut kynos::http::Parts,
         context: &C,
-    ) -> Result<Self, Self::Rejection> {
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> {
         let _ = (parts, context);
-        Ok(Self)
+        std::future::ready(Ok(Self))
     }
 }
 
@@ -1705,12 +1711,12 @@ impl kynos::extract::describe::Describe for Reporting {
 impl<C: Sync> kynos::extract::FromRequestParts<C> for Reporting {
     type Rejection = std::convert::Infallible;
 
-    async fn from_request_parts(
+    fn from_request_parts(
         parts: &mut kynos::http::Parts,
         context: &C,
-    ) -> Result<Self, Self::Rejection> {
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> {
         let _ = (parts, context);
-        Ok(Self)
+        std::future::ready(Ok(Self))
     }
 }
 
@@ -2236,7 +2242,7 @@ fn no_tag_is_declared_when_none_is_named() {
         .openapi()
         .expect("a describable router");
 
-    assert!(tags_on(&document, "/alpha").is_empty());
+    assert_eq!(tags_on(&document, "/alpha"), [] as [String; 0]);
     assert!(document.tags.is_empty(), "{:?}", document.tags);
 }
 
@@ -2580,12 +2586,12 @@ impl kynos::extract::describe::Describe for Admitted {
 impl<C: Sync> kynos::extract::FromRequestParts<C> for Admitted {
     type Rejection = AdmissionRefused;
 
-    async fn from_request_parts(
+    fn from_request_parts(
         parts: &mut kynos::http::Parts,
         context: &C,
-    ) -> Result<Self, Self::Rejection> {
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> {
         let _ = (parts, context);
-        Ok(Self)
+        std::future::ready(Ok(Self))
     }
 }
 
@@ -2858,30 +2864,32 @@ impl<C: Sync, P: kynos::security::Scope>
 {
     type Error = kynos::error::rejection::AuthRejection;
 
-    async fn authenticate(
+    fn authenticate(
         &self,
         presented: kynos::security::carrier::presented::Presented<
             kynos::security::carrier::BearerToken,
         >,
         head: kynos::security::Head<'_>,
         context: &C,
-    ) -> Result<Claims, kynos::error::rejection::AuthRejection> {
+    ) -> impl Future<Output = Result<Claims, kynos::error::rejection::AuthRejection>> {
         let _ = (presented, head, context);
-        Err(kynos::error::rejection::AuthRejection::unauthenticated())
+        std::future::ready(Err(
+            kynos::error::rejection::AuthRejection::unauthenticated(),
+        ))
     }
 }
 
 impl<C: Sync> kynos::security::Authorizer<Granted, C, Grant> for Tokens {
-    async fn authorize(
+    fn authorize(
         &self,
         credential: &Claims,
         scopes: &[Grant],
         context: &C,
-    ) -> Result<(), kynos::error::rejection::AuthRejection> {
+    ) -> impl Future<Output = Result<(), kynos::error::rejection::AuthRejection>> {
         let _ = (credential, scopes, context);
-        Err(kynos::error::rejection::AuthRejection::forbidden_as(
+        std::future::ready(Err(kynos::error::rejection::AuthRejection::forbidden_as(
             INSUFFICIENT_SCOPE,
-        ))
+        )))
     }
 }
 
@@ -3155,28 +3163,31 @@ impl<C: Sync, P: kynos::security::Scope>
 {
     type Error = TokenError;
 
-    async fn authenticate(
+    fn authenticate(
         &self,
         presented: kynos::security::carrier::presented::Presented<
             kynos::security::carrier::BearerToken,
         >,
         head: kynos::security::Head<'_>,
         context: &C,
-    ) -> Result<Claims, TokenError> {
+    ) -> impl Future<Output = Result<Claims, TokenError>> {
         let _ = (presented, head, context);
-        Err(TokenError::Unreadable)
+        std::future::ready(Err(TokenError::Unreadable))
     }
 }
 
 impl<C: Sync> kynos::security::Authorizer<Granted, C, Grant> for OwnTokens {
-    async fn authorize(
+    fn authorize(
         &self,
         credential: &Claims,
         scopes: &[Grant],
         context: &C,
-    ) -> Result<(), TokenError> {
+    ) -> impl Future<Output = Result<(), TokenError>> {
         let _ = (credential, scopes, context);
-        Err(kynos::error::rejection::AuthRejection::forbidden_as(INSUFFICIENT_SCOPE).into())
+        std::future::ready(Err(kynos::error::rejection::AuthRejection::forbidden_as(
+            INSUFFICIENT_SCOPE,
+        )
+        .into()))
     }
 }
 
@@ -3241,16 +3252,16 @@ struct Probes;
 impl<C: Sync> kynos::security::Authenticator<Probe, C> for Probes {
     type Error = TokenError;
 
-    async fn authenticate(
+    fn authenticate(
         &self,
         presented: kynos::security::carrier::presented::Presented<
             kynos::security::carrier::BearerToken,
         >,
         head: kynos::security::Head<'_>,
         context: &C,
-    ) -> Result<Claims, TokenError> {
+    ) -> impl Future<Output = Result<Claims, TokenError>> {
         let _ = (presented, head, context);
-        Err(TokenError::Unreadable)
+        std::future::ready(Err(TokenError::Unreadable))
     }
 }
 
@@ -3356,14 +3367,16 @@ struct Sessions;
 impl<C: Sync> kynos::security::Authenticator<Session, C> for Sessions {
     type Error = kynos::error::rejection::AuthRejection;
 
-    async fn authenticate(
+    fn authenticate(
         &self,
         presented: kynos::security::carrier::presented::Presented<kynos::security::carrier::ApiKey>,
         head: kynos::security::Head<'_>,
         context: &C,
-    ) -> Result<String, kynos::error::rejection::AuthRejection> {
+    ) -> impl Future<Output = Result<String, kynos::error::rejection::AuthRejection>> {
         let _ = (presented, head, context);
-        Err(kynos::error::rejection::AuthRejection::unavailable::<Session>())
+        std::future::ready(Err(kynos::error::rejection::AuthRejection::unavailable::<
+            Session,
+        >()))
     }
 }
 
@@ -3424,14 +3437,17 @@ struct StoredProbe;
 impl<C: Sync> kynos::security::Authenticator<StoredProbe, C> for Probes {
     type Error = TokenError;
 
-    async fn authenticate(
+    fn authenticate(
         &self,
         presented: kynos::security::carrier::presented::Presented<kynos::security::carrier::ApiKey>,
         head: kynos::security::Head<'_>,
         context: &C,
-    ) -> Result<Claims, TokenError> {
+    ) -> impl Future<Output = Result<Claims, TokenError>> {
         let _ = (presented, head, context);
-        Err(kynos::error::rejection::AuthRejection::unavailable::<StoredProbe>().into())
+        std::future::ready(Err(kynos::error::rejection::AuthRejection::unavailable::<
+            StoredProbe,
+        >()
+        .into()))
     }
 }
 
@@ -4712,7 +4728,7 @@ fn a_recased_operation_id_repeating_a_written_one_is_refused() {
     };
     let router = || Router::<()>::new().mount(kynos::routes![get_cased_report, copy_cased_report]);
 
-    assert!(repeated(&router()).is_empty());
+    assert_eq!(repeated(&router()), [] as [String; 0]);
     let cased = router().operation_id_case(OperationIdCase::LowerCamel);
     assert_eq!(repeated(&cased).len(), 1);
     assert!(cased.openapi().is_err());

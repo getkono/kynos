@@ -160,19 +160,18 @@ struct Tokens;
 impl<C: Sync> Authenticator<Bearer, C> for Tokens {
     type Error = AuthRejection;
 
-    async fn authenticate(
+    fn authenticate(
         &self,
         presented: Presented<BearerToken>,
         _: Head<'_>,
         _: &C,
-    ) -> Result<String, AuthRejection> {
-        let token = presented.require()?;
-        match token.as_str() {
+    ) -> impl Future<Output = Result<String, AuthRejection>> {
+        std::future::ready(presented.require().and_then(|token| match token.as_str() {
             "tok_ok" => Ok(token.into_inner()),
             "tok_banned" => Err(AuthRejection::forbidden()),
             "tok_panic" => panic!("the authenticator failed"),
             _ => Err(AuthRejection::unauthenticated()),
-        }
+        }))
     }
 }
 
@@ -1001,14 +1000,14 @@ impl<S: ShortCircuit + Send + 'static> Interceptor<App> for Refuses<S> {
     type Adds = ();
     type Short = S;
 
-    async fn intercept(
+    fn intercept(
         &self,
         _: Request,
         (): (),
         _: &App,
         _: Next<'_, App>,
-    ) -> Result<Continued, S> {
-        Err((self.0)())
+    ) -> impl Future<Output = Result<Continued, S>> {
+        std::future::ready(Err((self.0)()))
     }
 }
 
@@ -1321,6 +1320,10 @@ struct Accounts;
 impl Authenticator<Bearer, Accounts> for Accounts {
     type Error = AccountError;
 
+    #[allow(
+        clippy::unused_async_trait_impl,
+        reason = "`?` refuses early, which `async fn` states plainly"
+    )]
     async fn authenticate(
         &self,
         presented: Presented<BearerToken>,

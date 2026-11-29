@@ -101,6 +101,10 @@ impl FileSource {
 impl ByteSource for FileSource {
     type Error = io::Error;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn complete_length(&self) -> Result<u64, Self::Error> {
         Ok(self.metadata.len())
     }

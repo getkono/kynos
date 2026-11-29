@@ -86,6 +86,10 @@ pub trait EncodeQuery: QueryParams {
 impl<C: Sync, T: DecodeQuery + Send> FromRequestParts<C> for Query<T> {
     type Rejection = QueryRejection;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn from_request_parts(parts: &mut Parts, _context: &C) -> Result<Self, Self::Rejection> {
         T::decode(parts.uri.query()).map(Query)
     }

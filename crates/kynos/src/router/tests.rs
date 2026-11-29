@@ -717,13 +717,13 @@ mod mixed_guards {
     impl<C: Sync> Authenticator<Bearer, C> for Tokens {
         type Error = AuthRejection;
 
-        async fn authenticate(
+        fn authenticate(
             &self,
             _: Presented<BearerToken>,
             _: Head<'_>,
             _: &C,
-        ) -> Result<String, AuthRejection> {
-            Err(AuthRejection::unauthenticated())
+        ) -> impl Future<Output = Result<String, AuthRejection>> {
+            std::future::ready(Err(AuthRejection::unauthenticated()))
         }
     }
 
@@ -889,8 +889,8 @@ mod mixed_guards {
 
             fn describe(&self, _: &mut OperationCx<'_>) {}
 
-            async fn call(&self, _: Request, _: &App) -> Response {
-                Response::default()
+            fn call(&self, _: Request, _: &App) -> impl Future<Output = Response> {
+                std::future::ready(Response::default())
             }
         }
 
@@ -1060,7 +1060,10 @@ mod derived_head {
         );
         Placed::default().file(&mut document, derived);
 
-        assert!(head(&document).parameters.is_empty());
+        assert_eq!(
+            head(&document).parameters,
+            [] as [kynos_openapi::RefOr<kynos_openapi::Parameter>; 0]
+        );
     }
 }
 

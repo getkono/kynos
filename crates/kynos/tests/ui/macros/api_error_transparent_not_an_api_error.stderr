@@ -29,11 +29,11 @@ error[E0277]: `std::io::Error` is not an `ApiError`, so a transparent variant ca
    = note: a variant marked `#[error(transparent)]` or `#[problem(transparent)]` answers with the problem, statuses and responses of the error it holds; derive `kynos::ApiError` for `std::io::Error`
    = note: a variant whose message is its field's but whose failure is its own declares `#[problem(status = ...)]`, which makes it no longer transparent
    = help: the following other types implement trait `ShortCircuit`:
+             !
              AtCapacity<T>
              BodyRefused<T, U>
              BodySizeExceeded<T>
              CrossSite<T>
-             Infallible
              NotModified
              ParseError
              RateLimited<T>
@@ -71,11 +71,11 @@ error[E0277]: `ParseIntError` is not an `ApiError`, so a transparent variant can
    = note: a variant marked `#[error(transparent)]` or `#[problem(transparent)]` answers with the problem, statuses and responses of the error it holds; derive `kynos::ApiError` for `ParseIntError`
    = note: a variant whose message is its field's but whose failure is its own declares `#[problem(status = ...)]`, which makes it no longer transparent
    = help: the following other types implement trait `ShortCircuit`:
+             !
              AtCapacity<T>
              BodyRefused<T, U>
              BodySizeExceeded<T>
              CrossSite<T>
-             Infallible
              NotModified
              ParseError
              RateLimited<T>

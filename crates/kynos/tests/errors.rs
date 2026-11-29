@@ -400,14 +400,14 @@ struct Lookups;
 impl Authenticator<Bearer<Claims>, Lookups> for Lookups {
     type Error = LookupError;
 
-    async fn authenticate(
+    fn authenticate(
         &self,
         presented: Presented<BearerToken>,
         head: Head<'_>,
         context: &Self,
-    ) -> Result<Claims, LookupError> {
+    ) -> impl Future<Output = Result<Claims, LookupError>> {
         let _ = (presented, head, context);
-        Err(LookupError::Failed)
+        std::future::ready(Err(LookupError::Failed))
     }
 }
 
@@ -426,26 +426,26 @@ struct Tokens;
 impl<C: Sync, P: Scope> Authenticator<Bearer<Claims, P>, C> for Tokens {
     type Error = AuthRejection;
 
-    async fn authenticate(
+    fn authenticate(
         &self,
         presented: Presented<BearerToken>,
         head: Head<'_>,
         context: &C,
-    ) -> Result<Claims, AuthRejection> {
+    ) -> impl Future<Output = Result<Claims, AuthRejection>> {
         let _ = (presented, head, context);
-        Err(AuthRejection::unauthenticated())
+        std::future::ready(Err(AuthRejection::unauthenticated()))
     }
 }
 
 impl<C: Sync> Authorizer<Bearer<Claims, Grant>, C, Grant> for Tokens {
-    async fn authorize(
+    fn authorize(
         &self,
         credential: &Claims,
         scopes: &[Grant],
         context: &C,
-    ) -> Result<(), AuthRejection> {
+    ) -> impl Future<Output = Result<(), AuthRejection>> {
         let _ = (credential, scopes, context);
-        Err(AuthRejection::forbidden())
+        std::future::ready(Err(AuthRejection::forbidden()))
     }
 }
 

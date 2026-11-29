@@ -128,18 +128,18 @@ where
 {
     type Error = AuthRejection;
 
-    async fn authenticate(
+    fn authenticate(
         &self,
         presented: Presented<S::Presented>,
         _: Head<'_>,
         _: &C,
-    ) -> Result<String, AuthRejection> {
+    ) -> impl Future<Output = Result<String, AuthRejection>> {
         // Refuses a malformed credential as an authenticator wanting the
         // guard's old answer does, and admits the rest.
         if let Presented::Malformed(malformed) = presented {
-            return Err(malformed.into_rejection());
+            return std::future::ready(Err(malformed.into_rejection()));
         }
-        Ok("caller".to_owned())
+        std::future::ready(Ok("caller".to_owned()))
     }
 }
 
@@ -150,8 +150,13 @@ where
     S: Carries<Credential = String, Scope = Grant>,
     C: Sync,
 {
-    async fn authorize(&self, _: &String, scopes: &[Grant], _: &C) -> Result<(), AuthRejection> {
-        self.answer(scopes)
+    fn authorize(
+        &self,
+        _: &String,
+        scopes: &[Grant],
+        _: &C,
+    ) -> impl Future<Output = Result<(), AuthRejection>> {
+        std::future::ready(self.answer(scopes))
     }
 }
 
@@ -219,19 +224,24 @@ struct Rejecting;
 impl<C: Sync> Authenticator<Revoked, C> for Rejecting {
     type Error = AuthRejection;
 
-    async fn authenticate(
+    fn authenticate(
         &self,
         _: Presented<BearerToken>,
         _: Head<'_>,
         _: &C,
-    ) -> Result<String, AuthRejection> {
-        Err(AuthRejection::unauthenticated())
+    ) -> impl Future<Output = Result<String, AuthRejection>> {
+        std::future::ready(Err(AuthRejection::unauthenticated()))
     }
 }
 
 impl<C: Sync> Authorizer<Revoked, C, Grant> for Rejecting {
-    async fn authorize(&self, _: &String, _: &[Grant], _: &C) -> Result<(), AuthRejection> {
-        Ok(())
+    fn authorize(
+        &self,
+        _: &String,
+        _: &[Grant],
+        _: &C,
+    ) -> impl Future<Output = Result<(), AuthRejection>> {
+        std::future::ready(Ok(()))
     }
 }
 
@@ -349,7 +359,7 @@ fn the_scopes_declared_are_the_ones_the_guard_demands() {
             .unwrap_or_default()
     };
 
-    assert!(demanded(&bare).is_empty());
+    assert_eq!(demanded(&bare), [] as [String; 0]);
     assert_eq!(demanded(&scoped), ["reports:read".to_owned()]);
 
     // A scheme's defaults come first and a scope both name is listed once,
@@ -690,7 +700,7 @@ async fn all_of_authenticates_every_scheme_before_authorizing_any() {
         refused.err().map(|r| r.error().status()),
         Some(StatusCode::UNAUTHORIZED)
     );
-    assert!(refusing.0.authorized().is_empty());
+    assert_eq!(refusing.0.authorized(), [] as [Vec<&str>; 0]);
 }
 
 /// A scheme whose carrier is optional, as `carrier = optional` writes one:
@@ -767,7 +777,7 @@ async fn a_scheme_with_no_default_scopes_is_not_authorized() {
     let guarded = <Auth<Bearer> as Guard<_>>::guard(&presenting_a_token(), &refusing).await;
 
     assert!(guarded.is_ok());
-    assert!(refusing.0.authorized().is_empty());
+    assert_eq!(refusing.0.authorized(), [] as [Vec<&str>; 0]);
 }
 
 /// `Scoped` hands `authorize` the scopes it declares: the scheme's defaults
@@ -913,10 +923,9 @@ async fn every_built_in_scheme_sends_its_own_challenge_on_a_401() {
         challenges_sent::<Auth<AnyOf<(MutualTls<String>, Bearer)>>>(&anonymous).await,
         ["MutualTLS"]
     );
-    assert!(
-        challenges_sent::<Auth<Audited>>(&anonymous)
-            .await
-            .is_empty()
+    assert_eq!(
+        challenges_sent::<Auth<Audited>>(&anonymous).await,
+        [] as [String; 0]
     );
     assert_eq!(
         challenges_sent::<Auth<AnyOf<(Audited, Bearer)>>>(&anonymous).await,
@@ -946,10 +955,9 @@ async fn every_built_in_scheme_sends_its_own_challenge_on_a_401() {
 #[tokio::test]
 async fn a_challenge_that_is_no_field_value_is_neither_sent_nor_declared() {
     let anonymous = Request::new(Body::empty()).into_parts().0;
-    assert!(
-        challenges_sent::<Auth<Spliced>>(&anonymous)
-            .await
-            .is_empty()
+    assert_eq!(
+        challenges_sent::<Auth<Spliced>>(&anonymous).await,
+        [] as [String; 0]
     );
 
     let (operation, _) = described::<Auth<Spliced>>();
@@ -979,19 +987,24 @@ struct Suspending;
 impl<C: Sync> Authenticator<Bearer<String, Grant>, C> for Suspending {
     type Error = AuthRejection;
 
-    async fn authenticate(
+    fn authenticate(
         &self,
         _: Presented<BearerToken>,
         _: Head<'_>,
         _: &C,
-    ) -> Result<String, AuthRejection> {
-        Err(AuthRejection::forbidden())
+    ) -> impl Future<Output = Result<String, AuthRejection>> {
+        std::future::ready(Err(AuthRejection::forbidden()))
     }
 }
 
 impl<C: Sync> Authorizer<Bearer<String, Grant>, C, Grant> for Suspending {
-    async fn authorize(&self, _: &String, _: &[Grant], _: &C) -> Result<(), AuthRejection> {
-        Ok(())
+    fn authorize(
+        &self,
+        _: &String,
+        _: &[Grant],
+        _: &C,
+    ) -> impl Future<Output = Result<(), AuthRejection>> {
+        std::future::ready(Ok(()))
     }
 }
 
@@ -1063,13 +1076,13 @@ async fn a_bearer_scope_refusal_challenges_with_insufficient_scope() {
         .await,
         [r#"Bearer error="insufficient_scope""#]
     );
-    assert!(
+    assert_eq!(
         forbidden_challenges::<_, Scoped<Basic<String, Grant>, ReadReports>>(
             &presenting_credentials(),
             &refusing,
         )
-        .await
-        .is_empty()
+        .await,
+        [] as [String; 0]
     );
 }
 
@@ -1078,13 +1091,13 @@ async fn a_bearer_scope_refusal_challenges_with_insufficient_scope() {
 /// client off for a token it could never be granted.
 #[tokio::test]
 async fn a_credential_declined_before_any_scope_sends_no_challenge() {
-    assert!(
+    assert_eq!(
         forbidden_challenges::<_, Scoped<Bearer<String, Grant>, ReadReports>>(
             &presenting_a_token(),
             &Suspended,
         )
-        .await
-        .is_empty()
+        .await,
+        [] as [String; 0]
     );
 }
 
@@ -1176,19 +1189,26 @@ struct Down;
 impl<C: Sync> Authenticator<Outage, C> for Down {
     type Error = AuthRejection;
 
-    async fn authenticate(
+    fn authenticate(
         &self,
         _: Presented<BearerToken>,
         _: Head<'_>,
         _: &C,
-    ) -> Result<String, AuthRejection> {
-        Err(AuthRejection::unavailable::<Outage>().with_retry_after(Duration::from_millis(1_500)))
+    ) -> impl Future<Output = Result<String, AuthRejection>> {
+        std::future::ready(Err(
+            AuthRejection::unavailable::<Outage>().with_retry_after(Duration::from_millis(1_500))
+        ))
     }
 }
 
 impl<C: Sync> Authorizer<Outage, C, Grant> for Down {
-    async fn authorize(&self, _: &String, _: &[Grant], _: &C) -> Result<(), AuthRejection> {
-        Ok(())
+    fn authorize(
+        &self,
+        _: &String,
+        _: &[Grant],
+        _: &C,
+    ) -> impl Future<Output = Result<(), AuthRejection>> {
+        std::future::ready(Ok(()))
     }
 }
 
@@ -1852,18 +1872,18 @@ struct Witness;
 impl<const OPTIONAL: bool> Authenticator<Witnessed<OPTIONAL>, Witness> for Witness {
     type Error = AuthRejection;
 
-    async fn authenticate(
+    fn authenticate(
         &self,
         presented: Presented<BearerToken>,
         head: Head<'_>,
         _: &Witness,
-    ) -> Result<String, AuthRejection> {
+    ) -> impl Future<Output = Result<String, AuthRejection>> {
         let found = match presented {
             Presented::Absent => "absent".to_owned(),
             Presented::Malformed(malformed) => format!("malformed {}", malformed.reason().as_str()),
             Presented::Present(token) => format!("present {}", token.as_str()),
         };
-        Ok(format!("{found} on {} {}", head.method(), head.uri()))
+        std::future::ready(Ok(format!("{found} on {} {}", head.method(), head.uri())))
     }
 }
 
@@ -1997,32 +2017,34 @@ impl Ledger {
 impl Authenticator<Witnessed<false>, Ledger> for Ledger {
     type Error = AuthRejection;
 
-    async fn authenticate(
+    fn authenticate(
         &self,
         presented: Presented<BearerToken>,
         _: Head<'_>,
         _: &Ledger,
-    ) -> Result<String, AuthRejection> {
-        Ok(self.record::<Witnessed<false>, _>(&presented, BearerToken::as_str))
+    ) -> impl Future<Output = Result<String, AuthRejection>> {
+        std::future::ready(Ok(
+            self.record::<Witnessed<false>, _>(&presented, BearerToken::as_str)
+        ))
     }
 }
 
 impl Authenticator<Keyed, Ledger> for Ledger {
     type Error = AuthRejection;
 
-    async fn authenticate(
+    fn authenticate(
         &self,
         presented: Presented<carrier::ApiKey>,
         _: Head<'_>,
         _: &Ledger,
-    ) -> Result<String, AuthRejection> {
+    ) -> impl Future<Output = Result<String, AuthRejection>> {
         let seen = self.record::<Keyed, _>(&presented, carrier::ApiKey::as_str);
-        match presented {
+        std::future::ready(match presented {
             Presented::Present(key) if key.as_str() == "refused" => {
                 Err(AuthRejection::unauthenticated())
             }
             _ => Ok(seen),
-        }
+        })
     }
 }
 
@@ -2120,6 +2142,6 @@ async fn all_of_refuses_a_malformed_credential_beside_an_absent_one_unasked() {
             maybe.err().map(|rejection| rejection.error().status()),
             Some(StatusCode::UNAUTHORIZED)
         );
-        assert!(ledger.seen().is_empty());
+        assert_eq!(ledger.seen(), [] as [String; 0]);
     }
 }

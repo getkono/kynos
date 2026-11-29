@@ -695,14 +695,14 @@ impl<C: Sync + 'static> Interceptor<C> for Bodies {
 
     const COVERS: Covers = Covers::BodyReading;
 
-    async fn intercept(
+    fn intercept(
         &self,
         _: Request,
         (): (),
         _: &C,
         _: Next<'_, C>,
-    ) -> Result<Continued, BodySizeExceeded> {
-        Err(BodySizeExceeded::new(0))
+    ) -> impl Future<Output = Result<Continued, BodySizeExceeded>> {
+        std::future::ready(Err(BodySizeExceeded::new(0)))
     }
 }
 
@@ -1181,20 +1181,20 @@ impl kynos::middleware::rate_limit::decision::RateLimitPolicy<App> for Unlimited
         kynos::middleware::rate_limit::key::AdmittedReads::none()
     }
 
-    async fn check(
+    fn check(
         &self,
         _: &Request,
         _: Route<'_>,
         _: &App,
-    ) -> kynos::middleware::rate_limit::decision::Decision {
-        kynos::middleware::rate_limit::decision::Decision::allow(
+    ) -> impl Future<Output = kynos::middleware::rate_limit::decision::Decision> {
+        std::future::ready(kynos::middleware::rate_limit::decision::Decision::allow(
             kynos::middleware::rate_limit::decision::ServiceLimit::new(
                 "unlimited",
                 1,
                 1,
                 std::time::Duration::from_secs(60),
             ),
-        )
+        ))
     }
 }
 
@@ -1204,12 +1204,12 @@ struct Forgets;
 
 #[cfg(feature = "cache")]
 impl kynos::middleware::cache::store::CacheStore<App> for Forgets {
-    async fn get(
+    fn get(
         &self,
         _: &kynos::middleware::cache::store::PrimaryKey<'_>,
         _: &App,
-    ) -> Vec<kynos::middleware::cache::store::StoredResponse> {
-        Vec::new()
+    ) -> impl Future<Output = Vec<kynos::middleware::cache::store::StoredResponse>> {
+        std::future::ready(Vec::new())
     }
 
     async fn put(
