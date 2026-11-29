@@ -593,6 +593,56 @@ fn a_joined_failure_gaining_a_header_repeats_no_description() {
     assert!(joined.headers.contains_key("Retry-After"));
 }
 
+/// A field the variant's entry declares is left alone where the failure spells
+/// it in another case, since RFC 9110 section 5.1 compares field names without
+/// case: on a bodiless entry, which the union keeps as is, and on two problem
+/// entries, which it unions. A failure adding nothing else adds no sentence to
+/// the bodiless entry.
+#[test]
+fn a_joined_failure_declares_no_header_again_in_another_case() {
+    use kynos_openapi::model::{
+        body::media_type::MediaType,
+        parameter::header::Header,
+        reference::RefOr,
+        response::{Response, Responses},
+        schema::Schema,
+    };
+
+    let problem = |description: &str| {
+        Response::with_content(
+            description,
+            "application/problem+json",
+            MediaType::new(Schema::any()),
+        )
+    };
+    let own = || Header::new(Schema::any()).with_description("the variant's");
+    let cases = [
+        (Response::new("A"), Response::new("B"), "A"),
+        (problem("A"), problem("B"), "A; B"),
+    ];
+
+    for (variant, failure, description) in cases {
+        let mut responses = Responses::new().with(404, variant.with_header("Retry-After", own()));
+        let failures = Responses::new().with(
+            404,
+            failure.with_header("retry-after", Header::new(Schema::any())),
+        );
+
+        crate::__private::reply::join(&mut responses, &failures);
+
+        let Some(RefOr::Item(joined)) = responses.responses.get("404") else {
+            panic!("the 404 entry is an item");
+        };
+        let headers: Vec<_> = joined.headers.clone().into_iter().collect();
+        assert_eq!(
+            headers,
+            [("Retry-After".to_owned(), RefOr::Item(own()))],
+            "{description}"
+        );
+        assert_eq!(joined.description.as_deref(), Some(description));
+    }
+}
+
 /// A key pattern no engine can check is reported against every key rather
 /// than read as met, naming the pattern and why; a pattern that compiles
 /// reports only the keys it refuses. A router refuses the first kind while it
