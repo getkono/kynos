@@ -14,6 +14,7 @@ pub mod cookie;
 pub mod document;
 #[cfg(feature = "multipart")]
 pub mod multipart;
+mod rejections;
 pub mod view;
 
 #[cfg(test)]
@@ -82,6 +83,8 @@ pub struct TestClient<C> {
     cookies: Vec<(String, String)>,
     /// What a problem type with no scheme is joined to, for every response.
     problem_base: Option<Arc<str>>,
+    /// Whether each response is checked for conformance as it arrives.
+    strict: bool,
     /// What [`Transport::Direct`] holds a request body to between frames.
     #[cfg(feature = "server")]
     request_body_idle_timeout: IdleTimeout,
@@ -124,9 +127,48 @@ impl<C> TestClient<C> {
             headers: HeaderMap::new(),
             cookies: Vec::new(),
             problem_base: None,
+            strict: false,
             #[cfg(feature = "server")]
             request_body_idle_timeout: IdleTimeout::Default,
         }
+    }
+
+    /// Checks each response for conformance as it arrives, as
+    /// [`assert_conformance`](Self::assert_conformance) checks every one, and
+    /// panics at the request that received it, naming the exchange, so no
+    /// test needs to remember the assertion and a failure points at the
+    /// request that caused it.
+    ///
+    /// [`send`](TestRequest::send) checks the whole response.
+    /// [`send_streaming`](TestRequest::send_streaming) checks its status and
+    /// fields as the head arrives, and its body once the stream reads it to
+    /// its end; a stream dropped before then has its body checked by
+    /// nothing, as `assert_conformance` would not check it either. Every
+    /// exchange is still recorded, so the client's and a shared
+    /// [`Coverage`]'s own assertions read it as before.
+    ///
+    /// Until this is called, a client only records, so a test can inspect a
+    /// response the description does not declare.
+    ///
+    /// ```
+    /// # async fn run(service: kynos::router::service::Service<()>) {
+    /// use kynos::test::TestClient;
+    ///
+    /// let client = TestClient::new(service).strict();
+    /// // Panics here if the response is not one the description declares.
+    /// client.get("/health").send().await;
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn strict(mut self) -> Self {
+        self.strict = true;
+        self
+    }
+
+    /// The description a strict client checks each response against, or
+    /// `None` for one that only records.
+    fn checked_against(&self) -> Option<&Document> {
+        self.strict.then(|| self.openapi())
     }
 
     /// Holds every request body to `timeout` between frames, as a server
@@ -634,6 +676,94 @@ impl<C> TestClient<C> {
                 .map(|record| (&record.method, &record.uri, record.status)),
             &[],
         );
+    }
+
+    /// Sends one request for each body refusal the operation `template`
+    /// targets declares, each begun by `template`, and asserts each is
+    /// answered with that refusal as a problem the description declares.
+    ///
+    /// The operation is the one the description serves for the template's
+    /// method and target, and its `requestBody` decides each body; the
+    /// template's own fields, a credential among them, reach every request,
+    /// and its body is replaced. Of the five refusals an operation reading a
+    /// body declares, each one this operation declares is sent, in this
+    /// order:
+    ///
+    /// | Status | Request |
+    /// | --- | --- |
+    /// | 415 | a media type no `requestBody` key covers, or, where `*/*` covers every one, a declared one under a content coding nothing decodes |
+    /// | 400 | malformed JSON |
+    /// | 413 | a body declaring no length and never ending, so the operation's own limit, whatever covers it, stops the read one octet past it |
+    /// | 408 | with the `server` feature, a `stalled_body`, held to the idle timeout every stalled body this client sends is |
+    /// | 422 | well-formed JSON the declared schema refuses, or the test's own body, by [`assert_body_rejections_violating`](Self::assert_body_rejections_violating) |
+    ///
+    /// The 400 and 422 are sent only where the `requestBody` declares JSON,
+    /// `application/json` or a `+json` type, the one format whose malformed
+    /// and schema-violating bodies hold for every operation; the others are
+    /// sent under the first JSON key, else the first key. The 422's body is
+    /// the first of `true`, `"kynos"`, `0`, `[]`, `{}` and `null` the
+    /// declared schema refuses.
+    ///
+    /// Each response is asserted as
+    /// [`assert_problem`](TestResponse::assert_problem) asserts one, with the
+    /// declared response's schema in place of a type URI: the status, an
+    /// `application/problem+json` body whose `status` member agrees, and
+    /// conformance to the description, whether or not the client is
+    /// [`strict`](Self::strict). Every exchange is recorded as
+    /// [`send`](TestRequest::send) records one, so the five count toward
+    /// [`assert_declared_responses_covered`](Self::assert_declared_responses_covered)
+    /// and a shared [`Coverage`].
+    ///
+    /// ```
+    /// # async fn run(client: kynos::test::TestClient<()>, token: &str) {
+    /// client
+    ///     .assert_body_rejections(|| client.post("/api/v1/reports").bearer(token))
+    ///     .await;
+    /// # }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// When `template` begins a request on another client, or another
+    /// request on a later call; when no operation is declared for its method
+    /// and target, the one declared reads no `requestBody`, or it declares
+    /// none of the refusals that can be sent it; when a 422 is declared for a
+    /// JSON body whose schema every candidate satisfies, which
+    /// [`assert_body_rejections_violating`](Self::assert_body_rejections_violating)
+    /// sends a body of the test's own for; and when a response is not the
+    /// refusal it was sent for, as above.
+    pub async fn assert_body_rejections<'c>(&'c self, template: impl Fn() -> TestRequest<'c, C>) {
+        rejections::assert(self, template, None).await;
+    }
+
+    /// [`assert_body_rejections`](Self::assert_body_rejections), sending
+    /// `body`, as JSON, for the 422 in place of the candidate chosen from the
+    /// declared schema: for a schema every candidate satisfies, or a refusal
+    /// the schema does not state, such as one the handler makes.
+    ///
+    /// ```
+    /// # async fn run(client: kynos::test::TestClient<()>) {
+    /// client
+    ///     .assert_body_rejections_violating(
+    ///         || client.post("/notes"),
+    ///         &serde_json::json!({ "body": 7 }),
+    ///     )
+    ///     .await;
+    /// # }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// As [`assert_body_rejections`](Self::assert_body_rejections) does, and
+    /// when `body` cannot be serialized to JSON, or the operation declares no
+    /// 422 or reads no JSON body, so it would not be sent.
+    pub async fn assert_body_rejections_violating<'c, T: serde::Serialize>(
+        &'c self,
+        template: impl Fn() -> TestRequest<'c, C>,
+        body: &T,
+    ) {
+        let body = serde_json::to_value(body).expect("a serializable request body");
+        rejections::assert(self, template, Some(body)).await;
     }
 }
 
@@ -1438,6 +1568,21 @@ fn assert_conforms<'r>(document: &Document, received: impl Iterator<Item = &'r O
     );
 }
 
+/// Asserts that the exchange filed at `at` in `observed` conforms to
+/// `document`, where a [`strict`](TestClient::strict) client names one.
+///
+/// The record is copied out first, so the panic leaves the lock unpoisoned.
+fn check_strictly(document: Option<&Document>, observed: &Mutex<Vec<Observed>>, at: usize) {
+    let Some(document) = document else {
+        return;
+    };
+    let record = observed
+        .lock()
+        .expect("a test client whose recorder panicked cannot be asserted on")[at]
+        .clone();
+    assert_conforms(document, std::iter::once(&record));
+}
+
 /// Each operation under `document`'s `paths` that a request can name, with
 /// its template and method: the operations a response is matched to, and
 /// the only ones coverage asks of.
@@ -1921,8 +2066,15 @@ impl<'a, C> TestRequest<'a, C> {
     /// when the response body fails part-way through, or, for a client built
     /// [`through_server`](TestClient::through_server) or
     /// [`connect`](TestClient::connect), when the connection is refused or
-    /// ends without a response.
+    /// ends without a response, and, on a [`strict`](TestClient::strict)
+    /// client, when the response does not conform to the description.
     pub async fn send(self) -> TestResponse {
+        self.send_filed().await.0
+    }
+
+    /// [`send`](Self::send), also returning where the client's record filed
+    /// the exchange.
+    async fn send_filed(self) -> (TestResponse, usize) {
         let Answered {
             client,
             method,
@@ -1943,15 +2095,17 @@ impl<'a, C> TestRequest<'a, C> {
             })
             .to_bytes();
 
-        client.record(&method, &path, uri, &parts, Some(bytes.clone()));
+        let (at, _) = client.record(&method, &path, uri, &parts, Some(bytes.clone()));
+        check_strictly(client.checked_against(), &client.observed, at);
 
-        TestResponse {
+        let response = TestResponse {
             method,
             path,
             response: Response::from_parts(parts, Body::from_bytes(bytes.clone())),
             body: bytes,
             problem_base: client.problem_base.clone(),
-        }
+        };
+        (response, at)
     }
 
     /// Sends the request, and returns as soon as the response head arrives,
@@ -1986,7 +2140,9 @@ impl<'a, C> TestRequest<'a, C> {
     ///
     /// # Panics
     ///
-    /// Panics as [`send`](Self::send) does before the head arrives.
+    /// Panics as [`send`](Self::send) does before the head arrives, and, on
+    /// a [`strict`](TestClient::strict) client, when the status or fields do
+    /// not conform.
     pub async fn send_streaming(self) -> TestStream<'a> {
         let Answered {
             client,
@@ -1998,6 +2154,8 @@ impl<'a, C> TestRequest<'a, C> {
 
         let (parts, body) = response.into_parts();
         let (record, shared) = client.record(&method, &path, uri, &parts, None);
+        let strict = client.checked_against();
+        check_strictly(strict, &client.observed, record);
 
         TestStream {
             method,
@@ -2010,6 +2168,7 @@ impl<'a, C> TestRequest<'a, C> {
             record,
             coverage: client.coverage.as_deref().zip(shared),
             problem_base: client.problem_base.clone(),
+            strict,
         }
     }
 
@@ -2348,6 +2507,9 @@ pub struct TestStream<'a> {
     /// The client's [`with_problem_base`](TestClient::with_problem_base),
     /// for the response [`finish`](Self::finish) returns.
     problem_base: Option<Arc<str>>,
+    /// The description the body is checked against once it ends, where the
+    /// client is [`strict`](TestClient::strict).
+    strict: Option<&'a Document>,
 }
 
 impl TestStream<'_> {
@@ -2372,7 +2534,8 @@ impl TestStream<'_> {
     ///
     /// # Panics
     ///
-    /// Panics when the body fails part-way.
+    /// Panics when the body fails part-way, and, from a
+    /// [`strict`](TestClient::strict) client, when it ends not conforming.
     pub async fn next_chunk(&mut self) -> Option<Bytes> {
         if self.read == self.received.len() && !self.pull().await {
             return None;
@@ -2392,7 +2555,9 @@ impl TestStream<'_> {
     ///
     /// # Panics
     ///
-    /// Panics when the body fails part-way, or a record is not UTF-8.
+    /// Panics when the body fails part-way, or a record is not UTF-8, and,
+    /// from a [`strict`](TestClient::strict) client, when the body ends not
+    /// conforming.
     pub async fn next_event(&mut self) -> Option<TestEvent> {
         let delimiter = EVENT_DELIMITER.as_bytes();
         loop {
@@ -2422,7 +2587,8 @@ impl TestStream<'_> {
     ///
     /// # Panics
     ///
-    /// Panics when the body fails part-way.
+    /// Panics when the body fails part-way, and, from a
+    /// [`strict`](TestClient::strict) client, when it ends not conforming.
     pub async fn finish(mut self) -> TestResponse {
         while self.pull().await {}
         let body = self.received.freeze();
@@ -2472,6 +2638,7 @@ impl TestStream<'_> {
             .lock()
             .expect("a test client whose recorder panicked cannot be written to")[self.record]
             .body = Some(body);
+        check_strictly(self.strict, self.observed, self.record);
         false
     }
 
@@ -2731,10 +2898,7 @@ impl TestResponse {
     /// differs; and when its `status` member disagrees with the status line.
     #[track_caller]
     pub fn assert_problem(&self, status: impl IntoStatus, type_uri: &str) -> &Self {
-        self.assert_status(status);
-        self.assert_content_type(PROBLEM_JSON);
-
-        let problem = self.problem();
+        let problem = self.assert_problem_of(status);
         let type_uri = self.problem_type(type_uri);
         let type_uri = type_uri.as_ref();
         assert!(
@@ -2744,6 +2908,24 @@ impl TestResponse {
             problem.type_uri,
             self.rendered_body()
         );
+        self.assert_status_member(&problem);
+        self
+    }
+
+    /// [`assert_problem`](Self::assert_problem)'s checks before the type:
+    /// the status, the media type, and a body that is a problem document,
+    /// which it returns.
+    #[track_caller]
+    fn assert_problem_of(&self, status: impl IntoStatus) -> TestProblem {
+        self.assert_status(status);
+        self.assert_content_type(PROBLEM_JSON);
+        self.problem()
+    }
+
+    /// Asserts that `problem`'s `status` member, where it carries one, names
+    /// the status line, which RFC 9457 section 3.1.2 binds a generator to.
+    #[track_caller]
+    fn assert_status_member(&self, problem: &TestProblem) {
         if let Some(member) = problem.status {
             assert!(
                 member == self.status().as_u16(),
@@ -2753,7 +2935,15 @@ impl TestResponse {
                 self.rendered_body()
             );
         }
-        self
+    }
+
+    /// Asserts that this response is `status` as a problem document whose
+    /// `status` member, where it carries one, agrees: what
+    /// [`assert_problem`](Self::assert_problem) asserts but the type.
+    #[track_caller]
+    fn assert_untyped_problem(&self, status: StatusCode) {
+        let problem = self.assert_problem_of(status);
+        self.assert_status_member(&problem);
     }
 
     /// Asserts that this response is an RFC 9457 problem whose extension

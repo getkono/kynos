@@ -1045,7 +1045,7 @@ struct Backoff {
 /// Declares `Stamp` on every response.
 struct Stamping;
 
-impl kynos::middleware::Interceptor<()> for Stamping {
+impl<C: Sync + 'static> kynos::middleware::Interceptor<C> for Stamping {
     type Reads = ();
     type Adds = Stamp;
     type Short = std::convert::Infallible;
@@ -1056,8 +1056,8 @@ impl kynos::middleware::Interceptor<()> for Stamping {
         &self,
         request: kynos::http::Request,
         (): (),
-        (): &(),
-        next: kynos::middleware::Next<'_, ()>,
+        _: &C,
+        next: kynos::middleware::Next<'_, C>,
     ) -> Result<kynos::middleware::Continued<Stamp>, std::convert::Infallible> {
         Ok(next.run(request).await.with_headers(Stamp {
             deployment: "eu-1".to_owned(),
@@ -1068,7 +1068,7 @@ impl kynos::middleware::Interceptor<()> for Stamping {
 /// Declares `Backoff` on problem responses.
 struct BackingOff;
 
-impl kynos::middleware::Interceptor<()> for BackingOff {
+impl<C: Sync + 'static> kynos::middleware::Interceptor<C> for BackingOff {
     type Reads = ();
     type Adds = Backoff;
     type Short = std::convert::Infallible;
@@ -1079,8 +1079,8 @@ impl kynos::middleware::Interceptor<()> for BackingOff {
         &self,
         request: kynos::http::Request,
         (): (),
-        (): &(),
-        next: kynos::middleware::Next<'_, ()>,
+        _: &C,
+        next: kynos::middleware::Next<'_, C>,
     ) -> Result<kynos::middleware::Continued<Backoff>, std::convert::Infallible> {
         Ok(next.run(request).await.with_headers(Backoff { seconds: 1 }))
     }
@@ -1116,17 +1116,25 @@ fn placed<I: kynos::middleware::Interceptor<()>>(interceptor: I) -> kynos::opena
     operation
 }
 
+/// Every response but the router's recovered 500, which
+/// `a_placement_leaves_the_500_a_recovery_around_it_answers` holds.
 #[test]
 fn an_interceptor_adding_on_every_response_is_declared_on_each_one() {
     let operation = placed(Stamping);
 
-    for status in operation.responses.responses.keys() {
-        let declared = declared_headers(&operation, status).expect("a declared status");
-        assert!(
-            declared.contains(&"X-Stamp".to_owned()),
-            "{status} declares {declared:?}"
-        );
-    }
+    let declaring: BTreeSet<&str> = operation
+        .responses
+        .responses
+        .keys()
+        .filter(|status| {
+            declared_headers(&operation, status)
+                .expect("a declared status")
+                .contains(&"X-Stamp".to_owned())
+        })
+        .map(String::as_str)
+        .collect();
+
+    assert_eq!(declaring, BTreeSet::from(["204", "400", "408"]));
 }
 
 #[test]
@@ -1145,8 +1153,187 @@ fn an_interceptor_adding_on_problems_is_declared_on_problem_responses_alone() {
         .map(String::as_str)
         .collect();
 
-    // 204 carries no body, so no problem document either.
-    assert_eq!(declaring, BTreeSet::from(["400", "408", "500"]));
+    // 204 carries no body, so no problem document either; the recovered 500
+    // is answered around the interceptor.
+    assert_eq!(declaring, BTreeSet::from(["400", "408"]));
+}
+
+/// A panic the router or a group recovers is answered around every
+/// interceptor of both scopes, so the 500 that recovery declares goes out
+/// without any header one of them adds, and a deferred placement leaves it
+/// alone rather than describing a header the wire never carries.
+#[test]
+fn a_placement_leaves_the_500_a_recovery_around_it_answers() {
+    for operation in [placed(Stamping), placed(BackingOff)] {
+        assert_eq!(declared_headers(&operation, "500"), Some(Vec::new()));
+    }
+}
+
+async fn gives_up() -> NoContent {
+    panic!("the handler gave up")
+}
+
+/// An endpoint's own recovery sits inside the router's and groups'
+/// interceptors and around its own, so its 500 carries the first and not the
+/// second, and is described so.
+#[test]
+fn a_placement_reaches_the_500_an_endpoint_inside_it_recovers() {
+    let document = Router::<()>::new()
+        .intercept(Stamping)
+        .mount(
+            EndpointBuilder::new(
+                kynos::openapi::Method::Get,
+                kynos::openapi::PathTemplate::parse("/recovering").expect("a valid path"),
+                gives_up,
+            )
+            .intercept(BackingOff)
+            .catch_panics(),
+        )
+        .openapi()
+        .expect("a describable router");
+    let operation = operation(&document, "/recovering");
+
+    assert_eq!(
+        declared_headers(&operation, "500"),
+        Some(vec!["X-Stamp".to_owned()])
+    );
+}
+
+/// Under both an endpoint's recovery and the router's, the router's header
+/// rides the 500 of a panic in the handler and not one in an interceptor, so
+/// it is declared without being required; the endpoint's own rides neither.
+#[test]
+fn a_placement_declares_a_500_two_recoveries_answer_by_what_each_carries() {
+    let document = Router::<()>::new()
+        .catch_panics()
+        .intercept(Stamping)
+        .mount(
+            EndpointBuilder::new(
+                kynos::openapi::Method::Get,
+                kynos::openapi::PathTemplate::parse("/recovering").expect("a valid path"),
+                gives_up,
+            )
+            .intercept(BackingOff)
+            .catch_panics(),
+        )
+        .openapi()
+        .expect("a describable router");
+    let operation = operation(&document, "/recovering");
+
+    let Some(kynos::openapi::RefOr::Item(response)) = operation.responses.responses.get("500")
+    else {
+        panic!("the 500 is declared in place");
+    };
+    let declared: Vec<_> = response.headers.keys().collect();
+    assert_eq!(declared, ["X-Stamp"]);
+    let Some(kynos::openapi::RefOr::Item(header)) = response.headers.get("X-Stamp") else {
+        panic!("`X-Stamp` is declared in place");
+    };
+    assert_ne!(header.required, Some(true));
+}
+
+/// Under a group's `guard_first`, an endpoint's recovery also answers a panic
+/// in its guard, at the guard's point: outside every interceptor mounted after
+/// `guard_first()`. So a header the router adds rides each 500 and stays
+/// required, and one the group adds after that point rides the handler's 500
+/// and not the guard's, so it is declared without being required.
+#[test]
+fn a_placement_declares_the_500_a_guard_run_first_recovers_by_its_point() {
+    let document = Router::<Guarded>::new()
+        .intercept(Stamping)
+        .group(
+            Group::new("/api")
+                .guard_first()
+                .intercept(BackingOff)
+                .mount(
+                    EndpointBuilder::new(
+                        kynos::openapi::Method::Get,
+                        kynos::openapi::PathTemplate::parse("/me").expect("a valid path"),
+                        me,
+                    )
+                    .catch_panics(),
+                ),
+        )
+        .openapi()
+        .expect("a describable router");
+    let operation = operation(&document, "/api/me");
+
+    let Some(kynos::openapi::RefOr::Item(response)) = operation.responses.responses.get("500")
+    else {
+        panic!("the 500 is declared in place");
+    };
+    let required = |name: &str| {
+        let Some(kynos::openapi::RefOr::Item(header)) = response.headers.get(name) else {
+            panic!("the 500 declares `{name}` in place");
+        };
+        header.required == Some(true)
+    };
+    assert!(required("X-Stamp"), "the router's header rides every 500");
+    assert!(
+        !required("X-Backoff"),
+        "the group's header misses the guard's 500"
+    );
+}
+
+/// An extractor declaring a 500 of its own, which passes through every
+/// interceptor.
+struct Failing;
+
+impl kynos::extract::describe::Describe for Failing {
+    fn describe(operation: &mut kynos::router::operation::OperationCx<'_>) {
+        operation.add_responses(
+            &kynos::openapi::Responses::new()
+                .with(500, kynos::openapi::Response::new("the store failed")),
+        );
+    }
+}
+
+impl<C: Sync> kynos::extract::FromRequestParts<C> for Failing {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut kynos::http::Parts,
+        context: &C,
+    ) -> Result<Self, Self::Rejection> {
+        let _ = (parts, context);
+        Ok(Self)
+    }
+}
+
+#[kynos::get("/failing")]
+async fn failing(checked: Failing) -> NoContent {
+    let _ = checked;
+    NoContent
+}
+
+/// A 500 the operation declares itself and a recovery around the interceptor
+/// also answers carries the header on some responses and not others, so it
+/// is declared there but not required.
+#[test]
+fn a_placement_declares_a_500_a_recovery_shares_as_optional() {
+    let document = Router::<()>::new()
+        .catch_panics()
+        .intercept(Stamping)
+        .mount(kynos::routes![failing])
+        .openapi()
+        .expect("a describable router");
+    let operation = operation(&document, "/failing");
+
+    let header = |status: &str| {
+        let Some(kynos::openapi::RefOr::Item(response)) = operation.responses.responses.get(status)
+        else {
+            panic!("{status} is declared in place");
+        };
+        let Some(kynos::openapi::RefOr::Item(header)) = response.headers.get("X-Stamp") else {
+            panic!("{status} declares `X-Stamp` in place");
+        };
+        header.clone()
+    };
+    assert_eq!(header("204").required, Some(true));
+    let mut shared = header("500");
+    assert_ne!(shared.required, Some(true));
+    shared.required = Some(true);
+    assert_eq!(shared, header("204"), "only `required` differs");
 }
 
 /// An extractor declaring a 422 whose problem document is keyed in another
@@ -1207,10 +1394,21 @@ fn an_interceptor_adding_on_problems_matches_the_problem_media_type_loosely() {
     );
 }
 
-/// The `$ref` an extractor declares its 503 as.
+/// The `$ref` an extractor declares its 503 as, overriding what the component
+/// says of itself.
 fn unavailable() -> kynos::openapi::RefOr<kynos::openapi::Response> {
-    kynos::openapi::RefOr::Ref(kynos::openapi::Ref::response("Unavailable"))
+    kynos::openapi::RefOr::Ref(
+        kynos::openapi::Ref::response("Unavailable")
+            .with_summary(UNAVAILABLE_SUMMARY)
+            .with_description(UNAVAILABLE_DESCRIPTION),
+    )
 }
+
+/// The summary `unavailable` overrides its component's with.
+const UNAVAILABLE_SUMMARY: &str = "Draining";
+
+/// The description `unavailable` overrides its component's with.
+const UNAVAILABLE_DESCRIPTION: &str = "the store is draining";
 
 /// An extractor declaring an inline problem 422 and a 503 held as a `$ref`.
 struct Referencing;
@@ -1250,28 +1448,97 @@ async fn referencing(checked: Referencing) -> NoContent {
     NoContent
 }
 
-/// A response held as a `$ref` is left as written by both deferred
-/// placements, as `Placement` promises: its headers live where it is defined,
-/// which the operation does not own.
+/// The same handler as `referencing`, at a path of its own.
+#[kynos::get("/referencing-too")]
+async fn referencing_too(checked: Referencing) -> NoContent {
+    let _ = checked;
+    NoContent
+}
+
+/// `referencing`, describing the `HEAD` it answers.
+#[kynos::get("/referencing-head", head)]
+async fn referencing_head(checked: Referencing) -> NoContent {
+    let _ = checked;
+    NoContent
+}
+
+/// Declares the `Unavailable` component `Referencing` refers to, as `response`.
+fn declaring_unavailable(response: kynos::openapi::Response) -> impl Fn(&mut Document) {
+    move |document| {
+        document.components.responses.insert(
+            "Unavailable".to_owned(),
+            kynos::openapi::RefOr::Item(response.clone()),
+        );
+    }
+}
+
+/// An `Unavailable` answered with a problem document.
+fn unavailable_problem() -> kynos::openapi::Response {
+    kynos::openapi::Response::with_content(
+        "unavailable",
+        "application/problem+json",
+        kynos::openapi::MediaType::new(kynos::openapi::Schema::Bool(true)),
+    )
+}
+
+/// The `$ref` the operation at `path` and `method` declares under `status`,
+/// in the document as published.
+fn written(
+    document: &Document,
+    path: &str,
+    method: kynos::openapi::Method,
+    status: &str,
+) -> kynos::openapi::RefOr<kynos::openapi::Response> {
+    document
+        .paths
+        .items
+        .get(path)
+        .and_then(|item| item.operation(method))
+        .and_then(|operation| operation.responses.responses.get(status))
+        .cloned()
+        .unwrap_or_else(|| panic!("{method:?} {path} declares {status}"))
+}
+
+/// The header names the published `Unavailable` component declares.
+fn unavailable_headers(document: &Document) -> Vec<String> {
+    let Some(kynos::openapi::RefOr::Item(response)) =
+        document.components.responses.get("Unavailable")
+    else {
+        panic!("`Unavailable` is declared in place");
+    };
+    response.headers.keys().cloned().collect()
+}
+
+/// A response held as a `$ref` that every reference to which is covered gets
+/// each deferred placement's header where it is defined, under the name the
+/// application gave it, and every reference to it stays one.
 #[test]
-fn an_interceptor_adding_on_every_response_or_problems_leaves_a_ref_alone() {
+fn an_interceptor_adding_on_every_response_or_problems_files_on_a_ref_every_referrer_shares() {
     let document = Router::<()>::new()
         .intercept(Stamping)
         .intercept(BackingOff)
         .mount(kynos::routes![referencing])
+        .map_openapi(declaring_unavailable(unavailable_problem()))
         .openapi()
         .expect("a describable router");
-    let operation = operation(&document, "/referencing");
 
     assert_eq!(
-        operation.responses.responses.get("503"),
-        Some(&unavailable()),
-        "the `$ref` was replaced or reached into"
+        written(
+            &document,
+            "/referencing",
+            kynos::openapi::Method::Get,
+            "503"
+        ),
+        unavailable(),
+        "the `$ref` was replaced"
+    );
+    assert_eq!(
+        unavailable_headers(&document),
+        vec!["X-Stamp".to_owned(), "X-Backoff".to_owned()]
     );
 
-    // The controls: each placement did file its header on the inline
-    // responses it reaches, so the `$ref` above was skipped rather than never
-    // visited.
+    // The controls: the inline responses carry what they did before.
+    let operation = operation(&document, "/referencing");
     assert_eq!(
         declared_headers(&operation, "422"),
         Some(vec!["X-Stamp".to_owned(), "X-Backoff".to_owned()])
@@ -1280,6 +1547,342 @@ fn an_interceptor_adding_on_every_response_or_problems_leaves_a_ref_alone() {
         declared_headers(&operation, "204"),
         Some(vec!["X-Stamp".to_owned()])
     );
+}
+
+/// `Problems` reads what the `$ref` names: a referent with no problem
+/// document is not reached, while `Every` still is.
+#[test]
+fn a_problems_placement_reaches_a_ref_by_what_it_names() {
+    let document = Router::<()>::new()
+        .intercept(Stamping)
+        .intercept(BackingOff)
+        .mount(kynos::routes![referencing])
+        .map_openapi(declaring_unavailable(kynos::openapi::Response::new(
+            "unavailable",
+        )))
+        .openapi()
+        .expect("a describable router");
+
+    assert_eq!(unavailable_headers(&document), vec!["X-Stamp".to_owned()]);
+}
+
+/// A response component some reference reaches uncovered stays as written,
+/// and each covered reference is replaced by a copy carrying the header, so
+/// neither operation is described with a header it does not send, or without
+/// one it does.
+#[test]
+fn a_ref_an_uncovered_operation_shares_is_copied_where_the_header_rides() {
+    let document = Router::<()>::new()
+        .mount(kynos::routes![referencing])
+        .group(
+            Group::<()>::new("/stamped")
+                .intercept(Stamping)
+                .mount(kynos::routes![referencing_too]),
+        )
+        .map_openapi(declaring_unavailable(unavailable_problem()))
+        .openapi()
+        .expect("a describable router");
+
+    assert_eq!(unavailable_headers(&document), Vec::<String>::new());
+    assert_eq!(
+        written(
+            &document,
+            "/referencing",
+            kynos::openapi::Method::Get,
+            "503"
+        ),
+        unavailable()
+    );
+    let kynos::openapi::RefOr::Item(copy) = written(
+        &document,
+        "/stamped/referencing-too",
+        kynos::openapi::Method::Get,
+        "503",
+    ) else {
+        panic!("the covered reference is replaced by a copy");
+    };
+    let mut expected = unavailable_problem();
+    expected.headers = copy.headers.clone();
+    expected.description = Some(UNAVAILABLE_DESCRIPTION.to_owned());
+    #[cfg(feature = "openapi32")]
+    {
+        expected.summary = Some(UNAVAILABLE_SUMMARY.to_owned());
+    }
+    assert_eq!(
+        copy, expected,
+        "the copy is the component, under the reference's own description, plus its header"
+    );
+    assert_eq!(copy.headers.keys().collect::<Vec<_>>(), vec!["X-Stamp"]);
+}
+
+/// The `HEAD` a covered `GET` describes refers where the `GET` does under the
+/// same chain, so it counts as a covered reference rather than as one that
+/// keeps the header off the component. The `GET` still refers; the `HEAD`
+/// is then derived again from the filed component, so it declares that
+/// header and none of the component's content.
+#[test]
+fn a_head_a_covered_get_describes_is_a_covered_reference() {
+    let document = Router::<()>::new()
+        .intercept(Stamping)
+        .mount(kynos::routes![referencing_head])
+        .map_openapi(declaring_unavailable(unavailable_problem()))
+        .openapi()
+        .expect("a describable router");
+
+    assert_eq!(unavailable_headers(&document), vec!["X-Stamp".to_owned()]);
+    assert_eq!(
+        written(
+            &document,
+            "/referencing-head",
+            kynos::openapi::Method::Get,
+            "503"
+        ),
+        unavailable(),
+        "the GET still refers"
+    );
+    let kynos::openapi::RefOr::Item(head) = written(
+        &document,
+        "/referencing-head",
+        kynos::openapi::Method::Head,
+        "503",
+    ) else {
+        panic!("the HEAD's reference to a component with content is inlined");
+    };
+    assert!(head.content.is_empty(), "{head:?}");
+    assert_eq!(head.headers.keys().collect::<Vec<_>>(), vec!["X-Stamp"]);
+}
+
+/// The copy written in place of a covered `HEAD`'s reference is its `GET`'s
+/// without content, as the `HEAD` is answered (RFC 9110 section 9.3.2).
+#[test]
+fn a_heads_copy_of_a_ref_carries_no_content() {
+    let document = Router::<()>::new()
+        .mount(kynos::routes![referencing])
+        .group(
+            Group::<()>::new("/stamped")
+                .intercept(Stamping)
+                .mount(kynos::routes![referencing_head]),
+        )
+        .map_openapi(declaring_unavailable(unavailable_problem()))
+        .openapi()
+        .expect("a describable router");
+
+    assert_eq!(unavailable_headers(&document), Vec::<String>::new());
+    let copy = |method| {
+        let kynos::openapi::RefOr::Item(copy) =
+            written(&document, "/stamped/referencing-head", method, "503")
+        else {
+            panic!("the covered {method:?} reference is replaced by a copy");
+        };
+        copy
+    };
+    let (get, head) = (
+        copy(kynos::openapi::Method::Get),
+        copy(kynos::openapi::Method::Head),
+    );
+    assert!(head.content.is_empty(), "the `HEAD` copy carries content");
+    let mut expected = get;
+    expected.content.clear();
+    assert_eq!(
+        head, expected,
+        "the `HEAD` copy is its `GET`'s, less content"
+    );
+}
+
+/// An extractor declaring its 200 as a `$ref` to `Report`, a component only
+/// an edit adds, whose content a `Problems` placement does not reach.
+struct Reporting;
+
+impl kynos::extract::describe::Describe for Reporting {
+    fn describe(operation: &mut kynos::router::operation::OperationCx<'_>) {
+        operation.add_responses(&kynos::openapi::Responses::new().with_pattern(
+            kynos::openapi::StatusPattern::Code(200),
+            kynos::openapi::RefOr::Ref(kynos::openapi::Ref::response("Report")),
+        ));
+    }
+}
+
+impl<C: Sync> kynos::extract::FromRequestParts<C> for Reporting {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut kynos::http::Parts,
+        context: &C,
+    ) -> Result<Self, Self::Rejection> {
+        let _ = (parts, context);
+        Ok(Self)
+    }
+}
+
+/// `referencing_head`, whose `GET` also declares `Reporting`'s 200.
+#[kynos::get("/reporting-head", head)]
+async fn reporting_head(checked: Referencing, report: Reporting) -> NoContent {
+    let _ = (checked, report);
+    NoContent
+}
+
+/// Filing a header by copying a covered `HEAD`'s reference is not an edit
+/// of that `HEAD`: its other `$ref`, to a component an edit adds with
+/// content no placement reaches, is still inlined without that content.
+#[test]
+fn a_heads_ref_beside_a_copied_one_is_inlined_without_content() {
+    let document = Router::<()>::new()
+        .mount(kynos::routes![referencing])
+        .group(
+            Group::<()>::new("/backed-off")
+                .intercept(BackingOff)
+                .mount(kynos::routes![reporting_head]),
+        )
+        .map_openapi(|document| {
+            declaring_unavailable(unavailable_problem())(document);
+            document.components.responses.insert(
+                "Report".to_owned(),
+                kynos::openapi::RefOr::Item(kynos::openapi::Response::with_content(
+                    "the report",
+                    "application/json",
+                    kynos::openapi::MediaType::new(kynos::openapi::Schema::Bool(true)),
+                )),
+            );
+        })
+        .openapi()
+        .expect("a describable router");
+
+    let path = "/backed-off/reporting-head";
+    assert_eq!(
+        written(&document, path, kynos::openapi::Method::Get, "200"),
+        kynos::openapi::RefOr::Ref(kynos::openapi::Ref::response("Report")),
+        "the GET still refers"
+    );
+    let inlined = |status| {
+        let kynos::openapi::RefOr::Item(response) =
+            written(&document, path, kynos::openapi::Method::Head, status)
+        else {
+            panic!("the HEAD's {status} is inlined");
+        };
+        assert!(response.content.is_empty(), "{response:?}");
+        response
+    };
+    assert_eq!(
+        inlined("503").headers.keys().collect::<Vec<_>>(),
+        vec!["X-Backoff"],
+        "the copy filing wrote"
+    );
+    assert_eq!(inlined("200").description.as_deref(), Some("the report"));
+}
+
+/// Where every reference is covered but one operation's header differs from
+/// another's under the same name, filing either on the component describes
+/// the other operation wrongly, so the component stays bare and each
+/// reference is replaced by a copy carrying its own.
+#[test]
+fn a_ref_every_referrer_covers_differently_is_copied_per_referrer() {
+    let document = Router::<()>::new()
+        .group(
+            Group::<()>::new("/stamped")
+                .intercept(Stamping)
+                .mount(kynos::routes![referencing]),
+        )
+        .group(
+            Group::<()>::new("/zoned")
+                .intercept(Zoning)
+                .mount(kynos::routes![referencing_too]),
+        )
+        .map_openapi(declaring_unavailable(unavailable_problem()))
+        .openapi()
+        .expect("a describable router");
+
+    assert_eq!(unavailable_headers(&document), Vec::<String>::new());
+    let stamp = |path: &str| {
+        let operation = operation(&document, path);
+        let header = |status: &str| {
+            let Some(kynos::openapi::RefOr::Item(response)) =
+                operation.responses.responses.get(status)
+            else {
+                panic!("{path} declares {status} in place");
+            };
+            response
+                .headers
+                .get("X-Stamp")
+                .cloned()
+                .unwrap_or_else(|| panic!("{path}'s {status} declares `X-Stamp`"))
+        };
+        let copied = header("503");
+        assert_eq!(
+            copied,
+            header("204"),
+            "{path}'s copy carries its own header"
+        );
+        copied
+    };
+    assert_ne!(
+        stamp("/stamped/referencing"),
+        stamp("/zoned/referencing-too")
+    );
+}
+
+/// A field written onto every response under `Stamp`'s name, as a number.
+#[derive(kynos::HeaderParams)]
+struct Zone {
+    /// Which zone answered.
+    #[header(rename = "X-Stamp")]
+    zone: u64,
+}
+
+/// Declares `Zone` on every response.
+struct Zoning;
+
+impl<C: Sync + 'static> kynos::middleware::Interceptor<C> for Zoning {
+    type Reads = ();
+    type Adds = Zone;
+    type Short = std::convert::Infallible;
+
+    const ADDS_ON: kynos::middleware::Placement = kynos::middleware::Placement::Every;
+
+    async fn intercept(
+        &self,
+        request: kynos::http::Request,
+        (): (),
+        _: &C,
+        next: kynos::middleware::Next<'_, C>,
+    ) -> Result<kynos::middleware::Continued<Zone>, std::convert::Infallible> {
+        Ok(next.run(request).await.with_headers(Zone { zone: 1 }))
+    }
+}
+
+/// An edit that points the operation's reference elsewhere is the
+/// application's account of that response, so neither component is touched.
+#[test]
+fn a_reference_an_edit_rewrote_is_left_alone() {
+    let document = Router::<()>::new()
+        .intercept(Stamping)
+        .mount(kynos::routes![referencing])
+        .map_openapi(declaring_unavailable(unavailable_problem()))
+        .map_openapi(|document| {
+            document.components.responses.insert(
+                "Overloaded".to_owned(),
+                kynos::openapi::RefOr::Item(unavailable_problem()),
+            );
+            let operation = document
+                .paths
+                .items
+                .get_mut("/referencing")
+                .and_then(|item| item.operation_mut(kynos::openapi::Method::Get))
+                .expect("a described operation");
+            operation.responses.responses.insert(
+                "503".to_owned(),
+                kynos::openapi::RefOr::Ref(kynos::openapi::Ref::response("Overloaded")),
+            );
+        })
+        .openapi()
+        .expect("a describable router");
+
+    assert_eq!(unavailable_headers(&document), Vec::<String>::new());
+    let Some(kynos::openapi::RefOr::Item(overloaded)) =
+        document.components.responses.get("Overloaded")
+    else {
+        panic!("`Overloaded` is declared in place");
+    };
+    assert!(overloaded.headers.is_empty());
 }
 
 // --- Scope in the document's tags -------------------------------------------
@@ -3844,6 +4447,91 @@ fn a_route_attributes_head_describes_what_the_builders_does() {
             .clone()
     };
     assert_eq!(head(&attributed), head(&built));
+}
+
+/// `referencing`, describing the HEAD it answers; its 503 is the `$ref`
+/// `Referencing` declares, to a component only an edit adds.
+#[kynos::get("/referencing/described-head", head)]
+async fn referencing_described_head(checked: Referencing) -> NoContent {
+    let _ = checked;
+    NoContent
+}
+
+/// The described HEAD's 503 at `/referencing/described-head`, if any.
+fn described_head_503(
+    document: &Document,
+) -> Option<kynos::openapi::RefOr<kynos::openapi::Response>> {
+    document.paths.items["/referencing/described-head"]
+        .operation(kynos::openapi::Method::Head)
+        .map(|head| head.responses.responses["503"].clone())
+}
+
+/// A described HEAD's `$ref` to a component an edit adds with content is
+/// inlined without that content, as one to a component the router declared
+/// is, while the GET keeps its `$ref`: the HEAD sends no body (RFC 9110
+/// section 9.3.2) whichever declared the component.
+#[test]
+fn a_described_heads_ref_to_an_edited_in_component_is_inlined_without_content() {
+    let document = Router::<()>::new()
+        .mount(kynos::routes![referencing_described_head])
+        .map_openapi(declaring_unavailable(unavailable_problem()))
+        .openapi()
+        .expect("a describable router");
+
+    let get = &document.paths.items["/referencing/described-head"]
+        .operation(kynos::openapi::Method::Get)
+        .expect("the GET")
+        .responses
+        .responses["503"];
+    assert_eq!(get, &unavailable());
+
+    let Some(kynos::openapi::RefOr::Item(head)) = described_head_503(&document) else {
+        panic!("the HEAD's 503 is inlined");
+    };
+    assert!(head.content.is_empty(), "{head:?}");
+    assert_eq!(head.description.as_deref(), Some(UNAVAILABLE_DESCRIPTION));
+}
+
+/// A described HEAD an edit rewrote is the application's account of it, so
+/// its `$ref` stays as the edit left it; one an edit removed is not derived
+/// back, and stays refused as the removal of an operation the router serves.
+#[test]
+fn a_described_head_an_edit_rewrote_or_removed_is_left_as_edited() {
+    let rewritten = Router::<()>::new()
+        .mount(kynos::routes![referencing_described_head])
+        .map_openapi(|document| {
+            declaring_unavailable(unavailable_problem())(document);
+            let head = document
+                .paths
+                .items
+                .get_mut("/referencing/described-head")
+                .and_then(|item| item.operation_mut(kynos::openapi::Method::Head))
+                .expect("the described HEAD");
+            head.summary = Some("Whether the report is available.".to_owned());
+        })
+        .openapi()
+        .expect("a describable router");
+    assert_eq!(described_head_503(&rewritten), Some(unavailable()));
+
+    let removed = Router::<()>::new()
+        .mount(kynos::routes![referencing_described_head])
+        .map_openapi(|document| {
+            declaring_unavailable(unavailable_problem())(document);
+            let item = document
+                .paths
+                .items
+                .get_mut("/referencing/described-head")
+                .expect("the path");
+            assert!(item.head.take().is_some(), "the described HEAD");
+        });
+    let located = violations_like(&removed, |error| {
+        matches!(
+            error,
+            RouterError::MappedOperation { method: kynos::openapi::Method::Head, path }
+                if path == "/referencing/described-head"
+        )
+    });
+    assert_eq!(located, ["#/paths/~1referencing~1described-head/head"]);
 }
 
 /// The router's violations of `error`'s kind, by location.

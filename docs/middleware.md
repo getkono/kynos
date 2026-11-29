@@ -171,13 +171,40 @@ author knows, so the author declares it:
 `Short` and panic recovery's 500 are declared, so a response contributed after
 the interceptor is described is still reached. `Success` is filed on the spot,
 as it always was, so a default interceptor's document is unchanged. None of the
-three mints a response or reaches into a `$ref`, and a header the response
-already declares under that name keeps its entry.
+three mints a response, and a header the response already declares under that
+name keeps its entry. A Kynos refusal is no `$ref` here: it is described in
+place, and only the finished document shares it under `components/responses`,
+under a separate entry for operations declaring it with different headers.
 
-`Every` and `Problems` are claims, and the framework does not narrow them to
-what passes through the interceptor. They overstate by any response its
+A `$ref` the application writes itself names a component that exists only once
+its `map_openapi` edits run, after every operation is finished. `Every` and
+`Problems` therefore wait for them, and then read the component, so `Problems`
+reaches it only for a problem document. Where every reference to the component
+is covered by the header alike — the `HEAD` a covered `GET` describes is one —
+the header is filed on the component, under the application's name. Otherwise
+the component stays as written for the operations the header does not ride,
+and each covered reference is replaced by a copy carrying it, its own
+`description` kept and, on a `HEAD`, its content dropped; sharing may then name those copies again. Filing on the
+component regardless would describe the header on an operation that never
+sends it, and leaving it off would describe one that does without it. A
+reference an edit rewrote or moved is the application's account of that
+response, and is left alone, as is every `$ref` under `Success`, which is
+filed before any edit runs.
+
+The one response they leave out is the 500 of a panic recovered around the
+interceptor, which never passes through it: a router's or group's
+`catch_panics` wraps every interceptor of both scopes, and an endpoint's wraps
+its own. Under a scope's `guard_first`, an endpoint's also answers a panic in
+its guard at the guard's point, so that 500 misses every interceptor mounted
+after `guard_first()` as well. Its header is left off that 500, or declared
+without `required` where another 500 the operation answers with, its own or
+the handler's recovered one, does pass through.
+
+Beyond that 500, `Every` and `Problems` are claims, and the framework does not
+narrow them to what passes through the interceptor. They overstate by any response its
 `with_headers` never sees and it writes nothing onto itself — an outer
-interceptor's short circuit, for one — as `Success` understates by every
+interceptor's short circuit, for one, or the refusal of a guard a
+`guard_first()` before it runs ahead — as `Success` understates by every
 failure the group rides.
 
 A body is declared nowhere at all — `Continued::take_body` and
@@ -1718,7 +1745,7 @@ accept the form a sender must not generate.
 
 `stale-while-revalidate` and `stale-if-error` are absent, and not as an
 oversight: the revalidation is a background task — a `tokio::spawn` outside
-`server/` — which would be a seventh row in the runtime allowance table for a
+`server/` — which would be an eighth row in the runtime allowance table for a
 nicety, and a stale response is one the operation's description has no way to
 mark.
 
@@ -1823,18 +1850,21 @@ everything that passes through it, so every response beneath it carries the
 group: the handler's, an extractor's or guard's refusal, an inner
 interceptor's short circuit, the 500 of a panic an endpoint's own
 `catch_panics` recovered, and the router's own 404. What is answered outside
-it goes without: an interceptor mounted before it, and a panic recovered by a
+it goes without: an interceptor mounted before it, a panic recovered by a
 router's or group's `catch_panics`, whose recovery wraps every interceptor of
-both scopes. So mount it with the first `intercept` call. `tests/middleware.rs`
+both scopes, and a guard that a `guard_first()` called before the stamp runs
+outside it, its refusal and its recovered panic alike. So mount it with the first `intercept` call. `tests/middleware.rs`
 holds both sides.
 
-The description says the same as far as a placement reaches: the group, with
-each fixed field's `const`, on every response an operation declares in place.
-A response it refers to, such as the shared `components/responses` entry a
-Kynos refusal or a recovered panic is declared by, is left alone, since no
-placement reaches into a `$ref`: that entry is shared with operations the
-stamp may not cover. [#1500](https://github.com/getkono/kynos/issues/1500)
-tracks describing it there.
+The description says the same: the group, with each fixed field's `const`, on
+every response a covered operation declares, a Kynos refusal's included, and
+not on the 500 of a panic recovered around it. A refusal shared under
+`components/responses` carries the group where every operation sharing it is
+stamped, and an operation the stamp does not cover refers to an entry of its
+own. A response the application declares by `$ref` carries it as
+[placement](#declaring-is-not-describing) says: on the component where every
+reference to it is stamped, and on a copy in place of each stamped one
+otherwise.
 
 ## Opaque
 

@@ -44,7 +44,7 @@ Currently wired: `cargo-nextest`, `cargo-llvm-cov`, `cargo-hack`, `convco`,
 `gungraun` over Valgrind, `cargo-fuzz`, rustdoc with
 `missing_docs = "deny"`, and `cargo-semver-checks` — the last through both
 release-plz, at default features and fail-open, and `mise run semver:check`, at
-every feature — `cargo-deny`, `cargo-public-api` on `KYNOS_NIGHTLY`'s
+every feature — `cargo-deny`, `cargo-public-api` on `KYNOS_API_NIGHTLY`'s
 rustdoc, and `cargo-edit`'s `cargo upgrade`, as a report. Not yet present:
 `cargo-udeps`. `criterion` is not on this list and will not be: benchmarks live
 in `kynos-bench`.
@@ -181,6 +181,7 @@ exercises them: a description the corpus does not contain is not covered.
 | correctness | A route with no expressible template is recorded rather than described | [`tests/unchecked.rs`](../crates/kynos/tests/unchecked.rs) asserting a catch-all takes no `paths` key and reaches `x-kynos-opaque-routes` | `enforced` |
 | operability | Metric labels derive from operation IDs, never request paths | [`tests/dispatch.rs`](../crates/kynos/tests/dispatch.rs) asserting `MatchedPath` is the template rather than the request target, so two concrete paths under one template produce one label | `enforced` |
 | correctness | The description a service serves is the description it emits | [`tests/docs.rs`](../crates/kynos/tests/docs.rs), byte-comparing the description route's body against `Router::openapi`'s JSON, and asserting a nested mount moves both routes and the page's pointer with them | `enforced` |
+| correctness | The `HEAD` a `GET` describes declares no response carrying content (RFC 9110 §9.3.2), a `$ref` to a component a `map_openapi` edit adds included, and a `HEAD` an edit rewrote is left as the edit wrote it | `a_described_head_is_its_get_without_content`, `a_described_heads_ref_to_an_edited_in_component_is_inlined_without_content`, `a_head_a_covered_get_describes_is_a_covered_reference`, `a_heads_ref_beside_a_copied_one_is_inlined_without_content` and `a_described_head_an_edit_rewrote_or_removed_is_left_as_edited` in [`tests/description.rs`](../crates/kynos/tests/description.rs); `a_derived_heads_range_ref_to_an_edited_in_component_is_left_out` in [`router/tests.rs`](../crates/kynos/src/router/tests.rs) | `enforced` for the `HEAD` the router derived; `by-design` for one an edit rewrote, which is the application's account of it ([`routing.md`](routing.md#application-level-policies)) |
 
 **The first instruction counts say where a request's work goes, and it is
 rarely routing.** First recorded at rustc 1.97.1 on an AMD EPYC 9V45;
@@ -276,8 +277,8 @@ do not pay.
 counted the same way on one connection with a per-request allocation counter,
 is 14 blocks and 10129 bytes through Kynos and 13 and 9200 through axum 0.8
 over the same hyper; both pay the 8 KiB buffer. Kynos allocates 989 bytes
-axum does not — the dispatch and endpoint futures (432 and 320, below), the
-routing record (120), the read deadline axum's `serve` does not arm (96), the
+axum does not — the dispatch and endpoint futures (440 and 320, below), the
+routing record (112), the read deadline axum's `serve` does not arm (96), the
 handler's own string (13) and the `Connection` handle (8) — and axum 60 Kynos
 does not. Without hyper's buffer, Kynos allocates 1897 bytes a request to
 axum's 968, the near-2× `kynos-bench`'s first sessions recorded against
@@ -306,22 +307,22 @@ decision.** DHAT over `alloc_counter_agreement.static_match`, the same request
 | Was | Site | Decision |
 | --- | --- | --- |
 | 264 B | the handler's future, boxed again by the endpoint's terminal | **removed**: with no interceptors of its own an endpoint awaits the handler in place, inside the box its own future already has |
-| 16 B, 48 B → 88 B → 120 B | `MatchedPath` and `Forwarded`, each its own extension | **merged**: the router inserts one record holding the matched path, the captures and the resolved origin, read back through `MatchedPath`, `Path`, `Forwarded` (an argument, or `Forwarded::of` from a `&Request`) and `ByClientAddress`; a capture's own insert goes the same way. The record's one block is **kept** |
+| 16 B, 48 B → 88 B → 120 B → 112 B | `MatchedPath` and `Forwarded`, each its own extension | **merged**: the router inserts one record holding the matched path, the captures and the resolved origin, read back through `MatchedPath`, `Path`, `Forwarded` (an argument, or `Forwarded::of` from a `&Request`) and `ByClientAddress`; a capture's own insert goes the same way. The record's one block is **kept** |
 | 32 B, 148 B | the extension map's box and its table, on first insert | **kept**: any extension costs them, and a request from the server already pays both for its `Connection` |
 | 1928 B → 1904 B → 432 B → 440 B | the dispatch future, boxed by `Service::call` | **kept**: unboxing it needs a public bound; narrowed below |
 | 920 B → 912 B → 536 B → 320 B | the endpoint's future, boxed by `DynEndpoint` | **kept**: it is the erasure every operation in one table needs; narrowed below |
 
 **Five remain, and none is the router's to remove.** They are
 [`requests.tsv`](../crates/kynos-profile/requests.tsv)'s 1052 bytes for that
-row: the map's box and table (32 and 148), the record (120), and the dispatch
-and endpoint futures (432 and 320).
+row: the map's box and table (32 and 148), the record (112), and the dispatch
+and endpoint futures (440 and 320).
 
 - The dispatch future is boxed because `Service<C>` erases it, and generic
   code calls `Service::call` under no bound on `C`, as `examples/csrf.rs`'s
   `send` and the server's own `serve_http` do. Returning `serve`'s future
   unboxed names one that is `Send` only for `C: Send + Sync + 'static`, so it
   needs that bound on `call`: a breaking change, and the one that would remove
-  the block, carrying its 432 bytes inline in every future awaiting `call`.
+  the block, carrying its 440 bytes inline in every future awaiting `call`.
 - An inline slot instead of either box, used when the future fits, stores an
   erased value in place. Writing one here needs `unsafe`, which the workspace
   forbids. Taking a vetted one, the way `alloc_counter` keeps that rule
@@ -603,8 +604,8 @@ resolves.
 | correctness | An interceptor scoped to methods runs on, and is declared on, only the operations whose method it names, with an undeclared `HEAD` covered exactly when `GET` is | `a_method_scoped_interceptor_runs_only_on_the_methods_it_names`, `an_undeclared_head_is_covered_exactly_when_get_is` and `a_method_scoped_interceptor_is_declared_only_on_the_methods_it_names` in [`tests/interceptors.rs`](../crates/kynos/tests/interceptors.rs); the `guard_first` point recounted per operation in `router/group/tests.rs` | `enforced` |
 | correctness | Two scoped interceptors are compared for a collision only where their methods overlap, since disjoint methods cover no operation in common | the passing and `compile_fail` doctests on `Group::intercept_when`; `interceptors_scoped_to_disjoint_methods_never_meet_on_an_operation` in [`tests/interceptors.rs`](../crates/kynos/tests/interceptors.rs); `two_sets_overlap_exactly_where_they_share_a_method` in `router/group/tests.rs` | `enforced` at compile time, by method set rather than by mounted operation: overlapping sets collide even where no operation declares a shared method ([`middleware.md`](middleware.md#the-order-a-chain-runs-in)) |
 | correctness | An interceptor attaches exactly the header group it declared, and that group writes only the names it declared | `with_headers` on `Continued<()>` alone, pinned by `interceptor_attaches_an_undeclared_header`; the encode-subset `debug_assert` in the one writer, pinned by `a_group_encoding_an_undeclared_field_is_refused` | `enforced` in debug; the assert is compiled out of release |
-| correctness | An interceptor's described response headers land on the responses its `ADDS_ON` names, including those declared after it is described | `an_interceptors_response_header_is_declared_where_a_consumer_resolves_it`, `an_interceptor_adding_on_every_response_is_declared_on_each_one` and `an_interceptor_adding_on_problems_is_declared_on_problem_responses_alone` in [`tests/description.rs`](../crates/kynos/tests/description.rs), over an operation whose 408 and 500 are declared after the interceptor | `enforced` for where the declaration is filed; `by-design` that `Every` and `Problems` are the author's claim, which the framework does not narrow to the responses that pass through the interceptor ([`middleware.md`](middleware.md#declaring-is-not-describing)) |
-| correctness | A `Stamp`'s group reaches every response beneath it, replacing a value the chain set, and is described as its value on every response an operation declares in place | `a_stamp_reaches_every_response_beneath_it`, `what_is_answered_outside_a_stamp_goes_without_it` and `a_stamped_group_is_described_on_every_response_as_its_value` in [`tests/middleware.rs`](../crates/kynos/tests/middleware.rs) | `enforced` beneath it; `by-design` that an interceptor mounted outside it, and a router's or group's panic recovery, answer without the group, which `Placement::Every` overstates ([`middleware.md`](middleware.md#stamped-headers)); `absent` on a response declared by `$ref`, tracked in [#1500](https://github.com/getkono/kynos/issues/1500) |
+| correctness | An interceptor's described response headers land on the responses its `ADDS_ON` names, including those declared after it is described, and never on the 500 of a panic recovered around it | `an_interceptors_response_header_is_declared_where_a_consumer_resolves_it`, `an_interceptor_adding_on_every_response_is_declared_on_each_one` and `an_interceptor_adding_on_problems_is_declared_on_problem_responses_alone` in [`tests/description.rs`](../crates/kynos/tests/description.rs), over an operation whose 408 and 500 are declared after the interceptor; the `a_placement_*` tests there for the router's, an endpoint's and both recoveries, an endpoint's guard a `guard_first` runs ahead, and a 500 the operation also declares | `enforced` for where the declaration is filed and for the recovered 500; `by-design` that `Every` and `Problems` are otherwise the author's claim, which the framework does not narrow to the responses that pass through the interceptor ([`middleware.md`](middleware.md#declaring-is-not-describing)) |
+| correctness | A `Stamp`'s group reaches every response beneath it, replacing a value the chain set, and is described as its value on every response a covered operation declares, a shared Kynos refusal's included, but the 500 of a panic recovered around it | `a_stamp_reaches_every_response_beneath_it`, `what_is_answered_outside_a_stamp_goes_without_it`, `a_stamped_group_is_described_on_every_response_as_its_value` and `a_refusal_shared_beyond_a_stamp_is_named_apart` in [`tests/middleware.rs`](../crates/kynos/tests/middleware.rs); `a_placement_leaves_the_500_a_recovery_around_it_answers`, `a_placement_reaches_the_500_an_endpoint_inside_it_recovers` and `a_placement_declares_a_500_a_recovery_shares_as_optional`, `an_interceptor_adding_on_every_response_or_problems_files_on_a_ref_every_referrer_shares` and `a_ref_an_uncovered_operation_shares_is_copied_where_the_header_rides` in [`tests/description.rs`](../crates/kynos/tests/description.rs) | `enforced` beneath it, on a response the application declares by `$ref` included; `by-design` that an interceptor mounted outside it answers without the group, which `Placement::Every` overstates ([`middleware.md`](middleware.md#stamped-headers)) |
 | performance | A `Stamp` encodes its group once, where it is constructed, and never per response | `a_stamp_encodes_its_group_once` in [`tests/middleware.rs`](../crates/kynos/tests/middleware.rs), counting encodes across requests; the per-request insert is the profile's `interceptors.stamp` row | `enforced` |
 | correctness | An endpoint-scoped interceptor reaching a router through an `Endpoints` collection is checked | — | `absent`, and recorded in [`middleware.md`](middleware.md#what-the-compile-time-check-still-cannot-see): a collection erases what its members carry, and a build-time backstop would need a declaration method on the public `Endpoint` trait — the `contribution` method the design refuses. Use `routes!`. |
 | correctness | Two interceptors covering one operation never write one response header when either writes it from a short circuit | — | `by-design`, and recorded in [`middleware.md`](middleware.md#what-the-framework-computes-and-what-it-does-not): a `Short` response's headers are in no `const`, so `Retry-After` written from a 429 is compared against nothing. A `HEADERS` const on `ShortCircuit` is what would close it, and on a `ShortCircuit` written by hand beside its own `IntoResponse` it would be a declaration beside the behaviour — the `contribution` method the design refuses. Unreachable with what Kynos ships: only one short circuit answers a request |
@@ -729,7 +730,7 @@ which [`tests/panics.rs`](../crates/kynos/tests/panics.rs) holds.
 | performance | Idle memory per connection ≤ TBD at 100k connections | Nightly load test measuring RSS delta | `kynos-bench` |
 | performance | The per-connection state Kynos itself holds inline stays within its recorded ceilings | [`extract/connection/tests.rs`](../crates/kynos/src/extract/connection/tests.rs), asserting `Connection` one pointer wide, narrower than `Inner`, and shared rather than copied on clone, `Inner` ≤ 192 from a measured 176 and `TlsIdentity` ≤ 128 from a measured 72; and [`server/tests.rs`](../crates/kynos/src/server/tests.rs), asserting the configuration cloned per accepted socket — `Http1Config` ≤ 64 from 40, `Http2Config` ≤ 128 from 96, `TransportConfig` ≤ 256 from 200. Every reading is a `size_of`, so what a certificate chain or a server name points at is counted by none of them | `enforced` for the ceilings; the relation to the smallest transport buffer is prose in the same doc comments, since it cannot fail while a ceiling holds |
 | compatibility | The I/O bound on `Server::serve_io` is the only public item naming a tokio type; a pre-bound listener is taken as the standard library's | `mise run api:check`, refusing a `tokio` path in any listed item but the one the `tokio` bullet of [`architecture.md`](architecture.md#what-an-upstream-fix-may-change)'s Public dependencies list names | `enforced` |
-| compatibility | Every `tokio` mention in a published crate outside `crates/kynos/src/server/` appears in the allowance table in [`architecture.md`](architecture.md#runtime-policy), and the table has exactly six rows | `mise run containment:check`, which reads the table rather than restating it, over source stripped of comments, string literals and `#[cfg(test)]` modules | `enforced` |
+| compatibility | Every `tokio` mention in a published crate outside `crates/kynos/src/server/` appears in the allowance table in [`architecture.md`](architecture.md#runtime-policy), and the table has exactly seven rows | `mise run containment:check`, which reads the table rather than restating it, over source stripped of comments, string literals and `#[cfg(test)]` modules | `enforced` |
 
 The last two rows are the enforcement of the tokio-only policy in
 [`architecture.md`](architecture.md#runtime-policy). There is no runtime
@@ -749,7 +750,7 @@ shape, which owes a size guard here and sends resident memory at scale to
 The containment row is written against the enumerated table in
 [`architecture.md`](architecture.md#runtime-policy) rather than against
 `server/` alone, which is checkable in this repository's exhaustiveness idiom:
-a seventh site fails the build. A count asserted only in prose is a count
+an eighth site fails the build. A count asserted only in prose is a count
 nobody is holding.
 
 The HTTP/2 flow-control row was once `blocked-on-dependency`, on the reading
