@@ -53,10 +53,7 @@ impl Half {
                 "The page a human opens. It fetches this API's own description and renders it \
                  in the browser, so this operation sends the page and nothing else."
             }
-            Self::Description => {
-                "This document, byte for byte. It describes every operation this API serves, \
-                 this one included."
-            }
+            Self::Description => "This document, byte for byte. It describes this operation too.",
         }
     }
 }

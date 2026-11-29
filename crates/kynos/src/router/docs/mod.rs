@@ -265,11 +265,17 @@ impl Docs {
     ///
     /// The description half is described by
     /// [`describe_description`](Self::describe_description). There is no page
-    /// on a [`Docs::description_only`], so this does not compile there:
+    /// on a [`Docs::description_only`], so this does not compile there, where
+    /// the same call on a page constructor does:
     ///
     /// ```compile_fail
     /// # use kynos::router::docs::{Docs, DocsOperation};
     /// let _ = Docs::description_only().describe_page(DocsOperation::default());
+    /// ```
+    ///
+    /// ```
+    /// # use kynos::router::docs::{Docs, DocsOperation};
+    /// let _ = Docs::scalar().describe_page(DocsOperation::default());
     /// ```
     #[must_use]
     pub fn describe_page(mut self, operation: DocsOperation) -> Self {
