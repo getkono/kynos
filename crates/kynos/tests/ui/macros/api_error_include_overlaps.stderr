@@ -1,0 +1,56 @@
+error[E0119]: conflicting implementations of trait `From<StoreError>` for type `BesideATypeConvertingThroughTheNestedInclude`
+  --> tests/ui/macros/api_error_include_overlaps.rs:30:35
+   |
+30 | #[derive(Debug, thiserror::Error, ApiError)]
+   |                                   ^^^^^^^^ conflicting implementation for `BesideATypeConvertingThroughTheNestedInclude`
+...
+33 |     Store(#[from] StoreError),
+   |             ---- first implementation here
+   |
+   = note: this error originates in the derive macro `ApiError` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0119]: conflicting implementations of trait `From<std::io::Error>` for type `ForeignBesideForeign`
+  --> tests/ui/macros/api_error_include_overlaps.rs:39:35
+   |
+39 | #[derive(Debug, thiserror::Error, ApiError)]
+   |                                   ^^^^^^^^ conflicting implementation for `ForeignBesideForeign`
+...
+43 |     Io(#[from] std::io::Error),
+   |          ---- first implementation here
+   |
+   = note: upstream crates may add a new impl of trait `std::convert::Into<kynos::error::rejection::AuthRejection>` for type `std::io::Error` in future versions
+   = note: this error originates in the derive macro `ApiError` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0119]: conflicting implementations of trait `From<std::io::Error>` for type `ForeignBesideNestedForeign`
+  --> tests/ui/macros/api_error_include_overlaps.rs:56:35
+   |
+56 | #[derive(Debug, thiserror::Error, ApiError)]
+   |                                   ^^^^^^^^ conflicting implementation for `ForeignBesideNestedForeign`
+...
+60 |     Io(#[from] std::io::Error),
+   |          ---- first implementation here
+   |
+   = note: upstream crates may add a new impl of trait `std::convert::Into<kynos::error::rejection::AuthRejection>` for type `std::io::Error` in future versions
+   = note: this error originates in the derive macro `ApiError` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0119]: conflicting implementations of trait `From<SubsetOfBoth>` for type `IncludesServer`
+  --> tests/ui/macros/api_error_include_overlaps.rs:76:17
+   |
+66 | #[derive(Debug, thiserror::Error, ApiError)]
+   |                                   -------- first implementation here
+...
+76 | #[derive(Debug, ApiError)]
+   |                 ^^^^^^^^ conflicting implementation for `IncludesServer`
+   |
+   = note: this error originates in the derive macro `ApiError` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0119]: conflicting implementations of trait `TryFrom<ServerError>` for type `TakesAVariantOfWhatItIncludes`
+  --> tests/ui/macros/api_error_include_overlaps.rs:82:35
+   |
+82 | #[derive(Debug, thiserror::Error, ApiError)]
+   |                                   ^^^^^^^^
+   |
+   = note: conflicting implementation in crate `core`:
+           - impl<T, U> TryFrom<U> for T
+             where U: Into<T>;
+   = note: this error originates in the derive macro `ApiError` (in Nightly builds, run with -Z macro-backtrace for more info)

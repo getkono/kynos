@@ -43,6 +43,10 @@
 //!   because that type is a `ShortCircuit` the document still describes exactly
 //!   what the service can send.
 
+// The traits are written as an application writes them, with `async fn`,
+// where a body that happens not to wait would otherwise be a `ready`.
+#![allow(clippy::unused_async_trait_impl)]
+
 use std::{convert::Infallible, net::Ipv4Addr, num::NonZeroUsize, time::Duration};
 
 use kynos::{

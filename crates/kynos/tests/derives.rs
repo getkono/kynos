@@ -583,26 +583,26 @@ struct Gate(&'static str);
 impl<C: Sync> kynos::security::Authenticator<kynos::security::schemes::Bearer, C> for Gate {
     type Error = kynos::error::rejection::AuthRejection;
 
-    async fn authenticate(
+    fn authenticate(
         &self,
         _: kynos::security::carrier::presented::Presented<kynos::security::carrier::BearerToken>,
         _: kynos::security::Head<'_>,
         _: &C,
-    ) -> Result<String, kynos::error::rejection::AuthRejection> {
-        Ok(self.0.to_owned())
+    ) -> impl Future<Output = Result<String, kynos::error::rejection::AuthRejection>> {
+        std::future::ready(Ok(self.0.to_owned()))
     }
 }
 
 impl<C: Sync> kynos::security::Authenticator<kynos::security::schemes::Bearer<u32>, C> for Gate {
     type Error = kynos::error::rejection::AuthRejection;
 
-    async fn authenticate(
+    fn authenticate(
         &self,
         _: kynos::security::carrier::presented::Presented<kynos::security::carrier::BearerToken>,
         _: kynos::security::Head<'_>,
         _: &C,
-    ) -> Result<u32, kynos::error::rejection::AuthRejection> {
-        Ok(0)
+    ) -> impl Future<Output = Result<u32, kynos::error::rejection::AuthRejection>> {
+        std::future::ready(Ok(0))
     }
 }
 
@@ -627,13 +627,13 @@ struct Shared(Gate);
 impl<C: Sync> kynos::security::Authenticator<kynos::security::schemes::Bearer<u64>, C> for Shared {
     type Error = kynos::error::rejection::AuthRejection;
 
-    async fn authenticate(
+    fn authenticate(
         &self,
         _: kynos::security::carrier::presented::Presented<kynos::security::carrier::BearerToken>,
         _: kynos::security::Head<'_>,
         _: &C,
-    ) -> Result<u64, kynos::error::rejection::AuthRejection> {
-        Ok(0)
+    ) -> impl Future<Output = Result<u64, kynos::error::rejection::AuthRejection>> {
+        std::future::ready(Ok(0))
     }
 }
 
@@ -4156,7 +4156,10 @@ fn a_parameter_carries_the_problem_its_field_type_names() {
     }
 
     // A group naming none reports none.
-    assert!(<Bounded as QueryParams>::constraint_problems().is_empty());
+    assert_eq!(
+        <Bounded as QueryParams>::constraint_problems(),
+        [] as [kynos::schema::constraints::ConstraintProblem; 0]
+    );
 }
 
 /// The problem the groups below name for every field they hold.
@@ -7947,6 +7950,297 @@ fn from_builds_a_transparent_variant_from_the_error_it_holds() {
             field: "name".to_owned()
         }),
         PartlyFrom::Invalid(_)
+    ));
+}
+
+/// The failures every operation shares, a 500 and a 503, the one a store
+/// failure answers with chosen by what failed.
+#[derive(Debug, thiserror::Error, ApiError)]
+enum ServerError {
+    #[error("the server failed")]
+    #[problem(status = 500, title = "Internal server error")]
+    Internal,
+
+    #[error("the store is unreachable")]
+    #[problem(status = 503, title = "Service unavailable")]
+    Unavailable,
+}
+
+/// What a store call fails with, converting into [`ServerError`] alone.
+struct StoreFailure {
+    outage: bool,
+}
+
+impl From<StoreFailure> for ServerError {
+    fn from(failure: StoreFailure) -> Self {
+        if failure.outage {
+            Self::Unavailable
+        } else {
+            Self::Internal
+        }
+    }
+}
+
+/// `include` beside a `#[from]` sibling and a 500 of its own, which the
+/// included 500 is unioned with.
+#[derive(Debug, thiserror::Error, ApiError)]
+enum RegisterError {
+    #[error(transparent)]
+    Lookup(#[from] LookupError),
+
+    #[error("the name is taken")]
+    #[problem(status = 409)]
+    Conflict,
+
+    #[error("the password could not be hashed")]
+    #[problem(status = 500, title = "Hashing failed")]
+    Hashing,
+
+    #[error(transparent)]
+    #[problem(include)]
+    Server(ServerError),
+}
+
+/// `include` in a transparent enum, inside a generic `impl`.
+#[derive(Debug, ApiError)]
+#[problem(transparent)]
+enum IncludedWhole<const N: usize> {
+    Lookup(LookupError),
+    #[problem(include)]
+    Server {
+        source: ServerError,
+    },
+}
+
+/// `?` carries the shared enum, and every error converting into it, into the
+/// variant `include` marks, which stays matchable; its statuses join the
+/// enum's, a status met twice unioned, and its problem is the held one's.
+#[test]
+fn include_builds_a_variant_from_every_error_converting_into_the_shared_enum() {
+    use kynos::{error::problem::IntoProblem, response::ShortCircuit};
+
+    fn store<E: From<StoreFailure>>(outage: bool) -> Result<(), E> {
+        Err(StoreFailure { outage })?;
+        Ok(())
+    }
+    fn shared<E: From<ServerError>>() -> Result<(), E> {
+        Err(ServerError::Internal)?;
+        Ok(())
+    }
+
+    assert!(matches!(
+        store::<RegisterError>(true),
+        Err(RegisterError::Server(ServerError::Unavailable))
+    ));
+    assert!(matches!(
+        store::<RegisterError>(false),
+        Err(RegisterError::Server(ServerError::Internal))
+    ));
+    assert!(matches!(
+        shared::<RegisterError>(),
+        Err(RegisterError::Server(ServerError::Internal))
+    ));
+    assert!(matches!(
+        RegisterError::from(LookupError::UserUnknown),
+        RegisterError::Lookup(LookupError::UserUnknown)
+    ));
+    assert!(matches!(
+        store::<IncludedWhole<0>>(true),
+        Err(IncludedWhole::Server {
+            source: ServerError::Unavailable
+        })
+    ));
+
+    assert_eq!(RegisterError::STATUSES, [404, 409, 500, 503]);
+    assert_eq!(IncludedWhole::<0>::STATUSES, [404, 500, 503]);
+    let described = emitted_responses::<RegisterError>();
+    let described = described
+        .as_object()
+        .expect("responses serialize as an object");
+    assert!(
+        ["404", "409", "500", "503"]
+            .iter()
+            .all(|status| described.contains_key(*status)),
+        "{described:?}"
+    );
+
+    assert_eq!(
+        RegisterError::from(StoreFailure { outage: true }).into_problem(),
+        ServerError::Unavailable.into_problem()
+    );
+    assert_eq!(
+        IncludedWhole::<0>::from(ServerError::Internal).to_string(),
+        "the server failed"
+    );
+}
+
+/// A shared enum that includes another.
+#[derive(Debug, thiserror::Error, ApiError)]
+enum EdgeError {
+    #[error("the gateway timed out")]
+    #[problem(status = 504)]
+    TimedOut,
+
+    #[error(transparent)]
+    #[problem(include)]
+    Server(ServerError),
+}
+
+/// `include` of a shared enum that includes another, beside a `#[from]` and a
+/// `variant_of`.
+#[derive(Debug, thiserror::Error, ApiError)]
+enum IncludesNested {
+    #[error(transparent)]
+    Lookup(#[from] LookupError),
+
+    #[error("the chunk was written concurrently")]
+    #[problem(variant_of = ChunkRejection::Conflict)]
+    Conflict,
+
+    #[error(transparent)]
+    #[problem(include)]
+    Gateway(EdgeError),
+}
+
+/// A subset of the shared enum `IncludesNested` includes.
+#[derive(Debug, ApiError)]
+#[problem(subset_of = EdgeError)]
+enum SharedSubset {
+    TimedOut,
+}
+
+/// A subset keeping the variant `include` marks.
+#[derive(Debug, ApiError)]
+#[problem(subset_of = IncludesNested)]
+enum IncludedSubset {
+    Gateway(EdgeError),
+}
+
+/// Beside `include`, another enum's variant taken from the marked variant.
+#[derive(Debug, thiserror::Error, ApiError)]
+enum TakesIncluded {
+    #[error("the gateway's answer is stale")]
+    #[problem(status = 410)]
+    Stale,
+
+    #[error("the gateway failed")]
+    #[problem(variant_of = IncludesNested::Gateway)]
+    Gateway(EdgeError),
+}
+
+/// `include` of a foreign type, beside a local type's `From`.
+#[derive(Debug, thiserror::Error, ApiError)]
+enum IncludesForeign {
+    #[error(transparent)]
+    Lookup(#[from] LookupError),
+
+    #[error(transparent)]
+    #[problem(include)]
+    Auth(kynos::error::rejection::AuthRejection),
+}
+
+/// `include` of a shared enum whose own holds a foreign type, beside a local
+/// type's `From`.
+#[derive(Debug, thiserror::Error, ApiError)]
+enum IncludesNestedForeign {
+    #[error("the store failed")]
+    #[problem(status = 500)]
+    Store,
+
+    #[error(transparent)]
+    #[problem(include)]
+    Shared(IncludesForeign),
+}
+
+impl From<StoreFailure> for IncludesNestedForeign {
+    fn from(_: StoreFailure) -> Self {
+        Self::Store
+    }
+}
+
+/// `include` of the crate's own shared enum, beside a foreign type's `From`.
+#[derive(Debug, thiserror::Error, ApiError)]
+enum IncludesBesideForeign {
+    #[error("the upload broke off")]
+    #[problem(status = 400)]
+    Io(#[from] std::io::Error),
+
+    #[error(transparent)]
+    #[problem(include)]
+    Server(ServerError),
+}
+
+/// `?` carries an error through each `include` nested in a shared enum, a
+/// subset of that enum among them, whether the innermost holds a type of the
+/// crate's own or a foreign one; every status on the way is declared once.
+#[test]
+fn include_composes_with_a_nested_include_a_foreign_type_a_subset_and_a_variant_of() {
+    use kynos::{
+        error::{problem::IntoProblem, rejection::AuthRejection},
+        response::ShortCircuit,
+    };
+
+    fn carry<S, E: From<S>>(source: S) -> Result<(), E> {
+        Err(source)?;
+        Ok(())
+    }
+
+    assert!(matches!(
+        carry(StoreFailure { outage: true }),
+        Err(IncludesNested::Gateway(EdgeError::Server(
+            ServerError::Unavailable
+        )))
+    ));
+    assert!(matches!(
+        carry(SharedSubset::TimedOut),
+        Err(IncludesNested::Gateway(EdgeError::TimedOut))
+    ));
+    assert!(matches!(
+        carry(IncludedSubset::Gateway(EdgeError::TimedOut)),
+        Err(IncludesNested::Gateway(EdgeError::TimedOut))
+    ));
+    assert!(matches!(
+        carry(LookupError::UserUnknown),
+        Err(IncludesNested::Lookup(LookupError::UserUnknown))
+    ));
+    assert!(matches!(
+        IncludesNested::try_from(ChunkRejection::Conflict),
+        Ok(IncludesNested::Conflict)
+    ));
+    assert!(matches!(
+        TakesIncluded::try_from(IncludesNested::from(EdgeError::TimedOut)),
+        Ok(TakesIncluded::Gateway(EdgeError::TimedOut))
+    ));
+
+    assert_eq!(IncludesNested::STATUSES, [404, 409, 504, 500, 503]);
+    assert_eq!(IncludedSubset::STATUSES, EdgeError::STATUSES);
+    assert_eq!(TakesIncluded::STATUSES, [410, 504, 500, 503]);
+    assert_eq!(
+        IncludedSubset::Gateway(EdgeError::TimedOut).into_problem(),
+        EdgeError::TimedOut.into_problem()
+    );
+
+    assert!(matches!(
+        carry(AuthRejection::forbidden()),
+        Err(IncludesForeign::Auth(AuthRejection::Forbidden { .. }))
+    ));
+    assert!(matches!(
+        carry(AuthRejection::forbidden()),
+        Err(IncludesNestedForeign::Shared(IncludesForeign::Auth(
+            AuthRejection::Forbidden { .. }
+        )))
+    ));
+    assert!(matches!(
+        carry(StoreFailure { outage: true }),
+        Err(IncludesNestedForeign::Store)
+    ));
+    assert!(matches!(
+        carry(StoreFailure { outage: true }),
+        Err(IncludesBesideForeign::Server(ServerError::Unavailable))
+    ));
+    assert!(matches!(
+        carry(std::io::Error::other("reset")),
+        Err(IncludesBesideForeign::Io(_))
     ));
 }
 

@@ -220,6 +220,10 @@ struct Preference {
 impl<C: Sync, T: Send> FromRequestParts<C> for Accept<T> {
     type Rejection = NegotiationRejection;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn from_request_parts(parts: &mut Parts, _context: &C) -> Result<Self, Self::Rejection> {
         let mut values = parts.headers.get_all(crate::http::header::ACCEPT).iter();
 

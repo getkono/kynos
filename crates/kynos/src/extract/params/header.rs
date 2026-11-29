@@ -233,6 +233,10 @@ impl EncodeHeaders for () {
 impl<C: Sync, T: DecodeHeaders + Send> FromRequestParts<C> for Headers<T> {
     type Rejection = HeaderRejection;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn from_request_parts(parts: &mut Parts, _context: &C) -> Result<Self, Self::Rejection> {
         T::decode(&parts.headers).map(Headers)
     }

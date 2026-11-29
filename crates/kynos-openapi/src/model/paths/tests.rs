@@ -14,7 +14,7 @@ fn a_template_exposes_its_variables_in_order() {
 #[test]
 fn a_template_without_variables_is_valid() {
     let template = PathTemplate::parse("/health").expect("valid");
-    assert!(template.variables().is_empty());
+    assert_eq!(template.variables(), [] as [String; 0]);
     assert_eq!(template.normalized(), "/health");
 }
 

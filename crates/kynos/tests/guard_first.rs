@@ -75,6 +75,10 @@ struct Keys;
 impl Authenticator<UploadKey, Gate> for Keys {
     type Error = AuthRejection;
 
+    #[allow(
+        clippy::unused_async_trait_impl,
+        reason = "`?` refuses early, which `async fn` states plainly"
+    )]
     async fn authenticate(
         &self,
         presented: Presented<ApiKey>,

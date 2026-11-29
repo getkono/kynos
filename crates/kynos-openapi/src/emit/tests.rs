@@ -36,7 +36,10 @@ fn emitting_the_declared_version_is_a_no_op() {
 
 #[test]
 fn a_document_using_no_three_two_construct_has_no_blockers() {
-    assert!(downgrade::three_two_only_constructs(&document()).is_empty());
+    assert_eq!(
+        downgrade::three_two_only_constructs(&document()),
+        [] as [String; 0]
+    );
 }
 
 /// Fields the model does not recognise, found in an `extensions` map.
@@ -346,7 +349,7 @@ mod unrecognised {
         let mut document = super::document();
         document.extensions.insert("x-planted", 1);
         document.info.extensions.insert("x-planted", 1);
-        assert!(three_two_only_constructs(&document).is_empty());
+        assert_eq!(three_two_only_constructs(&document), [] as [String; 0]);
     }
 }
 
@@ -447,7 +450,7 @@ mod relaxed {
 
     #[test]
     fn each_is_reported_where_it_lives() {
-        assert!(three_two_only_constructs(&described()).is_empty());
+        assert_eq!(three_two_only_constructs(&described()), [] as [String; 0]);
         for (case, document, expected) in cases() {
             assert_eq!(
                 three_two_only_constructs(&document),
@@ -492,14 +495,14 @@ mod relaxed {
             ),
             described().with_security(SecurityRequirement::scheme("Bearer")),
         ] {
-            assert!(three_two_only_constructs(&document).is_empty());
+            assert_eq!(three_two_only_constructs(&document), [] as [String; 0]);
 
             let mut declared = document.clone();
             declared.components.security_schemes.insert(
                 "Bearer".to_owned(),
                 RefOr::Item(SecurityScheme::bearer(None)),
             );
-            assert!(three_two_only_constructs(&declared).is_empty());
+            assert_eq!(three_two_only_constructs(&declared), [] as [String; 0]);
         }
     }
 
@@ -519,7 +522,7 @@ mod relaxed {
                 "./bearer".to_owned(),
                 RefOr::Item(SecurityScheme::bearer(None)),
             );
-            assert!(three_two_only_constructs(&declared).is_empty());
+            assert_eq!(three_two_only_constructs(&declared), [] as [String; 0]);
         }
     }
 
