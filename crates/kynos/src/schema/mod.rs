@@ -35,6 +35,8 @@
 //! | `i8`–`i32` | `integer`/`int8`–`int32`, with the type's exact range |
 //! | `u8`–`u32` | `integer`/`uint8`–`uint32`, with the type's exact range |
 //! | `i64`, `u64` | `integer`/`int64`, `uint64`; of their bounds only `u64`'s `minimum: 0` survives an `f64`, so it is the only one stated |
+//! | `NonZeroU8`–`NonZeroU64` | the base integer's schema, with `minimum: 1` |
+//! | `NonZeroI8`–`NonZeroI64` | the base integer's schema, with `not: {const: 0}`, since zero sits inside the range where no bound removes it |
 //! | `f32`, `f64` | `number`/`float`, `number`/`double` |
 //! | `Option<T>` | `T`, widened to admit `null` |
 //! | [`Nullable<T>`](Nullable) | `T`, widened to admit `null`, and never `required` |
