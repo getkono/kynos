@@ -431,10 +431,12 @@ impl<T> BodySize<T> {
     /// # let _ = limit;
     /// ```
     ///
-    /// A [`Timeout`](super::timeout::Timeout) declares 408 too, so the two do
-    /// not compile over one operation, since one status could not say which
-    /// bound a client passed; give the timeout another status through
-    /// [`answer_with`](super::timeout::Timeout::answer_with):
+    /// A [`Timeout`](super::timeout::Timeout) declares 408 too, so the two are
+    /// refused over one operation, as [`stack`](crate::middleware::stack) says,
+    /// since one status could not say which bound a client passed; give the
+    /// timeout another status through
+    /// [`answer_with`](super::timeout::Timeout::answer_with). On one router,
+    /// they do not compile:
     ///
     /// ```compile_fail
     /// use std::time::Duration;

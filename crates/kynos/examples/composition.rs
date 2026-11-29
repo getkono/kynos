@@ -30,7 +30,8 @@
 //! * **An interceptor can cover one operation.** `get_user.intercept(..)`
 //!   inside `routes!` gives that operation its own deadline without a group of
 //!   its own, so groups stay one per resource. `Endpoints::from_routes` lets a
-//!   function return those operations, interceptor and all.
+//!   function return those operations, interceptor and all, and the group they
+//!   are mounted in keeps it out of its type: `users` returns `Group<()>`.
 //! * **A link knows where its target was mounted.** `suspend_user` extracts a
 //!   `Link<get_user>` and redirects through it, so the `/users` prefix only
 //!   the group names reaches the `Location`. A link to an operation the router
@@ -191,15 +192,23 @@ fn user_routes() -> Endpoints<(), kynos::stack![Timeout]> {
     ])
 }
 
+/// The users resource. A group is the recommended unit of API structure, one
+/// per resource, and the second tag scope, with the prefix that joins each path
+/// beneath.
+///
+/// `Group<()>` names what the group applies and nothing its operations hold, so
+/// giving an operation another interceptor changes no signature here.
+fn users() -> Group<()> {
+    Group::new("/users").tag::<Users>().mount(user_routes())
+}
+
 /// The whole API, as one value both the document and the service come from.
 fn api() -> Sealed<()> {
     Router::<()>::new()
         // The first tag scope: everything in this router, whatever else it
         // also carries.
         .tag::<Ops>()
-        // A group is the recommended unit of API structure, one per resource.
-        // The second tag scope, and the prefix that joins each path beneath.
-        .group(Group::new("/users").tag::<Users>().mount(user_routes()))
+        .group(users())
         // `nest` introduces a prefix; the nested router did not know it.
         .nest("/admin", admin_router())
         // `merge` does not; the two operation sets union at this level.

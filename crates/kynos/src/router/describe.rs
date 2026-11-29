@@ -286,7 +286,7 @@ impl<C, P: PanicPolicy, I, S> Router<C, P, I, S> {
                 }
                 operation
             };
-            violations.extend(self.guard_refusals(mounted));
+            violations.extend(self.guard_refusals(mounted).chain(self.collisions(mounted)));
             violations.extend(super::install::refused_params(&mut registry, &key, method));
 
             heads.defer(mounted, method, &operation, self.id_case(), &mut violations);

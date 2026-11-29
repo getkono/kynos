@@ -25,12 +25,13 @@
 //!   directions are separate decisions, which is why they are separate
 //!   interceptors — mounting [`Compression`] does not make a service accept
 //!   compressed uploads, and this does not make it send compressed responses.
-//! * **`BodySize` is not the guard here, and mounting it is a compile error.**
+//! * **`BodySize` is not the guard here, and is refused beside it.**
 //!   A megabyte of gzip inflates to a gigabyte of zeroes, so a limit measured
 //!   before decoding measures the one number an attacker sets freely. The limit
 //!   `Decompression` takes is the route's body limit applied to what the
-//!   handler will actually see. Both answer 413, so `CompatibleWith` refuses
-//!   the pair — correctly, since it would be ambiguous as well as redundant.
+//!   handler will actually see. Both answer 413, so the pair is refused —
+//!   correctly, since it would be ambiguous as well as redundant: by the
+//!   compiler on one scope, and by the build where no type holds both.
 //! * **The refusals are declared, and appear in the description.** 415, 413 and
 //!   400 reach every covered operation because [`Undecodable`] is the
 //!   interceptor's `Short` type. A client generator therefore knows to expect

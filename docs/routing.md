@@ -165,8 +165,15 @@ A module hands its operations out from a function, not a macro, through
 and cannot be written; `Endpoints<C, S>` can, and `S` keeps what the members'
 own interceptors were, gathered into one `stack![..]` in the order `routes!`
 names them, so the mount site still checks them. Erasing them instead would
-let an upload's own `BodySize` mount under a group's smaller one and lose to
-it silently. A set with no such interceptor is `Endpoints<C>`.
+leave an upload's own `BodySize` under a group's smaller one for the build to
+refuse, where the compiler could have. A set with no such interceptor is
+`Endpoints<C>`.
+
+A module that also chooses the prefix and the tags returns a `Group` instead,
+and there the signature is `Group<C>` whatever its operations hold: `mount`
+checks them against the group's own interceptors and leaves them out of the
+type, and building the router compares them with
+[everything else that covers them](middleware.md#why-a-group-leaves-out-what-its-operations-hold).
 
 ### The description a router serves is the one it emits
 
@@ -223,8 +230,9 @@ What each violation says is wrong is a `kynos::router::error::RouterError`. A
 rule the document breaks arrives as `RouterError::Spec`, wrapping the
 `SpecError` a standalone `kynos-openapi` validator would report; the other
 variants are what no document can hold — a match-table conflict, an operation
-mounted twice, a short circuit disagreeing with its responses, a policy set on
-an absorbed router, an operation without the guard the rest of its group takes
+mounted twice, a short circuit disagreeing with its responses, an operation's
+interceptor colliding with a scope's, a policy set on an absorbed router, an
+operation without the guard the rest of its group takes
 ([security.md](security.md#a-groups-operations-take-a-guard-or-declare-that-they-do-not)).
 `kynos-openapi` stays the document's vocabulary alone.
 

@@ -20,7 +20,7 @@ use crate::{
     },
     extract::params::header::{DecodeHeaders, HeaderParams},
     http::{Request, Response},
-    middleware::{Continued, Covers, Interceptor, Next},
+    middleware::{Continued, Covers, Interceptor, Next, stack::Declared},
     response::{Responses, ShortCircuit},
     router::operation::OperationCx,
 };
@@ -30,6 +30,9 @@ pub(crate) trait ErasedInterceptor<C>: Send + Sync + 'static {
     /// Adds this interceptor's three declarations to `operation`, which are
     /// the same for every operation it covers.
     fn describe(&self, operation: &mut OperationCx<'_>);
+
+    /// What the collision rule reads off this interceptor.
+    fn declared(&self) -> Declared;
 
     /// Which operations this interceptor covers: its [`Interceptor::COVERS`].
     fn covers(&self) -> Covers;
@@ -168,6 +171,10 @@ where
                 }
             }
         }
+    }
+
+    fn declared(&self) -> Declared {
+        Declared::of::<C, I>()
     }
 
     fn covers(&self) -> Covers {

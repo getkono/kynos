@@ -8,7 +8,7 @@ alloc_counter_agreement.miss	2312	5	1183
 alloc_counter_agreement.stacked_4	2596	9	2588
 alloc_counter_agreement.stacked_8	3308	13	4124
 alloc_counter_agreement.static_match	1890	5	1052
-codecs.multipart_echo	1088283	1565	109261
+codecs.multipart_echo	1088345	1565	109261
 codecs.protobuf_echo	20685	43	5633
 codecs.reject_413	5703	11	2208
 codecs.reject_415	5862	16	2494

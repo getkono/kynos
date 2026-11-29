@@ -11,6 +11,7 @@
 
 mod admitted;
 mod build;
+mod collisions;
 mod describe;
 mod head;
 mod hoist;
@@ -79,6 +80,10 @@ pub(crate) struct Mounted<C> {
     /// Group- and nested-router interceptors, outermost first. The router's own
     /// are held separately, because `intercept` may be called after `mount`.
     interceptors: Vec<Arc<dyn ErasedInterceptor<C>>>,
+    /// Group interceptors `intercept_when` scoped to methods this operation is
+    /// not declared with: never run on it, but compared against what it holds,
+    /// as the compile-time check compares them.
+    scoped_away: Vec<Arc<dyn ErasedInterceptor<C>>>,
     /// Where in `interceptors` the endpoint's guard runs, where an enclosing
     /// scope asked for `guard_first`: the number of them outside it.
     guard_at: Option<usize>,
@@ -470,6 +475,7 @@ impl<C, P, I, S> Router<C, P, I, S> {
                 endpoint,
                 path,
                 interceptors: interceptors.to_vec(),
+                scoped_away: Vec::new(),
                 guard_at,
                 tags: tags.to_vec(),
                 catch_panics,
@@ -688,9 +694,10 @@ impl<C, P: PanicPolicy, I, S> Router<C, P, I, S> {
 
     /// Mounts a group.
     ///
-    /// Both of the group's stacks are checked against this router's own: its
-    /// interceptors, and whatever the endpoints mounted inside it carried. Both
-    /// are then remembered, so a later [`intercept`] is checked against them.
+    /// The group's own interceptors are checked against this router's at
+    /// compile time, then remembered, so a later [`intercept`] is checked
+    /// against them too. What the operations inside it hold is not in the
+    /// group's type, and is checked against both when this router is built.
     ///
     /// Neither is checked against an earlier sibling `group`: no request
     /// reaches both, so sharing an interceptor is not a collision.
@@ -701,17 +708,15 @@ impl<C, P: PanicPolicy, I, S> Router<C, P, I, S> {
     ///
     /// [`intercept`]: Router::intercept
     #[must_use]
-    pub fn group<GP: PanicPolicy, GI, GS>(
+    pub fn group<GP: PanicPolicy, GI>(
         mut self,
-        group: Group<C, GP, GI, GS>,
-    ) -> Router<C, P, I, <GI as Flatten<<GS as Flatten<S>>::Out>>::Out>
+        group: Group<C, GP, GI>,
+    ) -> Router<C, P, I, <GI as Flatten<S>>::Out>
     where
         C: 'static,
-        GS: CompatibleStack<I, C> + Flatten<S>,
-        GI: CompatibleStack<I, C> + Flatten<<GS as Flatten<S>>::Out>,
+        GI: CompatibleStack<I, C> + Flatten<S>,
     {
         let () = <GI as CompatibleStack<I, C>>::CHECK;
-        let () = <GS as CompatibleStack<I, C>>::CHECK;
 
         let Group {
             prefix,
@@ -735,8 +740,9 @@ impl<C, P: PanicPolicy, I, S> Router<C, P, I, S> {
         // Each operation takes only the interceptors its method is covered by,
         // which is also what keeps the others off its description.
         for endpoint in endpoints {
-            let (covering, guard_at) =
-                group::covering(&interceptors, guard_first, endpoint.method());
+            let method = endpoint.method();
+            let (covering, guard_at) = group::covering(&interceptors, guard_first, method);
+            let absorbed = self.mounted.len();
             self.absorb(
                 vec![endpoint],
                 &prefix,
@@ -745,6 +751,10 @@ impl<C, P: PanicPolicy, I, S> Router<C, P, I, S> {
                 guard_at,
                 catches::<GP>(),
             );
+            // Empty where a violation refused the endpoint's path.
+            for mounted in &mut self.mounted[absorbed..] {
+                mounted.scoped_away = group::scoped_away(&interceptors, method);
+            }
         }
 
         // Read per operation by `describe`, at the path it ends up mounted at.

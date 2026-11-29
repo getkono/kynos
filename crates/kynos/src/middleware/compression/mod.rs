@@ -226,9 +226,9 @@ fn negotiate(headers: &http::HeaderMap) -> Negotiated {
 /// Levels are set per mount, and a mount is a scope: a `Compression` on the
 /// router covers everything, one on a [`Group`](crate::router::group::Group)
 /// covers that group, one on an endpoint covers that endpoint. A global one
-/// plus a per-endpoint override is refused by
-/// [`CompatibleWith`](crate::middleware::stack::CompatibleWith), since both
-/// would add `Content-Encoding` to the same operation. Mount the one that varies
+/// plus a per-endpoint override is refused, as
+/// [`stack`](crate::middleware::stack) says, since both would add
+/// `Content-Encoding` to the same operation. Mount the one that varies
 /// and leave the rest uncovered.
 ///
 /// # A body still being produced is encoded as it arrives

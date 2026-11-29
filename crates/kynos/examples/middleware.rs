@@ -23,9 +23,11 @@
 //! * **The declaration is inert data.** It is read from types, so a description
 //!   never requires running the service to obtain. A description you could only
 //!   get by starting the server is one you could not check in CI.
-//! * **Two interceptors that disagree do not compile.** Two claiming the same
-//!   status, or setting the same header, are rejected where they are mounted
-//!   rather than when the router is built — let alone in production.
+//! * **Two interceptors that disagree never serve.** Two claiming the same
+//!   status, or setting the same header, do not compile wherever the types hold
+//!   both. An operation's own against a scope its type does not reach — its
+//!   group's router, or a `Group::intercept` after the `mount` — is refused
+//!   when the router is built, which is still before production.
 //! * **An observer is a different thing, and `Trace` is one.** It cannot
 //!   change a request or a response, so it contributes nothing to any
 //!   description. That is the right shape for tracing: a log line is not part
@@ -37,8 +39,8 @@
 //! * **An empty declaration is a declaration.** `BodyTimeout` answers with
 //!   nothing, because by the time a response body is streaming the status and
 //!   the headers have already gone. Saying so in the type is what lets it
-//!   compose with every limit below it — there is no status for
-//!   `CompatibleWith` to refuse. Where a limit *does* answer, the response
+//!   compose with every limit below it — there is no status to
+//!   collide on. Where a limit *does* answer, the response
 //!   is a parameter: `Timeout::answer_with` substitutes a type of your own, and
 //!   because that type is a `ShortCircuit` the document still describes exactly
 //!   what the service can send.

@@ -1075,7 +1075,7 @@ mod router_errors {
     use kynos_openapi::{Method, SpecError};
 
     use super::RouterError;
-    use crate::router::error::ExampleRefusal;
+    use crate::router::error::{ExampleRefusal, Overlap};
 
     /// Every variant, named. An exhaustive match, so a variant added to
     /// [`RouterError`] stops this file compiling until it is given a case.
@@ -1094,6 +1094,7 @@ mod router_errors {
             RouterError::ProblemMembersNotObject { .. } => "ProblemMembersNotObject",
             RouterError::ProblemMemberReserved { .. } => "ProblemMemberReserved",
             RouterError::MappedOperation { .. } => "MappedOperation",
+            RouterError::InterceptorsCollide { .. } => "InterceptorsCollide",
             RouterError::StringExample { .. } => "StringExample",
             RouterError::ParameterDefault { .. } => "ParameterDefault",
             RouterError::DuplicateQueryParameter { .. } => "DuplicateQueryParameter",
@@ -1212,6 +1213,15 @@ mod router_errors {
                  remove its `x-kynos-opaque` marker",
             ),
             (
+                RouterError::InterceptorsCollide {
+                    endpoint: "app::Limit",
+                    scope: "app::Quota",
+                    overlap: Overlap::Status(429),
+                },
+                "`app::Limit`, which this operation holds, and `app::Quota`, covering it, both \
+                 answer with status 429",
+            ),
+            (
                 RouterError::StringExample {
                     schema: "app::TitleRef",
                     example: "tmdb".to_owned(),
@@ -1307,6 +1317,7 @@ mod router_errors {
             "ProblemMembersNotObject",
             "ProblemMemberReserved",
             "MappedOperation",
+            "InterceptorsCollide",
             "StringExample",
             "ParameterDefault",
             "DuplicateQueryParameter",

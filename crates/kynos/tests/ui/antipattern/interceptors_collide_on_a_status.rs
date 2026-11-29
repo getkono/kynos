@@ -1,4 +1,4 @@
-//! Two interceptors covering one route and answering with the same status do
+//! Two interceptors on one scope that answer with the same status do
 //! not compile.
 //!
 //! `BodySize` answers 413. So does this one, so a consumer meeting a 413 could

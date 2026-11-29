@@ -368,9 +368,9 @@ pub(crate) fn declared(headers: &http::HeaderMap) -> Option<Vec<Coding>> {
 /// A cap measured before decoding is not a cap: a megabyte of gzip inflates to
 /// a gigabyte of zeroes. The limit here applies to what the handler will
 /// see — the decoded octets, or the bytes as they arrived when no coding was
-/// applied. Mounting
-/// [`BodySize`](crate::middleware::limits::body_size::BodySize) beside this is
-/// a compile error, since both answer 413.
+/// applied. A [`BodySize`](crate::middleware::limits::body_size::BodySize)
+/// covering an operation this covers is refused, as
+/// [`stack`](crate::middleware::stack) says, since both answer 413.
 ///
 /// # `max_ratio` is off unless you set it
 ///

@@ -87,24 +87,41 @@ two statements of one fact. `Short` is both the declaration and the only way to
 answer; `Adds` is both the declaration and the return type. An interceptor that
 declares a 401 it never sends, or a header it never attaches, does not compile.
 
-**Conflicts are a compile error.** Two interceptors covering one route and both
-claiming 429, or both adding `x-request-id`, are rejected by
-`Router::intercept`'s bound rather than by a check at build time. The bound
-compares declarations — one `Short::STATUSES` against the other, one `Adds`
+**Conflicts are refused before a request runs.** Two interceptors covering one
+route and both claiming 429, or both adding `x-request-id`, are a compile error
+at the `intercept` or the mount bringing them together, wherever the types hold
+both. Where one is the operation's own and no type holds it beside the other,
+the router refuses the pair with `RouterError::InterceptorsCollide` from
+`validate`, `openapi` and `build`. Those pairs are an operation's interceptor
+against
+
+- a `Group::intercept` written after the `mount` it came in through;
+- an interceptor of any router over the group it is mounted in, in either order;
+  and
+- any scope's, where it was pushed into an
+  [`Endpoints`](../crates/kynos/src/router/endpoint/set.rs) rather than kept by
+  `from_routes`.
+
+[What the compile-time check cannot see](#what-the-compile-time-check-cannot-see)
+says why, and what a hand-written `Endpoint` leaves unchecked. Below, two
+interceptors being *refused* on one operation means whichever of the two
+applies.
+
+Both compare declarations — one `Short::STATUSES` against the other, one `Adds`
 group's `NAMES` against the other — so a header written on a short-circuit
-response is outside it, because it is in no `const`. That gap is named under
+response is outside them, because it is in no `const`. That gap is named under
 [what the framework computes](#what-the-framework-computes-and-what-it-does-not).
-No interceptor conflict survives to build time:
-[`ContributionConflict`](../crates/kynos/src/middleware/contribution.rs) holds
-only a security scheme registered twice under one name with different
-definitions, which the router reports when it is built.
+[`ContributionConflict`](../crates/kynos/src/middleware/contribution.rs) is a
+different conflict: a security scheme registered twice under one name with
+different definitions, which the router also reports when it is built.
 
 *Covering one route* is the whole of it, and it is wider than *mounted on one
 scope*. A router's interceptors cover the operations in every
 group, nested router and endpoint beneath it, so a `Router::intercept` is
 checked against the stacks those scopes brought with them as well as against the
-router's own. That is what the fourth type parameter on `Router` and `Group`
-carries; [Composition](#composition) has the shape.
+router's own. That is what the fourth type parameter on `Router` carries;
+[Composition](#composition) has the shape, and why what a group's operations
+hold is checked as the router is built instead.
 
 What it is *not* checked against is a sibling. Two groups covering different
 operations may hold the same interceptor, and refusing that pair would be a
@@ -136,7 +153,7 @@ Whether it is *described* is a separate question, answered by
 every client without being told, so `ContentEncoding` sets `DESCRIBED` to
 `false`, and so does `Cors` unless `document_response_headers` asks otherwise;
 both stay out of the emitted document. This does not weaken anything: a second
-interceptor touching one of those names still fails to compile. `Vary` is the
+interceptor touching one of those names is still refused. `Vary` is the
 exception in the other direction — no interceptor group names it, so it is
 neither described nor a conflict, and each group's `VARIES` is merged into the
 one field instead. A static asset endpoint is not an interceptor: its response
@@ -289,8 +306,8 @@ that has not cached anything.
 
 Levels are set per mount, so scope is how they vary. There is no global setting
 with a per-endpoint override: two `Compression`s covering one operation both add
-`Content-Encoding`, and `CompatibleWith` refuses that pair where it is
-mounted.
+`Content-Encoding`, and that pair is refused, by the compiler or by the build
+as [the rule above](#why-the-declaration-is-the-signature) divides them.
 
 **`min_size` defaults to 2 KiB, read off a measurement
 ([#239](https://github.com/getkono/kynos/issues/239)).** Encoding pays for itself
@@ -519,7 +536,7 @@ refuses the response, and correctly: it is handed one whose coding and tag were
 already decided. That is the whole asymmetry. The encoder cannot mint a
 validator, because the only sanctioned way for it to write a response header is
 the `Adds` group, and declaring `etag` there makes `Compression` beside
-`Cache::deriving_etags` a compile error on a stack that is otherwise correct.
+`Cache::deriving_etags` a refused pair on a stack that is otherwise correct.
 The asset server is downstream of nothing: it decides both at once.
 
 So the cost below is now the cost for a set whose build pipeline writes no
@@ -635,8 +652,8 @@ A store that cannot answer **allows** by default. A limiter exists to shed load,
 and one that sheds everything when its cache blinks has turned a degradation
 into an incident. `StoreFailure::Deny` is the other choice, and it answers with
 the 429 the limiter already declares rather than a 503 — a second status would
-collide with `Concurrency` on any route carrying both, and `CompatibleWith`
-would refuse to compile it.
+collide with `Concurrency` on any route carrying both, and the pair would be
+refused.
 
 The time is a `Clock`, read once per `check`: `SystemClock` unless
 `Quotas::with_clock` names another. It returns the time since the Unix epoch
@@ -988,9 +1005,9 @@ earlier decision against a default.
 of gzip inflates to a gigabyte of zeroes, so a cap measured before decoding
 measures the one number an attacker chooses freely. `Decompression` takes the
 limit instead and applies it to what the handler will actually see. The two
-cannot be mounted together — both answer 413, and `CompatibleWith` refuses
-the pair — which is right rather than awkward: on a route that accepts content
-codings, `BodySize` alone is not a weaker guard but a misleading one. Being the
+cannot cover one operation — both answer 413, so the pair is refused — which is
+right rather than awkward: on a route that accepts content codings, `BodySize`
+alone is not a weaker guard but a misleading one. Being the
 route's body limit, it covers what `BodySize` covers, `Covers::BodyReading`: one
 `Decompression` over a resource's group runs on and declares its 400, 413 and
 415 on the operations reading a body, and leaves a `GET` by id or a `DELETE`,
@@ -1085,9 +1102,9 @@ when it is mounted *outside* the limit doing the reading — the earlier
 types do not enforce that; the `stalled_body` cases pin it: a length-less body
 is answered 408 under a `Timeout` outside `BodySize` and never inside it, while
 a declared length within the limit is read beneath `BodySize` and bounded in
-either order. A deadline and a `Timeout` both declare 408, so `CompatibleWith`
-refuses the pair on one operation, as it refuses `BodySize` beside
-`Decompression`: one status cannot say which bound a client passed. A service
+either order. A deadline and a `Timeout` both declare 408, so the pair is
+refused on one operation, as `BodySize` beside `Decompression` is: one status
+cannot say which bound a client passed. A service
 wanting both gives the handler's timeout another status through
 `Timeout::answer_with`. The idle timer's 408 is the exception: it is declared on
 every operation reading a body, so it shares its status with either bound, and
@@ -1157,8 +1174,8 @@ service genuinely *is*, so an origin's own 504 would be indistinguishable from
 that hop's. §15.5.9's 408 describes the slow-body row above exactly and the
 handler-runtime row only by extension; it is the closest the specification
 defines and the one `tower-http` sends. 503 would read better for handler
-runtime and is unavailable: `Concurrency` declares it, and `CompatibleWith`
-would then refuse a router bounding handler time *and* capping concurrency,
+runtime and is unavailable: `Concurrency` declares it, and the collision
+rule would then refuse a router bounding handler time *and* capping concurrency,
 which is an ordinary pairing.
 
 **A per-IP cap is absent rather than pending.** Behind a load balancer every
@@ -1567,7 +1584,7 @@ decision, public, with `admits` as `check(..).is_ok()`. An authenticator that
 refuses a rebound or cross-site request itself calls both checks and answers
 with its own status. There is no 403 variant of the interceptor: the posture
 mounts `Csrf` beside it, and two interceptors answering one status on one
-operation are a compile error, since a client could not tell which replied.
+operation are refused, since a client could not tell which replied.
 
 ## Vary is declared apart from the names
 
@@ -1577,7 +1594,7 @@ has a channel of its own: `HeaderParams::VARIES` rather than `NAMES`.
 RFC 9110 §12.5.5 defines it as an unordered set of field names. `Compression`
 varies on `Accept-Encoding` and `Cors` varies on `Origin`, and both belong on the
 same response — a browser-facing service wants that pairing. Naming `vary` in
-`NAMES` would make it a compile error, and the conflict check is right about
+`NAMES` would have it refused, and the conflict check is right about
 every *other* header, so the fix is to stop calling this one a conflict rather
 than to weaken the check.
 
@@ -1968,7 +1985,7 @@ through it, and `Next` keeps its two parameters. `Router`, `Group` and
 `EndpointBuilder` each carry one, and
 [`CompatibleWith`](../crates/kynos/src/middleware/stack.rs) is what
 `intercept` bounds on — so two interceptors that would collide are rejected
-where the second is mounted.
+where the second is mounted, wherever the lists being joined hold both.
 
 Whole stacks meet at `group`, `nest`, `merge` and `mount`, and `CompatibleStack`
 checks that cross-product. `mount` is why `routes!` expands to a tuple rather
@@ -1981,8 +1998,9 @@ both.
 
 ### Two lists, not one
 
-`Router` and `Group` carry **two** phantom lists, and the reason is that they
-are checked in opposite directions.
+`Router` carries **two** phantom lists, and the reason is that they are checked
+in opposite directions. `Group` carries only `I`; why it gives `S` up is
+[below](#why-a-group-leaves-out-what-its-operations-hold).
 
 | Parameter | Holds | Obliges |
 | --- | --- | --- |
@@ -2005,8 +2023,9 @@ both leave a router's type exactly as it was. That is not a nicety: without it,
 `router = router.mount(..)` and a conditional mount would stop compiling, which
 are the two idioms `Router::docs` returns `Self` to preserve.
 
-**Every builder returns all four parameters.** At run time nothing is dropped —
-`describe` concatenates the router's chain with each mounted operation's — so a
+**Every `Router` builder returns all four parameters, and every `Group` builder
+its three.** At run time nothing is dropped — `describe` concatenates the
+router's chain with each mounted operation's — so a
 builder returning `Self` or a type naming fewer parameters would make the check
 an ordering accident: `intercept` before `group` refused and `group` before
 `intercept` not, though the chain that runs is the same. A return type naming
@@ -2017,31 +2036,61 @@ fail. `every_builder_preserves_the_type_parameters` in
 builder's return type, and `tests/ui/antipattern/` carries one case per scope,
 each with the control that fails if the check over-rejects instead.
 
-### What the compile-time check still cannot see
+### Why a group leaves out what its operations hold
 
-One, and it is the erasure the paragraph above already names.
+A group is the unit an application returns from a function — one per
+resource, assembled in its own module and handed to the router in another. With
+`S` in its type, putting a body limit on one upload inside `routes!` changed
+that function's signature to
+`Group<App, Propagate, (), Cons<BodySize, Cons<BodySize, ()>>>`, and every
+change to one operation's limit had to be copied into a return type it is no
+business of. So `Group::mount` returns `Self`: the type names what the group
+applies, and `-> Group<App>` holds whatever its operations carry.
+
+Nothing stops being checked, but some pairs are checked later. `mount` still
+compares what the operations hold against the group's own interceptors at
+compile time. The pairs the type no longer carries — a `Group::intercept`
+written after the `mount`, and every scope the group ends up under — are
+compared as the router is built, by the same rule, through
+[the check below](#what-the-compile-time-check-cannot-see): a collision there
+fails `validate`, `openapi` and `build` rather than the compiler. No type can
+both leave an interceptor out and be checked against it, so that is the whole
+price of the signature. Apply a group's interceptors before its `mount` to keep
+them compared by the compiler. A group's own interceptors stay in `I`, so a
+router checks them against its own at compile time as before.
+
+The alternative was an explicit `Group::seal` dropping `S` on request, and it
+was refused: the signature churn is the default an application meets first, and
+a `seal` that dropped `S` without a build-time comparison behind it would trade
+the churn for collisions nothing reports.
+
+### What the compile-time check cannot see
+
+Wherever no type carries both halves of a pair.
 An [`Endpoints`](../crates/kynos/src/router/endpoint/set.rs) filled with
 `push` declares `Stacks = ()` by construction, so an endpoint-scoped
 interceptor that reaches a router through it arrives with nothing to compare,
-and a router-level interceptor adding the same header compiles. One built by
-`Endpoints::from_routes` does not erase: it carries its members' interceptors
-as its `S`, and is checked as the `routes!` would have been.
+and a `Group` leaves what its operations hold out of its type by design. An
+`Endpoints` built by `from_routes` does not erase: it carries its members'
+interceptors as its `S`, and is checked as the `routes!` would have been.
 
-There is no build-time backstop for it, and that is a decision rather than an
-omission. A router's own chain and its groups' are visible where the document is
-assembled, but an endpoint's interceptors live *inside* the endpoint and run
-there — `DynEndpoint` has no way to read them, and giving it one means adding a
-declaration method to the public `Endpoint` trait. That is a method returning a
-description beside a method producing responses, which is the `contribution`
-method [this document opens by refusing](#why-the-declaration-is-the-signature),
-and it would be a declaration a third-party `Endpoint` could get wrong.
+The router compares those pairs as it is built instead, and refuses the build
+with `RouterError::InterceptorsCollide` at the operation. Each operation
+`EndpointBuilder` makes hands the router what its own interceptors declare,
+through a hidden `Endpoint` method defaulting to nothing, beside the one that
+already reports a `Cors` it cannot honour. That is not the `contribution`
+method [this document opens by refusing](#why-the-declaration-is-the-signature):
+it is read off the same associated types `intercept` took, so it cannot
+disagree with what runs. An `Endpoint` written by hand declares nothing, an
+interceptor of an `EndpointBuilder` it wraps included, so mount the builder
+itself. Each is compared against every interceptor covering the
+operation, and against a group's scoped away from its method, which the
+compile-time rule compares too.
 
-So the rule stands as `routes!` already states it: build a collection at run
-time and the endpoint-scoped interceptors inside it stop being checked. Reach
-for `routes!` wherever the set of routes is known when the program is compiled.
+The check costs the build one walk of the operations, and nothing per request.
 
-What the check compares is `const` data — `HeaderParams::NAMES` and
-`ShortCircuit::STATUSES` — so it costs nothing at run time and nothing in the
+What either check compares is `const` data — `HeaderParams::NAMES` and
+`ShortCircuit::STATUSES` — so it costs no request anything and nothing in the
 emitted document. Header names compare case-insensitively, per RFC 9110.
 
 An interceptor is handed the [`Route`](../crates/kynos/src/router/operation.rs)

@@ -225,6 +225,27 @@ pub enum RouterError {
         path: String,
     },
 
+    /// An interceptor an operation holds itself collides with one a scope
+    /// enclosing it applies: both add the same response header, or both
+    /// answer with the same status, so a client could not tell which replied.
+    ///
+    /// The rule [`CompatibleWith`](crate::middleware::stack::CompatibleWith)
+    /// enforces at compile time, checked as the router is built for the pairs
+    /// no type carries both of: an operation mounted into a
+    /// [`Group`](crate::router::group::Group), whose type leaves out what its
+    /// operations hold, or
+    /// [pushed](crate::router::endpoint::set::Endpoints::push) into an
+    /// `Endpoints`, whose type erases it. Located at the operation.
+    #[error("`{endpoint}`, which this operation holds, and `{scope}`, covering it, {overlap}")]
+    InterceptorsCollide {
+        /// The interceptor the operation holds itself.
+        endpoint: &'static str,
+        /// The interceptor an enclosing scope applies.
+        scope: &'static str,
+        /// What both claim.
+        overlap: Overlap,
+    },
+
     /// A `#[schema(string)]` type lists an example it does not carry as that
     /// string, so the document would show a reader a value the API refuses.
     ///
@@ -300,6 +321,26 @@ pub enum RouterError {
         /// The variables the operation's own template declares.
         variables: Vec<String>,
     },
+}
+
+/// What two colliding interceptors both claim, as
+/// [`RouterError::InterceptorsCollide`] reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Overlap {
+    /// Both add this response header, named as the first of them spells it.
+    Header(String),
+    /// Both short-circuit with this status.
+    Status(u16),
+}
+
+impl std::fmt::Display for Overlap {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Header(name) => write!(formatter, "both add the `{name}` response header"),
+            Self::Status(status) => write!(formatter, "both answer with status {status}"),
+        }
+    }
 }
 
 /// Why a `#[schema(string)]` type does not carry an example it lists, as a

@@ -122,7 +122,7 @@ fn timed_out_responses<T: ProblemType>(
 /// the whole service answers timeouts in its own shape.
 ///
 /// The substitute is a [`ShortCircuit`], so its `STATUSES` are still
-/// contributed to every covered operation and checked by `CompatibleWith`.
+/// contributed to every covered operation and checked for collisions.
 ///
 /// ```no_run
 /// use std::time::Duration;

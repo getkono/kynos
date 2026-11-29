@@ -119,7 +119,8 @@ pub trait Responses {
 /// A response an interceptor can produce without reaching the handler.
 ///
 /// `STATUSES` restates [`Responses`] as a `const`, so two interceptors claiming
-/// the same status on one operation are caught at compile time.
+/// the same status on one operation are refused, at compile time or as the
+/// router is built; [`middleware::stack`](crate::middleware::stack) says which.
 ///
 /// `#[derive(kynos::ApiError)]` emits both from one declaration. A hand-written
 /// implementation is checked while the router is built, and a mismatch is

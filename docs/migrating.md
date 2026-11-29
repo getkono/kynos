@@ -100,6 +100,8 @@ by task.
 | A configuration struct holding `Vec<Network>` and its own header enum, only so a test can compare it | the `http::forwarded::TrustedProxies` itself, which compares with `==` as configured, its networks in any order | #1429 |
 | `#[header(value = "v1")]` beside `const API_VERSION: &str = "v1"` | `#[header(value = API_VERSION)]` on the same `()` field, checked at compile time as the literal was | #1430 |
 | A `HeaderParams` group of `String` fields filled from constants by a hand-written `Interceptor` on every response, described as any string | `()` fields under `#[header(value = CONST)]`, and `.intercept(middleware::stamp::Stamp::new(group)?)` first: encoded once, described as each value, and it replaces a value a handler set | #1430 |
+| `-> Group<App, Propagate, (), Cons<BodySize, Cons<BodySize, ()>>>`, copied from what each route's own interceptor is | `-> Group<App>`: `Group` takes three parameters, the group's own interceptors last, and `mount` returns `Self` | #1416 |
+| Relying on the compiler to refuse an operation's own interceptor colliding with a `Group::intercept` after the `mount`, or with a router's over the group | nothing: `validate`, `openapi` and `build` refuse it with `router::error::RouterError::InterceptorsCollide`; a `Group::intercept` before the `mount` is still the compiler's. An operation pushed into an `Endpoints` under a colliding scope, which used to build, is refused too | #1416 |
 
 ## 0.5 to 0.6
 
