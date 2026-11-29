@@ -27,10 +27,12 @@
 //! [`tls`] are configuration; [`lifecycle`] is the state every part observes,
 //! and the [`Draining`](lifecycle::Draining) and
 //! [`Readiness`](lifecycle::Readiness) extractors a handler observes it
-//! through.
+//! through, and [`Stopped`] how a requested shutdown
+//! ended.
 
 mod accept;
-mod connection;
+// Crate-visible so the test client reaches its socket half.
+pub(crate) mod connection;
 mod describe;
 // Every Unix but those whose `rustix` has no `getrlimit`.
 #[cfg(all(
@@ -102,9 +104,9 @@ use crate::{
         accept::{TcpAcceptor, accept_loop},
         address::{BindAddress, bind_listener, resolve},
         error::ServerError,
-        lifecycle::{Drain, Lifecycle},
+        lifecycle::{Lifecycle, Stopped},
         protocol::validate_protocol_config,
-        request_body::{DEFAULT_REQUEST_BODY_IDLE_TIMEOUT, validate_request_body_idle_timeout},
+        request_body::{validate_body_stall, validate_request_body_idle_timeout},
         shutdown::{ForceFuture, Shutdown, ShutdownFuture},
         tcp::{SocketOptions, TcpKeepAlive, validate_tcp_keepalive},
     },
@@ -170,6 +172,11 @@ impl Server<()> {
     /// assert_eq!(Server::DEFAULT_LISTEN_BACKLOG.get(), u32::MAX);
     /// ```
     pub const DEFAULT_LISTEN_BACKLOG: NonZeroU32 = NonZeroU32::MAX;
+
+    /// The default
+    /// [`request_body_idle_timeout`](Self::request_body_idle_timeout): 30
+    /// seconds without a frame, the same budget a request head is given.
+    pub const DEFAULT_REQUEST_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 }
 
 impl<C: 'static> Server<C> {
@@ -196,7 +203,7 @@ impl<C: 'static> Server<C> {
             accept_shards: NonZeroUsize::MIN,
             listen_backlog: Server::DEFAULT_LISTEN_BACKLOG,
             tcp_keepalive: Some(TcpKeepAlive::default()),
-            request_body_idle_timeout: Some(DEFAULT_REQUEST_BODY_IDLE_TIMEOUT),
+            request_body_idle_timeout: Some(Server::DEFAULT_REQUEST_BODY_IDLE_TIMEOUT),
             proxy_protocol: TrustedProxies::none(),
         }
     }
@@ -365,7 +372,7 @@ impl<C: 'static> Server<C> {
     /// [`DEFAULT_SHUTDOWN_TIMEOUT`](Server::DEFAULT_SHUTDOWN_TIMEOUT).
     ///
     /// [`Duration::ZERO`] forces immediate shutdown and reports
-    /// [`ServerError::ShutdownTimeout`].
+    /// [`Stopped::TimedOut`].
     #[must_use]
     pub fn shutdown_timeout(mut self, timeout: Duration) -> Self {
         self.shutdown_timeout = timeout;
@@ -550,7 +557,7 @@ impl<C: 'static> Server<C> {
     /// Sets how long a request body may go without a frame, or `None` to wait
     /// indefinitely.
     ///
-    /// On by default at 30 seconds, the same budget a request head is given.
+    /// On by default at [`DEFAULT_REQUEST_BODY_IDLE_TIMEOUT`](Server::DEFAULT_REQUEST_BODY_IDLE_TIMEOUT).
     /// The clock runs only while something is reading the body and has nothing
     /// to read, so a large upload arriving steadily is never cut short, and a
     /// handler that reads its body late is not charged for the wait.
@@ -565,11 +572,16 @@ impl<C: 'static> Server<C> {
     /// A response the handler had already returned before the stall stands
     /// unchanged.
     ///
-    /// Turning the timer off leaves the 408 declared.
+    /// The router declares that 408 unless built with
+    /// [`declare_body_stall(false)`](crate::Router::declare_body_stall), and
+    /// the two must agree, so a service's document never promises a 408 the
+    /// server does not send or omits one it does.
     ///
     /// [`BodyRejection::Stalled`]: crate::error::rejection::BodyRejection::Stalled
     ///
-    /// [`prepare`](Self::prepare) refuses `Some(Duration::ZERO)`.
+    /// [`prepare`](Self::prepare) refuses `Some(Duration::ZERO)`, `None` for
+    /// a service whose router declares the 408, and a timeout for one whose
+    /// router does not.
     #[must_use]
     pub fn request_body_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.request_body_idle_timeout = timeout;
@@ -600,6 +612,11 @@ impl<C: 'static> Server<C> {
     ///   [`ServerError::Bind`] when a supplied listener, an address, or a
     ///   resolved address fails; every listener already bound is dropped.
     /// - [`ServerError::NoListeners`] when nothing was configured to listen on.
+    ///
+    /// With TLS and `docs`, `Error::DescriptionShared` when a required client
+    /// certificate would change the description of a service whose router
+    /// mounts a docs reference and a clone of which is still alive, checked
+    /// before anything is bound.
     pub async fn prepare(self) -> Result<BoundServer<C>> {
         self.validate()?;
         validate_tcp_keepalive(self.tcp_keepalive)?;
@@ -707,12 +724,12 @@ impl<C: 'static> Server<C> {
         })
     }
 
-    /// Prepares and serves until shutdown.
+    /// Prepares and serves until shutdown, returning how the drain ended.
     ///
     /// # Errors
     ///
     /// Whatever [`prepare`](Self::prepare) or [`BoundServer::serve`] reports.
-    pub async fn serve(self) -> Result<()> {
+    pub async fn serve(self) -> Result<Stopped> {
         self.prepare().await?.serve().await
     }
 
@@ -843,6 +860,10 @@ impl<C: 'static> Server<C> {
             self.http2,
         )?;
         validate_request_body_idle_timeout(self.request_body_idle_timeout)?;
+        validate_body_stall(
+            self.service.declares_body_stall(),
+            self.request_body_idle_timeout,
+        )?;
         Ok(())
     }
 }
@@ -893,20 +914,25 @@ impl<C: 'static> BoundServer<C> {
 
     /// Serves on every listener until shutdown or a terminal accept failure.
     ///
+    /// A requested shutdown is `Ok` however its drain ended, so
+    /// `serve().await?` in `main` exits cleanly when the process is told to
+    /// stop; the [`Stopped`] says whether every connection finished. A drain
+    /// cut short also logs a warning, so discarding the [`Stopped`] still
+    /// leaves the abandoned work on record.
+    ///
+    /// To serve in the background, as a test or a second listener does,
+    /// [`spawn`](Self::spawn) instead: its handle keeps the bound address
+    /// and begins graceful shutdown.
+    ///
     /// # Errors
     ///
     /// [`Error::Server`](crate::error::Error::Server), carrying:
     ///
-    /// - [`ServerError::ShutdownTimeout`] or [`ServerError::ShutdownForced`]
-    ///   when shutdown was requested and the drain was not allowed to complete,
-    ///   whether or not work was in flight;
-    ///   [`ServerError::is_requested_shutdown`] tells these apart from a
-    ///   failure.
     /// - [`ServerError::Signal`] when the shutdown signal could not be
     ///   registered.
     /// - [`ServerError::Accept`] or [`ServerError::AcceptLoop`] when a listener
     ///   stopped accepting.
-    pub async fn serve(self) -> Result<()> {
+    pub async fn serve(self) -> Result<Stopped> {
         let (lifecycle_sender, lifecycle_receiver) = watch::channel(Lifecycle::Running);
         let permits = Arc::new(Semaphore::new(self.config.max_connections.get()));
         let (failure_sender, mut failures) = mpsc::unbounded_channel();
@@ -979,38 +1005,40 @@ impl<C: 'static> BoundServer<C> {
         }
 
         lifecycle_sender.send_replace(Lifecycle::Draining);
-        let drain = if forced {
-            Drain::Forced
+        let draining_since = tokio::time::Instant::now();
+        let stopped = if forced {
+            Stopped::Forced
         } else if self.config.shutdown_timeout.is_zero() {
-            Drain::TimedOut
+            Stopped::TimedOut
         } else {
             let wait_for_accept_loops = async { while accept_loops.join_next().await.is_some() {} };
             tokio::pin!(wait_for_accept_loops);
             tokio::pin!(force);
             tokio::select! {
                 biased;
-                () = &mut force, if root_error.is_none() => Drain::Forced,
-                () = &mut wait_for_accept_loops => Drain::Complete,
-                () = tokio::time::sleep(self.config.shutdown_timeout) => Drain::TimedOut,
+                () = &mut force, if root_error.is_none() => Stopped::Forced,
+                () = &mut wait_for_accept_loops => Stopped::Drained,
+                () = tokio::time::sleep(self.config.shutdown_timeout) => Stopped::TimedOut,
             }
         };
 
-        if drain != Drain::Complete {
+        if stopped != Stopped::Drained {
+            // `Ok` exits `main` cleanly, so this is the only trace that a
+            // requested shutdown abandoned in-flight work. A failure already
+            // reports itself as `Err`.
+            if root_error.is_none() {
+                tracing::warn!(
+                    outcome = ?stopped,
+                    drained_for = ?draining_since.elapsed(),
+                    shutdown_timeout = ?self.config.shutdown_timeout,
+                    "shutdown stopped draining before every connection finished; the open ones are closed",
+                );
+            }
             lifecycle_sender.send_replace(Lifecycle::Forced);
             accept_loops.shutdown().await;
         }
 
-        if let Some(error) = root_error {
-            return Err(error.into());
-        }
-        match drain {
-            Drain::Complete => Ok(()),
-            Drain::TimedOut => Err(ServerError::ShutdownTimeout {
-                timeout: self.config.shutdown_timeout,
-            }
-            .into()),
-            Drain::Forced => Err(ServerError::ShutdownForced.into()),
-        }
+        root_error.map_or(Ok(stopped), |error| Err(error.into()))
     }
 
     /// Serves on a spawned task, as [`serve`](Self::serve) would, and
@@ -1047,13 +1075,16 @@ impl<C: 'static> BoundServer<C> {
     ///
     /// Outside a tokio runtime, as `tokio::spawn` does.
     #[must_use = "dropping the handle begins shutdown at once"]
-    pub fn spawn(mut self) -> Running {
+    pub fn spawn(mut self) -> Running<C> {
         let (trigger, triggered) = oneshot::channel::<Infallible>();
         self.shutdown = Some(Shutdown::or_on(self.shutdown.take(), async move {
             let _ = triggered.await;
         }));
         Running {
+            service: Arc::clone(&self.service),
             local_addrs: self.local_addrs.clone(),
+            #[cfg(all(feature = "tls", feature = "test-util"))]
+            tls: self.config.tls.is_some(),
             trigger,
             task: tokio::spawn(self.serve()),
         }
@@ -1065,14 +1096,27 @@ impl<C: 'static> BoundServer<C> {
 /// Dropping it begins graceful shutdown without waiting for the drain, whose
 /// result is then discarded; [`shutdown`](Self::shutdown) waits for it.
 #[derive(Debug)]
-pub struct Running {
+pub struct Running<C> {
+    /// The service every connection shares, as `serve` holds it.
+    service: Arc<Service<C>>,
     local_addrs: Vec<SocketAddr>,
+    /// Whether the TCP listeners speak TLS, which only the test client's
+    /// plaintext `connect` reads.
+    #[cfg(all(feature = "tls", feature = "test-util"))]
+    tls: bool,
     /// Never sent: dropping it is the trigger.
     trigger: oneshot::Sender<Infallible>,
-    task: JoinHandle<Result<()>>,
+    task: JoinHandle<Result<Stopped>>,
 }
 
-impl Running {
+impl<C> Running<C> {
+    /// The service every connection shares, whose
+    /// [`openapi`](Service::openapi) describes what the server answers.
+    #[must_use]
+    pub fn service(&self) -> &Service<C> {
+        &self.service
+    }
+
     /// The first address [`local_addrs`](Self::local_addrs) lists, or `None`
     /// where only Unix domain socket listeners were bound.
     #[must_use]
@@ -1088,25 +1132,31 @@ impl Running {
     }
 
     /// Begins graceful shutdown, unless the server already stopped, and waits
-    /// for it to end.
+    /// for it to end, returning what [`BoundServer::serve`] returns. A task
+    /// the runtime cancelled, as it does every task when it shuts down, is
+    /// [`Stopped::Forced`].
     ///
     /// # Errors
     ///
     /// Whatever [`BoundServer::serve`] reports, including a failure that
-    /// stopped the server before this was called. A task the runtime
-    /// cancelled, as it does every task when it shuts down, is reported as
-    /// [`ServerError::ShutdownForced`].
+    /// stopped the server before this was called.
     ///
     /// # Panics
     ///
     /// Where the serving task panicked, with its panic.
-    pub async fn shutdown(self) -> Result<()> {
+    pub async fn shutdown(self) -> Result<Stopped> {
         let Self { trigger, task, .. } = self;
         drop(trigger);
         match task.await {
             Ok(served) => served,
             Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            Err(_) => Err(ServerError::ShutdownForced.into()),
+            Err(_) => {
+                tracing::warn!(
+                    outcome = ?Stopped::Forced,
+                    "the runtime cancelled the serving task; its open connections are closed undrained",
+                );
+                Ok(Stopped::Forced)
+            }
         }
     }
 }

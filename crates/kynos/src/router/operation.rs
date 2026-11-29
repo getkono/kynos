@@ -74,6 +74,16 @@ pub struct OperationCx<'a> {
     /// Response headers whose placement reads the finished set of responses,
     /// filed by [`finish`](Self::finish) in the order they were placed.
     placed: Vec<(Deferred, String, kynos_openapi::Header)>,
+    /// Whether [`read_request_body`](Self::read_request_body) set the request
+    /// body, so a stall can answer it with `BodyRejection::Stalled`'s 408.
+    #[cfg(feature = "server")]
+    reads_body: bool,
+    /// How [`set_derived_operation_id`](Self::set_derived_operation_id)
+    /// spells what it is given: the describing router's.
+    operation_id_case: OperationIdCase,
+    /// The variables of the template the operation is declared at, before
+    /// any prefix, which a lone path value is named after.
+    path_variables: &'a [String],
 }
 
 impl<'a> OperationCx<'a> {
@@ -86,7 +96,35 @@ impl<'a> OperationCx<'a> {
             tags: Vec::new(),
             links: Vec::new(),
             placed: Vec::new(),
+            #[cfg(feature = "server")]
+            reads_body: false,
+            operation_id_case: OperationIdCase::AsWritten,
+            path_variables: &[],
         }
+    }
+
+    /// Begins describing the operation a router mounts: declared at
+    /// `template`, its own before any prefix, whose variables
+    /// [`path_variables`](Self::path_variables) reads, and spelling every
+    /// derived `operationId` in `case`.
+    pub(crate) fn at(
+        registry: &'a mut Registry,
+        template: &'a kynos_openapi::PathTemplate,
+        case: OperationIdCase,
+    ) -> Self {
+        Self {
+            operation_id_case: case,
+            path_variables: template.variables(),
+            ..Self::new(registry)
+        }
+    }
+
+    /// The variables the operation's own template declares, before any
+    /// prefix: none for one described outside a router, which is how a
+    /// [`Lone`](crate::extract::params::path::Lone) path value comes to refuse
+    /// it.
+    pub(crate) fn path_variables(&self) -> &'a [String] {
+        self.path_variables
     }
 
     /// Finishes the operation being described.
@@ -141,6 +179,12 @@ impl OperationCx<'_> {
 
     /// Sets the operation's request body.
     ///
+    /// Declares no 408 for a stalled body. An extractor whose rejection
+    /// carries a stall through as
+    /// [`BodyRejection::Stalled`](crate::error::rejection::BodyRejection)'s
+    /// 408 calls [`read_request_body`](Self::read_request_body) instead, or
+    /// the 408 it sends goes undeclared.
+    ///
     /// # Panics
     ///
     /// Panics if a request body was already set. The trait bounds make this
@@ -192,6 +236,61 @@ impl OperationCx<'_> {
     /// where both require it.
     pub fn add_responses(&mut self, responses: &kynos_openapi::Responses) {
         crate::response::headers::union_from(&mut self.operation.responses, responses);
+    }
+
+    /// [`set_request_body`](Self::set_request_body), for a body whose stall
+    /// this extractor answers with
+    /// [`BodyRejection::Stalled`](crate::error::rejection::BodyRejection)'s 408,
+    /// so the operation declares that 408 as
+    /// [`Router::declare_body_stall`](crate::Router::declare_body_stall) says.
+    ///
+    /// Every built-in body extractor describes itself with it. A hand-written
+    /// one whose rejection carries a stall through as that 408 — one reading
+    /// through a built-in extractor's `from_request`, say — calls this rather
+    /// than `set_request_body`, or the 408 it sends goes undeclared; one that
+    /// answers a stall otherwise calls `set_request_body`.
+    ///
+    /// # Panics
+    ///
+    /// As [`set_request_body`](Self::set_request_body).
+    pub fn read_request_body(&mut self, body: kynos_openapi::RequestBody) {
+        self.set_request_body(body);
+        #[cfg(feature = "server")]
+        {
+            self.reads_body = true;
+        }
+    }
+
+    /// Declares the 408 a stalled body is answered with, where a Kynos body
+    /// extractor reads the body and `router_declares` it, as
+    /// [`Router::declare_body_stall`](crate::Router::declare_body_stall)
+    /// sets. Called once every other contributor is described, so the order
+    /// they were described in decides nothing.
+    ///
+    /// A 408 the operation already declares is the application's account of
+    /// that status, so it keeps its description and its place, and only its
+    /// schema and headers are unioned with the stall's, as
+    /// [`add_responses`](Self::add_responses) unions them. Otherwise the 408
+    /// is added after every other status.
+    #[cfg(feature = "server")]
+    pub(crate) fn declare_body_stall(&mut self, router_declares: bool) {
+        if !(router_declares && self.reads_body) {
+            return;
+        }
+        let stalled = crate::error::rejection::BodyRejection::stalled_responses(self.registry);
+        let key = StatusPattern::Code(408).to_string();
+        let written = match self.operation.responses.responses.get(&key) {
+            Some(RefOr::Item(response)) => Some(response.description.clone()),
+            _ => None,
+        };
+
+        self.add_responses(&stalled);
+
+        if let (Some(description), Some(RefOr::Item(response))) =
+            (written, self.operation.responses.responses.get_mut(&key))
+        {
+            response.description = description;
+        }
     }
 
     /// Declares a header this input causes the operation to send.
@@ -267,9 +366,15 @@ impl OperationCx<'_> {
         self.placed.push((deferred, name, header.clone()));
     }
 
-    /// Sets the operation identifier.
+    /// Sets the operation identifier, exactly as written.
     pub fn set_operation_id(&mut self, id: impl Into<String>) {
         self.operation.operation_id = Some(id.into());
+    }
+
+    /// Sets an operation identifier the framework derived rather than was
+    /// given, in the describing router's [`OperationIdCase`].
+    pub(crate) fn set_derived_operation_id(&mut self, id: &str) {
+        self.operation.operation_id = Some(self.operation_id_case.apply(id).into_owned());
     }
 
     /// The operation identifier set so far, empty when none is.
@@ -426,3 +531,74 @@ impl DeclaredTag {
         (self.metadata)()
     }
 }
+
+/// How the router spells each `operationId` it derived rather than was given,
+/// which [`Router::operation_id_case`](crate::Router::operation_id_case) sets.
+///
+/// Derived: a route attribute's handler name, the `head_*` a bare `head`
+/// derives from it, and an asset's or a docs page's `prefix_path`
+/// identifier. Given: a route attribute's `operation_id` and
+/// `head = "..."`, and whatever
+/// [`EndpointBuilder::operation_id`](crate::router::endpoint::builder::EndpointBuilder::operation_id),
+/// [`describe_head`](crate::router::endpoint::builder::EndpointBuilder::describe_head)
+/// or [`OperationCx::set_operation_id`] set, each published exactly as
+/// written.
+///
+/// Words are split at each `_`, and each keeps its letters after the first as
+/// written. Every name a request, an observer, an interceptor or a
+/// [`Link`](crate::extract::link::Link) sees is the recased one, and the
+/// router checks the recased names for uniqueness: a derived `get_user`
+/// recased beside a written `getUser` is a repeated `operationId`.
+///
+/// ```no_run
+/// use kynos::router::operation::OperationIdCase;
+///
+/// // `#[kynos::get("/users/{id}")] async fn get_user(..)` is published as
+/// // `getUser`.
+/// let router = kynos::Router::<()>::new().operation_id_case(OperationIdCase::LowerCamel);
+/// # let _ = router;
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum OperationIdCase {
+    /// As derived: `get_user`. The default, so an operation is named what the
+    /// function serving it is.
+    #[default]
+    AsWritten,
+    /// `getUser`.
+    LowerCamel,
+    /// `GetUser`.
+    UpperCamel,
+}
+
+impl OperationIdCase {
+    /// `id` in this case; `id` itself where it holds no word to recase.
+    pub(crate) fn apply(self, id: &str) -> std::borrow::Cow<'_, str> {
+        let capitalize_first = match self {
+            Self::AsWritten => return id.into(),
+            Self::LowerCamel => false,
+            Self::UpperCamel => true,
+        };
+        let mut cased = String::with_capacity(id.len());
+        for word in id.split('_').filter(|word| !word.is_empty()) {
+            let mut characters = word.chars();
+            let Some(first) = characters.next() else {
+                continue;
+            };
+            if cased.is_empty() && !capitalize_first {
+                cased.extend(first.to_lowercase());
+            } else {
+                cased.extend(first.to_uppercase());
+            }
+            cased.push_str(characters.as_str());
+        }
+        if cased.is_empty() {
+            id.into()
+        } else {
+            cased.into()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -6,6 +6,7 @@ use syn::{
     ext::IdentExt, meta::ParseNestedMeta, spanned::Spanned,
 };
 
+use super::written::{self, Described};
 use crate::derive::attribute::{Keys, status, unknown};
 
 /// The range a problem detail's status may fall in: RFC 9457 errors, 4xx and
@@ -20,6 +21,9 @@ pub(super) struct Markers {
     pub(super) extension: Option<Span>,
     /// `#[problem(headers)]`: the field holds the failure's header group.
     pub(super) headers: Option<Span>,
+    /// `#[problem(retry_after)]`: the field holds the delay `Retry-After`
+    /// sends.
+    pub(super) retry_after: Option<Span>,
 }
 
 /// Where a `#[problem(...)]` list is written, which decides its legal members.
@@ -33,15 +37,30 @@ pub(super) enum Position {
 #[derive(Default)]
 pub(super) struct ProblemArgs {
     pub(super) status: Option<(u16, Span)>,
-    pub(super) title: Option<String>,
-    pub(super) type_uri: Option<String>,
+    /// `title`, at the span of `title`.
+    pub(super) title: Option<(String, Span)>,
+    /// `type`, at the span of `type`.
+    pub(super) type_uri: Option<(String, Span)>,
+    /// `slug`: the part of the type URI after `base`, in place of the
+    /// kebab-cased name, at the span of `slug`.
+    pub(super) slug: Option<(LitStr, Span)>,
     pub(super) base: Option<Base>,
+    /// `transparent`: on a variant, it answers as the error it holds; on an
+    /// enum, every variant does, and the enum displays as what it holds.
     pub(super) transparent: Option<Span>,
+    /// `from`: on a transparent variant, `From` its held error builds it; on
+    /// a transparent enum, every variant's.
+    pub(super) from: Option<Span>,
     /// `subset_of`: the wider `ApiError` enum this one is a subset of.
     pub(super) subset_of: Option<(Type, Span)>,
+    /// `variant_of`: the variant of a wider `ApiError` enum this variant is.
+    pub(super) variant_of: Option<(syn::Path, Span)>,
     /// `extension(name = value, ...)`: the members this failure always sends
     /// the same value of, in declaration order.
     pub(super) constants: Vec<Constant>,
+    /// `describe(status = "text", ...)`: the descriptions an enum writes for
+    /// its statuses, in declaration order, at the span of `describe`.
+    pub(super) described: Option<(Vec<Described>, Span)>,
 }
 
 /// One `extension(name = value)` member: sent under `name`, as `value`
@@ -60,10 +79,13 @@ pub(super) struct Constant {
 /// name of: the problem already sends each under its own meaning.
 const REGISTERED: [&str; 5] = ["type", "title", "status", "detail", "instance"];
 
-/// What `base` named: a prefix written out, or a `const` holding one.
+/// What `base` named: a prefix written out, a `const` holding one, or the
+/// crate's `kynos::problem_base!`.
 pub(super) enum Base {
     Literal(String),
     Const(ExprPath),
+    /// `base = default`, at the span of `default`.
+    Default(Span),
 }
 
 /// Reads one item's `#[problem(...)]` lists, validating every member.
@@ -89,30 +111,12 @@ pub(super) fn parse_problem(attrs: &[Attribute], position: Position) -> syn::Res
                     "a problem detail describes a failure",
                     &mut args.status,
                 )?,
-                "title" => args.title = Some(meta.value()?.parse::<LitStr>()?.value()),
-                "type" => args.type_uri = Some(meta.value()?.parse::<LitStr>()?.value()),
-                "base" if position == Position::Type => {
-                    let mut base = meta.value()?.parse::<Expr>()?;
-                    // A `macro_rules!` fragment arrives wrapped in an
-                    // invisible group; a forwarded literal or path is still one.
-                    while let Expr::Group(group) = base {
-                        base = *group.expr;
-                    }
-                    args.base = Some(match base {
-                        Expr::Lit(ExprLit {
-                            lit: Lit::Str(literal),
-                            ..
-                        }) => Base::Literal(literal.value()),
-                        Expr::Path(path) => Base::Const(path),
-                        other => {
-                            return Err(syn::Error::new(
-                                other.span(),
-                                "`base` is a string literal, or the path to a `const` of type \
-                                 `&str` holding one",
-                            ));
-                        }
-                    });
-                }
+                "title" => args.title = Some((meta.value()?.parse::<LitStr>()?.value(), span)),
+                "type" => args.type_uri = Some((meta.value()?.parse::<LitStr>()?.value(), span)),
+                // Spelled, and checked against `type` and `base`, where the
+                // outcomes are read, since a variant's `base` is its enum's.
+                "slug" => args.slug = Some((meta.value()?.parse::<LitStr>()?, span)),
+                "base" if position == Position::Type => args.base = Some(base(&meta)?),
                 "base" => {
                     return Err(syn::Error::new(
                         span,
@@ -130,16 +134,24 @@ pub(super) fn parse_problem(attrs: &[Attribute], position: Position) -> syn::Res
                          belongs on the enum rather than on one variant",
                     ));
                 }
-                "transparent" if position == Position::Variant => {
-                    args.transparent = Some(span);
+                "variant_of" if position == Position::Variant => {
+                    args.variant_of = Some((meta.value()?.parse::<syn::Path>()?, span));
                 }
-                "transparent" => {
+                "variant_of" => {
                     return Err(syn::Error::new(
                         span,
-                        "`transparent` hands one variant to the error it holds, so it belongs on \
-                         a variant of an enum",
+                        "`variant_of` names the wider variant one variant is, so it belongs on \
+                         that variant; an enum whose every variant is a wider enum's says \
+                         `subset_of`",
                     ));
                 }
+                // On an enum, every variant; a struct's is refused where the
+                // outcomes are read, since only there is the item's kind known.
+                "transparent" => args.transparent = Some(span),
+                // Checked against what it sits beside where the outcomes are
+                // read, as `transparent` is.
+                "from" => args.from = Some(span),
+                "describe" => args.described = Some((written::parse(&meta, position)?, span)),
                 "extension" if meta.input.peek(syn::token::Paren) => {
                     constants(&meta, &mut args.constants)?;
                 }
@@ -158,6 +170,13 @@ pub(super) fn parse_problem(attrs: &[Attribute], position: Position) -> syn::Res
                          it belongs on that field, whose type is the group",
                     ));
                 }
+                "retry_after" => {
+                    return Err(syn::Error::new(
+                        span,
+                        "`retry_after` marks the field holding the delay a failure sends as \
+                         `Retry-After`, so it belongs on that field, a `Duration`",
+                    ));
+                }
                 other => {
                     return Err(unknown(&meta.path, other, "the `#[problem(...)]` grammar"));
                 }
@@ -167,6 +186,34 @@ pub(super) fn parse_problem(attrs: &[Attribute], position: Position) -> syn::Res
     }
 
     Ok(args)
+}
+
+/// What a type's `base = ...` names: a string literal, a path to a `const`, or
+/// `default`.
+fn base(meta: &ParseNestedMeta<'_>) -> syn::Result<Base> {
+    let mut base = meta.value()?.parse::<Expr>()?;
+    // A `macro_rules!` fragment arrives wrapped in an invisible group; a
+    // forwarded literal or path is still one.
+    while let Expr::Group(group) = base {
+        base = *group.expr;
+    }
+    match base {
+        Expr::Lit(ExprLit {
+            lit: Lit::Str(literal),
+            ..
+        }) => Ok(Base::Literal(literal.value())),
+        // `default` is no keyword, so it parses as a path; a `const` named so
+        // would break the naming convention, which is what frees the word.
+        Expr::Path(path) if path.qself.is_none() && path.path.is_ident("default") => {
+            Ok(Base::Default(path.span()))
+        }
+        Expr::Path(path) => Ok(Base::Const(path)),
+        other => Err(syn::Error::new(
+            other.span(),
+            "`base` is a string literal, the path to a `const` of type `&str` holding one, or \
+             `default` for the crate's `kynos::problem_base!`",
+        )),
+    }
 }
 
 /// Reads the `name = value` pairs of an item's `extension(...)` list into
@@ -261,9 +308,9 @@ fn constant_value(value: &Expr) -> bool {
     }
 }
 
-/// Checks each field's `#[problem(...)]` markers: `extension` or `headers`,
-/// each once, and `extension` only on a named field, which has a member name
-/// RFC 9457 does not define.
+/// Checks each field's `#[problem(...)]` markers: `extension`, `headers` or
+/// `retry_after`, each once, and `extension` only on a named field, which has
+/// a member name RFC 9457 does not define.
 /// Returns what each field carries, in declaration order.
 pub(super) fn check_field_markers(fields: &Fields) -> syn::Result<Vec<Markers>> {
     let named = matches!(fields, Fields::Named(_));
@@ -290,7 +337,7 @@ pub(super) fn check_field_markers(fields: &Fields) -> syn::Result<Vec<Markers>> 
                     }
                     // A marker is bare; a value would otherwise reach only
                     // syn's "expected `,`".
-                    "extension" | "headers"
+                    "extension" | "headers" | "retry_after"
                         if meta.input.peek(syn::Token![=])
                             || meta.input.peek(syn::token::Paren) =>
                     {
@@ -322,12 +369,13 @@ pub(super) fn check_field_markers(fields: &Fields) -> syn::Result<Vec<Markers>> 
                         markers.extension = Some(attr.span());
                     }
                     "headers" => markers.headers = Some(attr.span()),
+                    "retry_after" => markers.retry_after = Some(attr.span()),
                     other => {
                         return Err(unknown(
                             &meta.path,
                             other,
-                            "a field's `#[problem(...)]` grammar, which is `extension` or \
-                             `headers`",
+                            "a field's `#[problem(...)]` grammar, which is `extension`, \
+                             `headers` or `retry_after`",
                         ));
                     }
                 }

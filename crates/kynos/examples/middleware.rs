@@ -58,9 +58,11 @@ use kynos::{
         rate_limit::{
             RateLimit,
             decision::{Decision, QuotaPolicy, QuotaUnit, RateLimitPolicy, ServiceLimit},
+            key::AdmittedReads,
         },
         request_id::{CorrelationHeaders, Counter, RequestId, RequestIdSource},
         security_headers::{SecurityHeaders, StrictTransportSecurity},
+        stamp::Stamp,
         trace::{Level, Trace},
     },
     openapi::Method,
@@ -124,6 +126,21 @@ impl RequestIdSource for Monotonic {
     }
 }
 
+/// The version every response names, defined once for the whole service.
+pub const API_VERSION: &str = "2026-11-01";
+
+/// What `Stamp` sends on every response.
+///
+/// A `()` field naming the constant, rather than a `String` filled from it:
+/// the description then states the one value sent instead of "any string",
+/// and the constant is the only place the value is written.
+#[derive(HeaderParams)]
+struct Versioned {
+    /// The version of the API that answered.
+    #[header(rename = "X-Api-Version", value = API_VERSION)]
+    version: (),
+}
+
 /// The credential `RequireSecret` looks for.
 ///
 /// Declared as a group so it arrives extracted. An interceptor cannot claim to
@@ -159,6 +176,10 @@ impl<C: Sync + 'static> Interceptor<C> for RequireSecret {
     type Reads = AdminSecret;
     type Adds = ();
     type Short = SecretRejected;
+
+    /// It reads only the head, so `BodySize` above leaves `GET /admin/reports`
+    /// -- whose handler reads no body either -- without a 413.
+    const READS_BODY: bool = false;
 
     async fn intercept(
         &self,
@@ -200,6 +221,9 @@ impl<C: Sync + 'static> Interceptor<C> for Tenant {
     /// Never answers on its own: a missing `X-Tenant` is a rejection the
     /// extraction produces, not something this body decides.
     type Short = Infallible;
+
+    /// It reads only the head; the 413 on what it guards is the handler's.
+    const READS_BODY: bool = false;
 
     async fn intercept(
         &self,
@@ -272,6 +296,11 @@ impl RateLimitPolicy<()> for PerProcess {
         &self.policies
     }
 
+    // One process-wide count, keyed on nobody.
+    fn reads_admitted(&self) -> AdmittedReads {
+        AdmittedReads::none()
+    }
+
     async fn check(&self, _: &http::Request, _: Route<'_>, (): &()) -> Decision {
         let served = self
             .served
@@ -323,16 +352,21 @@ async fn main() -> kynos::Result<()> {
     // two events per request rather than one span: an observer holds
     // nothing between the two ends it is told about.
     //
-    // `correlating` reads the header and the trust setting from the
-    // `RequestId` above, so the closing event's `request_id` is the
-    // `X-Correlation-Id` this service sends. Without it, `Trace` assumes
-    // `RequestId::new()` and looks for an `x-request-id` no response carries.
-    // Both are bound here because `intercept` takes `request_id` by value.
+    // The closing event's `request_id` is the `AssignedId` the `RequestId`
+    // above hands on, whatever header carries it. `correlating` reads the
+    // header and the trust setting from it for the opening event, which
+    // fires before an identifier is assigned: without it, `Trace` assumes
+    // `RequestId::new()` and looks for an inbound `x-request-id`. Both are
+    // bound here because `intercept` takes `request_id` by value.
     let trace = Trace::new()
         .level(Level::Info)
         .correlating(&request_id)
         .record_headers(&["x-correlation-id", "x-tenant"]);
     let router = Router::<()>::new()
+        // The API version, on every response. First, so nothing mounted
+        // outside it answers without it; encoded once, here, so a response
+        // pays only for inserting it.
+        .intercept(Stamp::new(Versioned { version: () })?)
         // The fields every API response should carry, each documented as the
         // one value it sends. Outermost, so a cache inside it still stores.
         // HSTS is withheld here, since this server listens on plain HTTP and
@@ -399,7 +433,8 @@ async fn main() -> kynos::Result<()> {
         )
         // Limits, each contributing the response it can produce: 408, 413 and
         // 503 respectively. Nothing below lists those statuses, and every
-        // operation's description carries them.
+        // operation's description carries them -- the 413 only where the
+        // handler reads a body, since `BodySize` covers no other operation.
         //
         // `Timeout` comes first, so it sits *outside* `BodySize` -- which is
         // what makes it bound the read. `BodySize` walks a length-less body
@@ -442,5 +477,6 @@ async fn main() -> kynos::Result<()> {
     Server::new(router.build(())?)
         .bind((Ipv4Addr::UNSPECIFIED, 3000))
         .serve()
-        .await
+        .await?;
+    Ok(())
 }

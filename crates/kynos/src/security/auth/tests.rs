@@ -6,12 +6,17 @@ use super::{Auth, MaybeAuth, Scoped, Scopes};
 use crate::{
     error::rejection::AuthRejection,
     extract::describe::Describe,
-    http::{HeaderValue, Parts, Request, StatusCode, body::Body, header::AUTHORIZATION},
+    http::{
+        HeaderValue, Parts, Request, StatusCode,
+        body::Body,
+        header::{AUTHORIZATION, WWW_AUTHENTICATE},
+    },
+    response::IntoResponse,
     router::operation::OperationCx,
     schema::registry::Registry,
     security::{
-        Authenticates, Authenticator, Authorizer, Guard, Scope, SecurityScheme,
-        carrier::{self, BearerToken, Carries, Credentials},
+        Authenticates, Authenticator, Authorizer, Guard, Head, Scope, SecurityScheme,
+        carrier::{self, BearerToken, Carries, Credentials, presented::Presented},
         requirement::{AllOf, AnyOf, Either2, component_name},
         schemes::{Basic, Bearer, MutualTls},
     },
@@ -84,7 +89,7 @@ impl SecurityScheme for Audited {
 impl Carries for Audited {
     type Presented = BearerToken;
 
-    fn present(parts: &Parts) -> Result<Option<BearerToken>, AuthRejection> {
+    fn present(parts: &Parts) -> Presented<BearerToken> {
         carrier::bearer(parts)
     }
 }
@@ -121,7 +126,19 @@ where
     S: Carries<Credential = String>,
     C: Sync,
 {
-    async fn authenticate(&self, _: S::Presented, _: &C) -> Result<String, AuthRejection> {
+    type Error = AuthRejection;
+
+    async fn authenticate(
+        &self,
+        presented: Presented<S::Presented>,
+        _: Head<'_>,
+        _: &C,
+    ) -> Result<String, AuthRejection> {
+        // Refuses a malformed credential as an authenticator wanting the
+        // guard's old answer does, and admits the rest.
+        if let Presented::Malformed(malformed) = presented {
+            return Err(malformed.into_rejection());
+        }
         Ok("caller".to_owned())
     }
 }
@@ -191,7 +208,7 @@ impl SecurityScheme for Revoked {
 impl Carries for Revoked {
     type Presented = BearerToken;
 
-    fn present(parts: &Parts) -> Result<Option<BearerToken>, AuthRejection> {
+    fn present(parts: &Parts) -> Presented<BearerToken> {
         carrier::bearer(parts)
     }
 }
@@ -200,7 +217,14 @@ impl Carries for Revoked {
 struct Rejecting;
 
 impl<C: Sync> Authenticator<Revoked, C> for Rejecting {
-    async fn authenticate(&self, _: BearerToken, _: &C) -> Result<String, AuthRejection> {
+    type Error = AuthRejection;
+
+    async fn authenticate(
+        &self,
+        _: Presented<BearerToken>,
+        _: Head<'_>,
+        _: &C,
+    ) -> Result<String, AuthRejection> {
         Err(AuthRejection::unauthenticated())
     }
 }
@@ -573,9 +597,13 @@ async fn a_basic_challenge_names_a_realm() {
     else {
         panic!("an anonymous request is refused");
     };
-    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    let response = refused.into_response();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
-    let sent = refused.challenge().expect("a 401 carries a challenge");
+    let sent = response.headers()[WWW_AUTHENTICATE]
+        .to_str()
+        .expect("a visible challenge")
+        .to_owned();
     let parameters = sent.strip_prefix("Basic ").expect("a Basic challenge");
     assert!(
         parameters
@@ -619,7 +647,7 @@ async fn every_guard_authorizes_the_default_scopes_it_declares() {
     let refusing = Recording::refusing();
     let refused = <Auth<Audited> as Guard<_>>::guard(&parts, &refusing).await;
     assert_eq!(
-        refused.err().map(|r| r.status()),
+        refused.err().map(|r| r.error().status()),
         Some(StatusCode::FORBIDDEN)
     );
     assert_eq!(refusing.0.authorized(), defaults);
@@ -627,7 +655,7 @@ async fn every_guard_authorizes_the_default_scopes_it_declares() {
     let refusing = Recording::refusing();
     let refused = <MaybeAuth<Audited> as Guard<_>>::guard(&parts, &refusing).await;
     assert_eq!(
-        refused.err().map(|r| r.status()),
+        refused.err().map(|r| r.error().status()),
         Some(StatusCode::FORBIDDEN)
     );
     assert_eq!(refusing.0.authorized(), defaults);
@@ -636,7 +664,7 @@ async fn every_guard_authorizes_the_default_scopes_it_declares() {
     let refusing = Recording::refusing();
     let refused = <Auth<AllOf<(Audited, Bearer)>> as Guard<_>>::guard(&parts, &refusing).await;
     assert_eq!(
-        refused.err().map(|r| r.status()),
+        refused.err().map(|r| r.error().status()),
         Some(StatusCode::FORBIDDEN)
     );
     assert_eq!(refusing.0.authorized(), defaults);
@@ -659,14 +687,14 @@ async fn all_of_authenticates_every_scheme_before_authorizing_any() {
             .await;
 
     assert_eq!(
-        refused.err().map(|r| r.status()),
+        refused.err().map(|r| r.error().status()),
         Some(StatusCode::UNAUTHORIZED)
     );
     assert!(refusing.0.authorized().is_empty());
 }
 
 /// A scheme whose carrier is optional, as `carrier = optional` writes one:
-/// absence reaches the authenticator as `Some(None)`.
+/// absence reaches the authenticator as `Presented::Absent`.
 struct OptionalBearer;
 
 impl SecurityScheme for OptionalBearer {
@@ -680,10 +708,12 @@ impl SecurityScheme for OptionalBearer {
 }
 
 impl Carries for OptionalBearer {
-    type Presented = Option<BearerToken>;
+    type Presented = BearerToken;
 
-    fn present(parts: &Parts) -> Result<Option<Option<BearerToken>>, AuthRejection> {
-        carrier::bearer(parts).map(Some)
+    const OPTIONAL: bool = true;
+
+    fn present(parts: &Parts) -> Presented<BearerToken> {
+        carrier::bearer(parts)
     }
 }
 
@@ -708,7 +738,7 @@ async fn maybe_auth_over_all_of_with_an_optional_carrier_refuses_a_bare_request(
     .await;
 
     assert_eq!(
-        guarded.err().map(|r| r.status()),
+        guarded.err().map(|r| r.error().status()),
         Some(StatusCode::UNAUTHORIZED)
     );
 }
@@ -823,7 +853,7 @@ impl SecurityScheme for Spliced {
 impl Carries for Spliced {
     type Presented = BearerToken;
 
-    fn present(parts: &Parts) -> Result<Option<BearerToken>, AuthRejection> {
+    fn present(parts: &Parts) -> Presented<BearerToken> {
         carrier::bearer(parts)
     }
 }
@@ -947,7 +977,14 @@ impl Authenticates<Basic<String, Grant>> for Recording {
 struct Suspending;
 
 impl<C: Sync> Authenticator<Bearer<String, Grant>, C> for Suspending {
-    async fn authenticate(&self, _: BearerToken, _: &C) -> Result<String, AuthRejection> {
+    type Error = AuthRejection;
+
+    async fn authenticate(
+        &self,
+        _: Presented<BearerToken>,
+        _: Head<'_>,
+        _: &C,
+    ) -> Result<String, AuthRejection> {
         Err(AuthRejection::forbidden())
     }
 }
@@ -1128,7 +1165,7 @@ impl SecurityScheme for Outage {
 impl Carries for Outage {
     type Presented = BearerToken;
 
-    fn present(parts: &Parts) -> Result<Option<BearerToken>, AuthRejection> {
+    fn present(parts: &Parts) -> Presented<BearerToken> {
         carrier::bearer(parts)
     }
 }
@@ -1137,7 +1174,14 @@ impl Carries for Outage {
 struct Down;
 
 impl<C: Sync> Authenticator<Outage, C> for Down {
-    async fn authenticate(&self, _: BearerToken, _: &C) -> Result<String, AuthRejection> {
+    type Error = AuthRejection;
+
+    async fn authenticate(
+        &self,
+        _: Presented<BearerToken>,
+        _: Head<'_>,
+        _: &C,
+    ) -> Result<String, AuthRejection> {
         Err(AuthRejection::unavailable::<Outage>().with_retry_after(Duration::from_millis(1_500)))
     }
 }
@@ -1386,6 +1430,237 @@ async fn scoped_any_of_challenges_as_the_combination() {
     );
 }
 
+/// A password, or a token holding `reports:read`: the set scopes the
+/// alternative it is written on and no other.
+type PasswordOrReader = Auth<AnyOf<(Basic<String>, Scoped<Bearer<String, Grant>, ReadReports>)>>;
+
+/// A scoped member declares its set on its own scheme, after that scheme's
+/// defaults, and leaves every other member as written, under each guard that
+/// takes a combination.
+#[test]
+fn a_scoped_member_declares_its_set_on_its_own_scheme_alone() {
+    let password = || bare::<Basic<String>>();
+    let reader = || {
+        SecurityRequirement::scoped(
+            component_name::<Bearer<String, Grant>>().as_str(),
+            ["reports:read"],
+        )
+    };
+
+    let (either, components) = described::<PasswordOrReader>();
+    assert_eq!(either.security, Some(vec![password(), reader()]));
+    for key in [
+        component_name::<Basic<String>>(),
+        component_name::<Bearer<String, Grant>>(),
+    ] {
+        assert!(
+            components.security_schemes.contains_key(key.as_str()),
+            "{key:?}"
+        );
+    }
+
+    let (maybe, _) = described::<
+        MaybeAuth<AnyOf<(Basic<String>, Scoped<Bearer<String, Grant>, ReadReports>)>>,
+    >();
+    assert_eq!(
+        maybe.security,
+        Some(vec![SecurityRequirement::anonymous(), password(), reader()])
+    );
+
+    let (both, _) =
+        described::<Auth<AllOf<(Scoped<Audited, EditReports>, MutualTls<String, Grant>)>>>();
+    let mut together = SecurityRequirement::scoped(
+        component_name::<Audited>().as_str(),
+        ["audit", "reports:read", "reports:write"],
+    );
+    together.0.extend(bare::<MutualTls<String, Grant>>().0);
+    assert_eq!(both.security, Some(vec![together]));
+
+    // One scheme scoped two ways is two alternatives, not one.
+    let (twice, _) = described::<
+        Auth<
+            AnyOf<(
+                Scoped<Bearer<String, Grant>, ReadReports>,
+                Scoped<Bearer<String, Grant>, EditReports>,
+            )>,
+        >,
+    >();
+    assert_eq!(
+        twice.security,
+        Some(vec![
+            reader(),
+            SecurityRequirement::scoped(
+                component_name::<Bearer<String, Grant>>().as_str(),
+                ["reports:read", "reports:write"],
+            ),
+        ])
+    );
+}
+
+/// A scoped member makes its guard one that may refuse a scope: the 403 is
+/// declared even beside schemes that never forbid, carries the member's
+/// challenge, and stays the un-narrowed `Problem` beside a bare member, whose
+/// refusals may carry any type.
+#[test]
+fn a_scoped_member_declares_the_403_a_scope_refusal_is() {
+    /// Names its refusal.
+    struct Named;
+
+    impl Scopes for Named {
+        type Scope = Grant;
+        const REQUIRED: &'static [Grant] = &[Grant::ReadReports];
+        const FORBIDDEN_TYPE: Option<&'static str> = Some("https://errors.example.com/no-scope");
+    }
+
+    assert!(!declares_forbidden::<Auth<AnyOf<(Probe, Scrape)>>>());
+    assert!(declares_forbidden::<
+        Auth<AnyOf<(Probe, Scoped<Scrape, ReadReports>)>>,
+    >());
+    assert!(declares_forbidden::<
+        Auth<AllOf<(Probe, Scoped<Scrape, ReadReports>)>>,
+    >());
+
+    assert_eq!(
+        declared_scope_challenge::<Auth<AnyOf<(Basic<String>, Bearer<String, Grant>)>>>(),
+        None
+    );
+    let header = declared_scope_challenge::<PasswordOrReader>().expect("a declared challenge");
+    assert_eq!(
+        header["example"],
+        serde_json::json!(r#"Bearer error="insufficient_scope""#),
+        "{header}"
+    );
+
+    let body = |operation: kynos_openapi::Operation| {
+        serde_json::to_value(&operation.responses.responses["403"])
+            .expect("a serializable 403")["content"]
+            .take()
+    };
+    let (named, _) =
+        described::<Auth<AnyOf<(Basic<String>, Scoped<Bearer<String, Grant>, Named>)>>>();
+    let (unscoped, _) = described::<Auth<Bearer>>();
+    assert_eq!(body(named), body(unscoped));
+}
+
+/// Scoping every member by sets naming one refusal narrows the 403 as the
+/// `Scoped` guard does, so `Auth<AnyOf<(Scoped<A, R>, Scoped<B, R>)>>`
+/// describes exactly what `Scoped<AnyOf<(A, B)>, R>` does. Members naming
+/// different refusals, or a member naming none, leave it wide.
+#[test]
+fn members_naming_one_refusal_narrow_the_403_as_the_scoped_guard_does() {
+    /// Names its refusal.
+    struct Named;
+
+    impl Scopes for Named {
+        type Scope = Grant;
+        const REQUIRED: &'static [Grant] = &[Grant::ReadReports];
+        const FORBIDDEN_TYPE: Option<&'static str> = Some("https://errors.example.com/no-scope");
+    }
+
+    /// Names another refusal.
+    struct Other;
+
+    impl Scopes for Other {
+        type Scope = Grant;
+        const REQUIRED: &'static [Grant] = &[Grant::ReadReports];
+        const FORBIDDEN_TYPE: Option<&'static str> = Some("https://errors.example.com/other");
+    }
+
+    let (guard, _) = described::<Scoped<AnyOf<(Audited, Bearer<String, Grant>)>, Named>>();
+    let (members, _) =
+        described::<Auth<AnyOf<(Scoped<Audited, Named>, Scoped<Bearer<String, Grant>, Named>)>>>();
+    assert_eq!(members, guard);
+
+    // The body alone: `Auth<Bearer>` authorizes no scope, so it owes no
+    // `insufficient_scope` header the scoped guards declare.
+    let forbidden = |operation: kynos_openapi::Operation| {
+        serde_json::to_value(&operation.responses.responses["403"])
+            .expect("a serializable 403")["content"]
+            .take()
+    };
+    let (single, _) = described::<Scoped<Bearer<String, Grant>, Named>>();
+    let (together, _) =
+        described::<Auth<AllOf<(Scoped<Audited, Named>, Scoped<Bearer<String, Grant>, Named>)>>>();
+    assert_eq!(forbidden(together), forbidden(single));
+
+    let (wide, _) = described::<Auth<Bearer>>();
+    let (disagreeing, _) =
+        described::<Auth<AnyOf<(Scoped<Audited, Named>, Scoped<Bearer<String, Grant>, Other>)>>>();
+    assert_eq!(forbidden(disagreeing), forbidden(wide.clone()));
+    let (unnamed, _) = described::<
+        Auth<
+            AnyOf<(
+                Scoped<Audited, Named>,
+                Scoped<Bearer<String, Grant>, ReadReports>,
+            )>,
+        >,
+    >();
+    assert_eq!(forbidden(unnamed), forbidden(wide));
+}
+
+/// Each alternative is authorized for its own set: a scoped member for its
+/// defaults and its set together, and a bare member with no defaults not at
+/// all, so the member a refused set fails is passed over for the next.
+#[tokio::test]
+async fn any_of_authorizes_each_alternative_for_its_own_set() {
+    type EditorOrBearer = Auth<AnyOf<(Scoped<Audited, EditReports>, Bearer<String, Grant>)>>;
+
+    let refusing = Recording::refusing();
+    let admitted = <EditorOrBearer as Guard<_>>::guard(&presenting_a_token(), &refusing).await;
+    assert!(
+        matches!(
+            admitted.map(Auth::into_inner),
+            Ok(Either2::Second(caller)) if caller == "caller"
+        ),
+        "the bare alternative was not admitted"
+    );
+    assert_eq!(
+        refusing.0.authorized(),
+        [vec!["audit", "reports:read", "reports:write"]]
+    );
+
+    let admitting = Recording::admitting();
+    let admitted = <EditorOrBearer as Guard<_>>::guard(&presenting_a_token(), &admitting).await;
+    assert!(
+        matches!(admitted.map(Auth::into_inner), Ok(Either2::First(_))),
+        "the scoped alternative was not admitted"
+    );
+    assert_eq!(
+        admitting.0.authorized(),
+        [vec!["audit", "reports:read", "reports:write"]]
+    );
+
+    // A scoped member is authorized even for an empty set, as `Scoped` is.
+    let refusing = Recording::refusing();
+    let refused =
+        <Auth<AnyOf<(Scoped<Bearer<String, Grant>, NoScopes>, Basic<String>)>> as Guard<_>>::guard(
+            &presenting_a_token(),
+            &refusing,
+        )
+        .await;
+    assert_eq!(
+        refused.err().map(|r| r.error().status()),
+        Some(StatusCode::FORBIDDEN)
+    );
+    assert_eq!(refusing.0.authorized(), [Vec::<&str>::new()]);
+}
+
+/// `AllOf` authorizes each scheme for its own set, in tuple order, once every
+/// scheme has authenticated.
+#[tokio::test]
+async fn all_of_authorizes_each_scheme_for_its_own_set() {
+    let admitting = Recording::admitting();
+    let admitted = <Auth<AllOf<(Scoped<Bearer<String, Grant>, ReadReports>, Audited)>> as Guard<
+        _,
+    >>::guard(&presenting_a_token(), &admitting)
+    .await;
+    assert!(admitted.is_ok(), "both schemes were not admitted");
+    assert_eq!(
+        admitting.0.authorized(),
+        [vec!["reports:read"], vec!["audit", "reports:read"]]
+    );
+}
+
 /// The response guard `G` refuses `parts` with under `context`.
 async fn refused<C: Sync, G: Guard<C>>(parts: &Parts, context: &C) -> crate::http::Response {
     use crate::response::IntoResponse as _;
@@ -1452,7 +1727,7 @@ impl SecurityScheme for Scrape {
 impl Carries for Scrape {
     type Presented = BearerToken;
 
-    fn present(parts: &Parts) -> Result<Option<BearerToken>, AuthRejection> {
+    fn present(parts: &Parts) -> Presented<BearerToken> {
         carrier::bearer(parts)
     }
 }
@@ -1474,7 +1749,7 @@ impl SecurityScheme for Probe {
 impl Carries for Probe {
     type Presented = BearerToken;
 
-    fn present(parts: &Parts) -> Result<Option<BearerToken>, AuthRejection> {
+    fn present(parts: &Parts) -> Presented<BearerToken> {
         carrier::bearer(parts)
     }
 }
@@ -1544,4 +1819,307 @@ fn a_guard_value_prints_compares_and_clones_its_credential_alone() {
     assert_eq!(format!("{scoped:?}"), r#"Scoped("alice")"#);
     assert_eq!(scoped.clone(), scoped);
     assert_ne!(scoped, Scoped::new("bob".to_owned()));
+}
+
+/// A bearer scheme whose authenticator reports what reached it, handing
+/// absence on where `OPTIONAL` is set.
+struct Witnessed<const OPTIONAL: bool>;
+
+impl<const OPTIONAL: bool> SecurityScheme for Witnessed<OPTIONAL> {
+    const NAME: &'static str = "Witnessed";
+    type Credential = String;
+    type Scope = crate::security::Unscoped;
+
+    fn describe() -> kynos_openapi::SecurityScheme {
+        kynos_openapi::SecurityScheme::bearer(None)
+    }
+}
+
+impl<const OPTIONAL: bool> Carries for Witnessed<OPTIONAL> {
+    type Presented = BearerToken;
+
+    const OPTIONAL: bool = OPTIONAL;
+
+    fn present(parts: &Parts) -> Presented<BearerToken> {
+        carrier::bearer(parts)
+    }
+}
+
+/// Admits whatever reaches it, as a credential naming what that was and the
+/// request line it arrived on.
+struct Witness;
+
+impl<const OPTIONAL: bool> Authenticator<Witnessed<OPTIONAL>, Witness> for Witness {
+    type Error = AuthRejection;
+
+    async fn authenticate(
+        &self,
+        presented: Presented<BearerToken>,
+        head: Head<'_>,
+        _: &Witness,
+    ) -> Result<String, AuthRejection> {
+        let found = match presented {
+            Presented::Absent => "absent".to_owned(),
+            Presented::Malformed(malformed) => format!("malformed {}", malformed.reason().as_str()),
+            Presented::Present(token) => format!("present {}", token.as_str()),
+        };
+        Ok(format!("{found} on {} {}", head.method(), head.uri()))
+    }
+}
+
+impl<const OPTIONAL: bool> Authenticates<Witnessed<OPTIONAL>> for Witness {
+    type Authenticator = Self;
+
+    fn authenticator(&self) -> &Self {
+        self
+    }
+}
+
+/// A `POST /reports` head carrying `authorization`, if any.
+fn posting(authorization: Option<&'static str>) -> Parts {
+    let mut request = Request::new(Body::empty());
+    *request.method_mut() = crate::http::Method::POST;
+    *request.uri_mut() = crate::http::Uri::from_static("/reports");
+    if let Some(authorization) = authorization {
+        request
+            .headers_mut()
+            .insert(AUTHORIZATION, HeaderValue::from_static(authorization));
+    }
+    request.into_parts().0
+}
+
+/// A malformed credential is the authenticator's to judge under every guard,
+/// `MaybeAuth` included, and arrives classified, beside the request head.
+#[tokio::test]
+async fn a_malformed_credential_reaches_the_authenticator_with_its_reason() {
+    let other_scheme = posting(Some("Basic dTpw"));
+    let expected = "malformed other_scheme on POST /reports";
+
+    let auth = <Auth<Witnessed<false>> as Guard<_>>::guard(&other_scheme, &Witness).await;
+    assert_eq!(auth.ok().map(Auth::into_inner).as_deref(), Some(expected));
+
+    let maybe = <MaybeAuth<Witnessed<false>> as Guard<_>>::guard(&other_scheme, &Witness).await;
+    assert_eq!(
+        maybe.ok().and_then(|maybe| maybe.0).as_deref(),
+        Some(expected)
+    );
+}
+
+/// A well-formed credential arrives with the head of the request it arrived
+/// on.
+#[tokio::test]
+async fn a_present_credential_reaches_the_authenticator_beside_the_request_head() {
+    let guarded =
+        <Auth<Witnessed<false>> as Guard<_>>::guard(&posting(Some("Bearer t")), &Witness).await;
+    assert_eq!(
+        guarded.ok().map(Auth::into_inner).as_deref(),
+        Some("present t on POST /reports")
+    );
+}
+
+/// Absence is the guard's to answer, so the authenticator never sees it,
+/// unless the scheme is optional, when it sees nothing else.
+#[tokio::test]
+async fn absence_reaches_the_authenticator_only_from_an_optional_carrier() {
+    let bare = posting(None);
+
+    let refused = <Auth<Witnessed<false>> as Guard<_>>::guard(&bare, &Witness).await;
+    assert_eq!(
+        refused.err().map(|rejection| rejection.error().status()),
+        Some(StatusCode::UNAUTHORIZED)
+    );
+    let anonymous = <MaybeAuth<Witnessed<false>> as Guard<_>>::guard(&bare, &Witness).await;
+    assert!(matches!(anonymous, Ok(MaybeAuth(None))));
+
+    let expected = "absent on POST /reports";
+    let auth = <Auth<Witnessed<true>> as Guard<_>>::guard(&bare, &Witness).await;
+    assert_eq!(auth.ok().map(Auth::into_inner).as_deref(), Some(expected));
+    let maybe = <MaybeAuth<Witnessed<true>> as Guard<_>>::guard(&bare, &Witness).await;
+    assert_eq!(
+        maybe.ok().and_then(|maybe| maybe.0).as_deref(),
+        Some(expected)
+    );
+}
+
+/// An API-key scheme reading `x-key`, beside which `Witnessed` reads the
+/// bearer token, so one request can present each in a different state.
+struct Keyed;
+
+impl SecurityScheme for Keyed {
+    const NAME: &'static str = "Keyed";
+    type Credential = String;
+    type Scope = crate::security::Unscoped;
+
+    fn describe() -> kynos_openapi::SecurityScheme {
+        kynos_openapi::SecurityScheme::api_key_header("x-key")
+    }
+}
+
+impl Carries for Keyed {
+    type Presented = carrier::ApiKey;
+
+    fn present(parts: &Parts) -> Presented<carrier::ApiKey> {
+        carrier::api_key(parts, carrier::KeyLocation::Header, "x-key")
+    }
+}
+
+/// Keeps what reached each authenticator, in call order, and admits it, but
+/// for a key reading `refused`.
+#[derive(Default)]
+struct Ledger(Mutex<Vec<String>>);
+
+impl Ledger {
+    /// What reached the authenticators so far.
+    fn seen(&self) -> Vec<String> {
+        self.0.lock().expect("an unpoisoned lock").clone()
+    }
+
+    /// Records that `presented`, shown by `show`, reached scheme `S`.
+    fn record<S: SecurityScheme, T>(
+        &self,
+        presented: &Presented<T>,
+        show: impl Fn(&T) -> &str,
+    ) -> String {
+        let found = match presented {
+            Presented::Absent => "absent".to_owned(),
+            Presented::Malformed(malformed) => format!("malformed {}", malformed.reason().as_str()),
+            Presented::Present(credential) => format!("present {}", show(credential)),
+        };
+        let seen = format!("{} {found}", S::NAME);
+        self.0
+            .lock()
+            .expect("an unpoisoned lock")
+            .push(seen.clone());
+        seen
+    }
+}
+
+impl Authenticator<Witnessed<false>, Ledger> for Ledger {
+    type Error = AuthRejection;
+
+    async fn authenticate(
+        &self,
+        presented: Presented<BearerToken>,
+        _: Head<'_>,
+        _: &Ledger,
+    ) -> Result<String, AuthRejection> {
+        Ok(self.record::<Witnessed<false>, _>(&presented, BearerToken::as_str))
+    }
+}
+
+impl Authenticator<Keyed, Ledger> for Ledger {
+    type Error = AuthRejection;
+
+    async fn authenticate(
+        &self,
+        presented: Presented<carrier::ApiKey>,
+        _: Head<'_>,
+        _: &Ledger,
+    ) -> Result<String, AuthRejection> {
+        let seen = self.record::<Keyed, _>(&presented, carrier::ApiKey::as_str);
+        match presented {
+            Presented::Present(key) if key.as_str() == "refused" => {
+                Err(AuthRejection::unauthenticated())
+            }
+            _ => Ok(seen),
+        }
+    }
+}
+
+impl Authenticates<Witnessed<false>> for Ledger {
+    type Authenticator = Self;
+
+    fn authenticator(&self) -> &Self {
+        self
+    }
+}
+
+impl Authenticates<Keyed> for Ledger {
+    type Authenticator = Self;
+
+    fn authenticator(&self) -> &Self {
+        self
+    }
+}
+
+/// A head presenting `authorization`, if any, and each of `keys` as an `x-key`
+/// field.
+fn presenting(authorization: Option<&'static str>, keys: &[&'static str]) -> Parts {
+    let mut request = Request::new(Body::empty());
+    if let Some(authorization) = authorization {
+        request
+            .headers_mut()
+            .insert(AUTHORIZATION, HeaderValue::from_static(authorization));
+    }
+    for key in keys {
+        request
+            .headers_mut()
+            .append("x-key", HeaderValue::from_static(key));
+    }
+    request.into_parts().0
+}
+
+/// With every credential of an `AllOf` presented, a malformed one reaches its
+/// authenticator in tuple order, wherever it stands, and none after a refusal
+/// is asked.
+#[tokio::test]
+async fn all_of_hands_a_malformed_credential_to_its_authenticator_in_tuple_order() {
+    let malformed_token = presenting(Some("Basic dTpw"), &["k"]);
+
+    let ledger = Ledger::default();
+    let first =
+        <Auth<AllOf<(Witnessed<false>, Keyed)>> as Guard<_>>::guard(&malformed_token, &ledger)
+            .await;
+    assert!(first.is_ok());
+    assert_eq!(
+        ledger.seen(),
+        ["Witnessed malformed other_scheme", "Keyed present k"]
+    );
+
+    let ledger = Ledger::default();
+    let second =
+        <Auth<AllOf<(Keyed, Witnessed<false>)>> as Guard<_>>::guard(&malformed_token, &ledger)
+            .await;
+    assert!(second.is_ok());
+    assert_eq!(
+        ledger.seen(),
+        ["Keyed present k", "Witnessed malformed other_scheme"]
+    );
+
+    let ledger = Ledger::default();
+    let refused = <Auth<AllOf<(Keyed, Witnessed<false>)>> as Guard<_>>::guard(
+        &presenting(Some("Basic dTpw"), &["refused"]),
+        &ledger,
+    )
+    .await;
+    assert_eq!(
+        refused.err().map(|rejection| rejection.error().status()),
+        Some(StatusCode::UNAUTHORIZED)
+    );
+    assert_eq!(ledger.seen(), ["Keyed present refused"]);
+}
+
+/// A malformed credential beside an absent one is a partial set, so the 401
+/// comes before any authenticator runs, under `MaybeAuth` too.
+#[tokio::test]
+async fn all_of_refuses_a_malformed_credential_beside_an_absent_one_unasked() {
+    let malformed_key = presenting(None, &["a", "b"]);
+    let malformed_token = presenting(Some("Basic dTpw"), &[]);
+
+    for parts in [&malformed_key, &malformed_token] {
+        let ledger = Ledger::default();
+        let auth =
+            <Auth<AllOf<(Witnessed<false>, Keyed)>> as Guard<_>>::guard(parts, &ledger).await;
+        assert_eq!(
+            auth.err().map(|rejection| rejection.error().status()),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+        let maybe =
+            <MaybeAuth<AllOf<(Witnessed<false>, Keyed)>> as Guard<_>>::guard(parts, &ledger).await;
+        assert_eq!(
+            maybe.err().map(|rejection| rejection.error().status()),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+        assert!(ledger.seen().is_empty());
+    }
 }

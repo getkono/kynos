@@ -22,8 +22,8 @@ has a slot of its own, the first argument, the way a body has the last, and
 `Handler` is implemented with that slot and without it — never with two. A
 second guard does not compile.
 
-Schemes combine in the guard's type parameter instead, so each shape has one
-spelling and the `security` the guard emits is the whole list, set once:
+Schemes combine in the guard's type parameter instead, so no shape is spelled
+by nesting and the `security` the guard emits is the whole list, set once:
 
 | Guard | `security` | Enforced |
 | --- | --- | --- |
@@ -33,6 +33,8 @@ spelling and the `security` the guard emits is the whole list, set once:
 | `MaybeAuth<…>` | `[{}, …]` | the same, or nothing presented at all |
 | `Scoped<S, R>` | `[{S: S::scopes() + R::REQUIRED}]` | `S`, then both scope lists |
 | `Scoped<AnyOf<(A, B)>, R>` | `[{A: A::scopes() + R::REQUIRED}, {B: …}]` | the first of `A`, `B` that is satisfied, each holding both lists |
+| `Auth<AnyOf<(A, Scoped<B, R>)>>` | `[{A}, {B: B::scopes() + R::REQUIRED}]` | the first of `A`, `B` that is satisfied, `B` holding both lists |
+| `Auth<AllOf<(A, Scoped<B, R>)>>` | `[{A, B: B::scopes() + R::REQUIRED}]` | both, `B` holding both lists |
 
 Each `{S}` above carries `S::scopes()`, the scheme's default scopes, and
 satisfying it means authenticating *and* holding them: see
@@ -40,10 +42,20 @@ satisfying it means authenticating *and* holding them: see
 
 - **`AnyOf` tries in order.** An absent credential is skipped and a refused one
   does not block the next. When none is satisfied, the first refusal in tuple
-  order is the answer; when none was presented, the guard sees absence.
+  order is the answer; when none was presented, the guard sees absence. A
+  credential of a later alternative is malformed to an earlier one, so under
+  `AnyOf<(Bearer, Basic)>` every Basic request reaches `Bearer`'s authenticator
+  as `Malformed` with `MalformedReason::OtherScheme` first. That is kept: a
+  carrier reads one scheme and cannot know another follows, and calling it
+  absence would let `MaybeAuth<Bearer>` wave a Basic request through. A counter
+  of malformed credentials under an `AnyOf` therefore leaves `OtherScheme` out,
+  or counts in the last alternative's authenticator.
 - **`AllOf` reads every credential before verifying any.** None presented is
   absence; some but not all is a 401, because a partial set is not an anonymous
-  request.
+  request, answered before any authenticator runs, so a malformed credential
+  beside an absent one reaches none. With every credential presented, each
+  authenticator runs in tuple order and the first refusal is the answer, so a
+  malformed credential after a refused one is never seen.
 - **A combination's 401 carries the first challenge among its schemes.**
   RFC 9110 section 11.6.1's `WWW-Authenticate = #challenge` admits a list and
   requires a 401 to carry at least one, but `Requirement::challenge` returns at
@@ -51,12 +63,29 @@ satisfying it means authenticating *and* holding them: see
   request, so one is what is sent. Every built-in scheme has one, so tuple
   order picks it: `AnyOf<(MutualTls, Bearer)>` challenges `MutualTLS`, and
   listing `Bearer` first advertises `Bearer`.
-- **A combinator takes schemes, from two to four**, never another combinator.
-  Nesting would give one shape two spellings.
+- **A combinator takes members, from two to four**, never another combinator.
+  A member is a scheme or `Scoped<S, R>`; nesting would give one shape two
+  spellings.
 - **`Scoped` takes a scheme or an `AnyOf`**, whose schemes share one scope type
-  (`Scopable`), and never sits inside a combinator: a scope set over "either"
-  is written once, not once per alternative. An `AllOf` is refused, since its
-  set would be demanded of every scheme in it, mutual TLS's included.
+  (`Scopable`): a scope set over "either" is written once, not once per
+  alternative. An `AllOf` is refused, since its set would be demanded of every
+  scheme in it, mutual TLS's included.
+- **Inside a combinator, `Scoped<S, R>` scopes one member.** A combinator takes
+  `Member`s: a bare scheme, demanding its defaults, or `Scoped<S, R>`,
+  demanding `R` of `S` alone. "A session, or a token holding `write`" is
+  `Auth<AnyOf<(Session, Scoped<ApiToken, Write>)>>`, one scheme per carrier.
+  A scoped member always forbids and always owes its scheme's
+  `insufficient_scope` challenge, because a demanded set may be refused. The
+  guard is still `Auth` or `MaybeAuth`; its 403 narrows to
+  `R::FORBIDDEN_TYPE` only where every member is scoped by sets naming that
+  one type, since a bare scheme's refusal may carry any type.
+  `Scoped` is no `Requirement`, so `Auth<Scoped<S, R>>` does not
+  compile, and an `AnyOf` holding a scoped member is not `Scopable`, so no
+  scheme is demanded a set from two places.
+- **`Scoped<AnyOf<(A, B)>, R>` is shorthand.** It declares, authorizes and
+  narrows its 403 exactly as `Auth<AnyOf<(Scoped<A, R>, Scoped<B, R>)>>` does:
+  the one shape with two spellings. Write the shorthand where every
+  alternative demands one set, and the members where the sets differ.
 
 ### A scope may run the guard before its interceptors
 
@@ -83,10 +112,45 @@ guard argument, so a request is checked once.
 - **A CORS preflight runs no guard**, since it runs no interceptor.
 - **An endpoint's own `catch_panics` still covers its guard**, wherever it
   runs.
+- **An interceptor after the call can key on the caller.** What the guard
+  admitted waits in the request for the handler, and the one reader Kynos
+  gives an interceptor is `RateLimit`'s `key::ByPrincipal`, so a per-account
+  limit is spent before the body is read without a second check, and
+  `Router::build` refuses one the guard does not run ahead of. The guard's
+  value stays crate-private otherwise: an interceptor reading it would be an
+  authorization decision made outside the guard, which this section's first
+  bullet rules out. See
+  [`middleware.md`](middleware.md#keying-on-the-caller).
 
 Moving the guard into an interceptor of the application's own, which this
 replaces, checks twice and has to restate the guard's challenges to keep them
 `required` in the merged 401.
+
+### A group's operations take a guard or declare that they do not
+
+A handler that leaves its guard argument out compiles, is served to anyone,
+and is described without `security`. Nothing about it looks wrong on its own,
+so the router looks at its neighbours: where any operation of a `Group` takes a
+guard, building the router refuses every operation of that group that takes
+none with `RouterError::UnguardedOperation`, located at the operation.
+
+- **Public is declared, not inferred.** An operation meant to be reached
+  without a credential, such as the one issuing it, says so with
+  `#[kynos::public]` beside its route attribute, or `EndpointBuilder::public`.
+  It changes nothing on the wire or in the
+  description; it only answers the question the refusal asks.
+- **A guarded operation cannot be public.** Declaring it on a handler taking a
+  guard fails to compile. `MaybeAuth` is how a guarded operation admits
+  anonymous callers, and the description says so.
+- **Any guard counts.** `Auth`, `MaybeAuth` and `Scoped` alike, whatever their
+  schemes: which guard an operation needs is the handler's to say, and only
+  its absence is the mistake.
+- **The group is the scope.** Two groups, and the operations a router mounts
+  directly, are not compared: a router's root holding a health check beside a
+  guarded group is the usual shape, not a mistake. The refusal follows the
+  operation into a router that nests or merges it.
+- **An endpoint with no handler is not refused.** An asset or a reference page
+  has no guard argument to forget.
 
 ### A scheme says where its credential travels, once
 
@@ -97,10 +161,20 @@ replaces, checks twice and has to restate the guard's challenges to keep them
 cannot sit next to a verifier reading `X-API-Token`.
 
 This is why [`Authenticator::authenticate`](../crates/kynos/src/security/mod.rs)
-receives `S::Presented` and not a `&Parts`. An authenticator is not given the
-request, so it *cannot* reach for a field the scheme did not declare. The
-constraint is the feature: every framework that configures a credential finder
-beside its documentation has two statements that agree until someone edits one.
+receives its credential as `Presented<S::Presented>`, already read by the
+scheme's carrier, rather than finding it. The constraint is the feature: every
+framework that configures a credential finder beside its documentation has two
+statements that agree until someone edits one.
+
+Beside the credential it receives the request's `Head`: the method, the
+target, the headers, the `Connection` and the `Forwarded` the router resolved.
+What a credential is worth often depends on the request it arrived on — a
+signature over the request line, a cross-site check in an open deployment, the
+client a refused token's log line names — and the head is where those are. It
+is context, not a second source: a credential read out of `head.headers()` is
+one no description advertises, which is exactly what the carrier exists to
+make unnecessary. [Why the authenticator sees the head](#why-the-authenticator-sees-the-head)
+records what this replaced.
 
 ### A carrier may read headers beside its credential
 
@@ -117,10 +191,11 @@ argument it never reads to put the header in the description.
 | `Auth<S>`, `Scoped<S, R>`, `AllOf` | as the group declares them |
 | `MaybeAuth<S>`, an `AnyOf` alternative | none required: a request may present no credential, or another scheme's |
 
-The group is read only where the credential was presented, so an anonymous
-request is never refused for lacking it; one that does not decode is a 401,
-as a malformed credential is. A hand-written `Carries` that reads more than its
-credential overrides `SecurityScheme::reads` to say so; under
+The group is read only beside a well-formed credential, so an anonymous
+request is never refused for lacking it; one that does not decode makes the
+credential `Malformed`, with `MalformedReason::AccompanyingHeaders`, for the
+authenticator to refuse as it refuses any. A hand-written `Carries` that reads
+more than its credential overrides `SecurityScheme::reads` to say so; under
 `carrier = manual`, `reads = T` writes that override alone.
 
 `reads` is a provided method on `SecurityScheme` rather than a defaulted
@@ -176,10 +251,11 @@ missing scope earns. So a scheme has a second challenge,
   itself, replacing whatever the authenticator put there, so the wire and the
   description agree.
 - **It is declared where a scope can be refused.** `Scoped<S, R>` always
-  authorizes, so it always declares `S`'s. `Auth` and `MaybeAuth` authorize only
-  a scheme's default scopes, so they declare the first one among the schemes
-  that have defaults. On the 403 it is not `required`, because the 403
-  `authenticate` answers sends none.
+  authorizes, so it always declares `S`'s. `Auth` and `MaybeAuth` authorize a
+  bare scheme only for its default scopes and a scoped member always, so they
+  declare the first one among the members they authorize: the scoped ones and
+  the bare schemes that have defaults. On the 403 it is not `required`,
+  because the 403 `authenticate` answers sends none.
 - **It names no `scope` or `realm`.** Section 3.1 makes `scope` optional, and
   the scopes refused are a run-time fact while the challenge is a
   `&'static str` the description states once. `challenge = "..."` on a derive
@@ -188,20 +264,31 @@ missing scope earns. So a scheme has a second challenge,
 
 ### The three states of a presented credential
 
-`Carries::present` returns `Result<Option<T>, AuthRejection>`, and all three
-mean different things:
+`Carries::present` returns a `Presented<T>`, which classifies and never
+refuses, and all three answers mean different things:
 
 | Answer | Meaning | `Auth<S>` | `MaybeAuth<S>` |
 | --- | --- | --- | --- |
-| `Ok(None)` | no credential was presented | 401 | anonymous |
-| `Err` | one was presented and is not a credential of this scheme | 401 | **401** |
-| `Ok(Some)` | one was presented | the authenticator decides | the authenticator decides |
+| `Absent` | no credential was presented | 401 | anonymous |
+| `Malformed` | one was presented and is not a credential of this scheme | the authenticator decides | **the authenticator decides** |
+| `Present` | one was presented | the authenticator decides | the authenticator decides |
 
 The second row is the one worth stating. A request carrying a malformed token,
 or a credential for a *different* scheme, is not an anonymous request. Treating
 it as one would let `MaybeAuth` wave through exactly the traffic worth refusing,
-so a carrier refuses rather than reporting absence when the request presented
-something it cannot read.
+so a carrier reports it as `Malformed`, never as absence, and the guard hands it
+to the authenticator as it would a credential. `Malformed::reason` names the
+rule it broke, `MalformedReason::as_str` is a stable label for a counter, and
+`Malformed::into_rejection` is the 401 a refusal of it sends;
+`presented.require()?` refuses it, and absence, in one expression.
+
+The authenticator decides, rather than the carrier refusing, because a refusal
+the carrier answered is one the application never sees: it cannot count it by
+reason, log it beside the client that sent it, or refuse it differently in a
+deployment that admits nothing. `Presented` is a plain enum, not
+`#[non_exhaustive]`, so a `match` over it is exhaustive and a fourth state
+would be a compile error at every authenticator rather than a wildcard arm
+silently admitting it.
 
 ### Optional authentication is a description
 
@@ -227,13 +314,14 @@ the configuration:
 struct Token;
 ```
 
-`carrier = optional` reads with the kind's own reader and presents
-`Option<BearerToken>`. Absence arrives at `Authenticator::authenticate` as
-`None` instead of being answered by the guard, so the authenticator admits it
-when the deployment has no credentials and refuses it with
-`AuthRejection::unauthenticated()` — which carries the scheme's challenge as any
-refusal does — when it has. A malformed credential is still refused before the
-authenticator is asked, exactly as in the table above.
+`carrier = optional` reads with the kind's own reader, presenting
+`BearerToken` as ever, and sets `Carries::OPTIONAL`. `Presented::Absent` then
+arrives at `Authenticator::authenticate` instead of being answered by the
+guard, so the authenticator admits it when the deployment has no credentials
+and refuses it with `AuthRejection::unauthenticated()` — which carries the
+scheme's challenge as any refusal does — when it has. A malformed credential
+reaches it as under every carrier, and `presented.into_result()?` refuses it
+while keeping absence a value.
 
 The description stays `[{S}]` in both deployments. It is assembled from types,
 before any authenticator exists, and it remains sound: a client that presents
@@ -249,6 +337,20 @@ Under an optional carrier nothing reports absence, so `MaybeAuth<S>` never sees
 anonymity, an `AnyOf` never skips `S`, and an `AllOf` holding `S` treats a
 missing partner as a partial set.
 
+An open deployment is the one whose credential is ambient: a browser reaching
+it spends whatever grants access, so a cross-site or rebound request is the
+attack, and only the authenticator knows the deployment is open. That is where
+the refusal goes. The authenticator runs
+[`Csrf::check`](middleware.md#what-the-cookie-interceptor-is-not) and
+[`TrustedHosts::check`](middleware.md#trusted-hosts) over `head.parts()` —
+the fields they read are routing and browser-set fields the interceptors
+declare nowhere either, so `reads` stays empty — refusing with
+`AuthRejection::forbidden()`. Each check names its reason, and
+`CrossSiteReason::as_str` and `UntrustedHostReason::as_str` are the stable
+labels for a counter. Mounting the two interceptors with `when` instead decides
+the same thing outside the authenticator, at the price of a 403 and a 421 that
+are not the authenticator's.
+
 ### A scope is a value of the scheme's scope type
 
 `SecurityScheme::Scope` names, once per scheme, what one scope is — an
@@ -259,6 +361,28 @@ the one its schemes share, so a set written
 against another type does not compile. `Authorizer::authorize` receives
 `&[S::Scope]`: a scope it does not handle is a non-exhaustive `match`, not a
 string a `filter_map` silently drops.
+
+`#[derive(Scope)]` writes `name` from the name serde writes each variant
+under, by the rule the `Schema` and `ParamValue` derives read, so on an enum
+deriving serde the scope a configuration parses and the one a token carries are
+one name. An enum serde does not name says it with `#[scope(rename_all)]` and
+`#[scope(rename)]` instead, and only such an enum: either key on an enum
+implementing `Serialize` or `DeserializeOwned` is a compile error, as a
+`#[scope(rename)]` under `#[serde(rename_all)]` is, since each would be a second
+name for one scope. The check probes the traits, so it refuses a key on a
+hand-written serde implementation too, whose names the derive cannot read. A
+generic enum is refused, the probe resolving only on a concrete type. Without
+either key the name is the variant's identifier, as derived serde's is, rather
+than a casing serde would not read. A name a token's space-separated `scope`
+list cannot carry (RFC 6749 section 3.3) and two variants naming one scope are
+compile errors.
+
+That leaves the one drift the derive cannot see. An enum whose `Serialize` or
+`Deserialize` is written by hand and that carries no key still derives `Scope`,
+under its variant identifiers, and nothing compares those with the names its
+serde implementation writes and reads, so a configuration can parse one scope
+and a token carry another. Such an enum implements `Scope` by hand, its `name`
+returning the names its serde implementation uses.
 
 | Where | Scope type |
 | --- | --- |
@@ -294,6 +418,35 @@ it out also lets one authorizer serve every scheme sharing a scope type,
 `impl<S, C> Authorizer<S, C, Grant>`. What stays out of reach is one generic
 over every scope type, which would include `Unscoped`.
 
+### A context field names the scheme it authenticates
+
+`#[provide(authenticates = S)]` on a `#[derive(Provider)]` field emits
+`Authenticates<S>` borrowing that field, once per scheme it names. The field is
+then kept back from injection, since an authenticator is borrowed rather than
+cloned per request and need not be `Clone`; `provided` hands it out as well.
+
+```rust
+#[derive(Provider)]
+struct App {
+    #[provide(authenticates = AccessToken, provided)]
+    keys: Keys,
+    #[provide(authenticates = Basic<Credentials>)]
+    passwords: Passwords,
+}
+```
+
+| Refused | Why |
+| --- | --- |
+| `skip` beside `authenticates` | Two spellings of one thing; the field reads the same either way, so only one is accepted |
+| `skip` beside `provided` | The field cannot be both handed out and not |
+| `provided` with no `authenticates` | Every other field is handed out already, so it would say nothing |
+| One scheme named twice, on one field or two | A scheme has one authenticator, and a second would be a coherence error naming neither field |
+
+A blanket `impl<C: Provides<A>> Authenticates<S> for C` was the alternative. It
+needs the authenticator provided, which clones it per request, and it overlaps
+every hand-written impl. Writing the impl by hand stays the way to borrow an
+authenticator the context does not hold as a field.
+
 ### A scheme's default scopes are enforced where declared
 
 `SecurityScheme::scopes()` is written into every requirement naming the scheme,
@@ -308,6 +461,7 @@ or combined, so its 403 is `authenticate`'s alone.
 | `AllOf` | each scheme's own, after every scheme authenticates |
 | `Scoped<S, R>` | `S::scopes()`, then each of `R::REQUIRED` they do not name, in one call |
 | `Scoped<AnyOf<…>, R>` | the same, per alternative tried, with that alternative's defaults |
+| `Scoped<S, R>` as a member | what `Scoped<S, R>` receives, for that member alone |
 
 An `AnyOf` alternative whose defaults are refused is not satisfied, so the next
 one is tried, and the refusal is the answer only when none is. `AllOf`
@@ -360,12 +514,20 @@ the *scope set* an operation demands is a type, and that is the seam.
 `Scopes::FORBIDDEN_TYPE` is a defaulted associated const beside `REQUIRED`:
 
 ```rust
-impl Scopes for ReadReports {
-    type Scope = Grant;
-    const REQUIRED: &'static [Grant] = &[Grant::ReadReports];
-    const FORBIDDEN_TYPE: Option<&'static str> = Some(INSUFFICIENT_SCOPE);
-}
+const INSUFFICIENT_SCOPE: &str = kynos::problem_type!("insufficient-scope");
+
+#[derive(kynos::Scopes)]
+#[scopes(Grant::ReadReports, forbidden = INSUFFICIENT_SCOPE)]
+struct ReadReports;
 ```
+
+The derive writes `type Scope = Grant` from the path each scope is named
+under, so a scope is never written bare, and refuses a set requiring nothing,
+which is a plain `Auth<S>`. `forbidden` is a `&'static str`, the `const` an
+authorizer also passes to `forbidden_as`, rather than a `ProblemType` marker:
+the scope set is already the type the URI hangs on
+([`errors.md`](errors.md) says why a marker would be a second one), and
+`problem_type!` joins it from the crate's base in a `const`.
 
 A `Scoped<S, R>` argument whose `R` names one declares a 403 publishing **that
 URI or `about:blank`** — a `oneOf` of the two, each branch a `const`.
@@ -414,9 +576,8 @@ stays wide for the same reason it always was.
 
 Where a handler's own error type also names 403, the two meet under
 [`errors.md`](errors.md#where-the-union-happens)'s union rule, which is why the
-narrowing has to reach the contributor that decides the status —
-`ScopedRejection<R>`, the rejection a `Scoped` argument raises — and not only
-the `Describe` beside it.
+narrowing is in what the guard itself declares, the contributor that decides
+the status, and not in a rejection type's `Responses` that no handler merges.
 
 ### An unreachable store is a 503, and the scheme opts in
 
@@ -445,13 +606,67 @@ keeps declaring 401 and 403 alone.
   `const` block, and the variant is `#[non_exhaustive]`, so it is not built any
   other way outside Kynos. The build checks that *some* scheme opted in, not
   that the operation is guarded by it, so two holes are left: an authenticator
-  naming a scheme other than its own, and a handler or custom guard whose error
-  type is `AuthRejection` or `ScopedRejection<R>`, which wraps one through
-  `From`, returning `unavailable::<S>()` on an operation no guard over `S`
-  covers. Neither type's `Responses` declares a 503, since neither knows a
-  scheme, and declaring one there would put a 503 on every operation that
-  names it. The conformance harness, which checks
-  each status against the description, is what finds either.
+  naming a scheme other than its own, and a handler whose error type is
+  `AuthRejection`, or holds one, returning `unavailable::<S>()` on an operation
+  no guard over `S` covers. `AuthRejection`'s `Responses` declares no 503,
+  since it knows no scheme, and declaring one there would put a 503 on every
+  operation that names it. The conformance harness, which checks each status
+  against the description, is what finds either.
+
+### An authenticator may fail with the application's own error
+
+A credential lookup can fail in a way that is neither a verdict on the
+credential nor an outage: a row that will not decode, a constraint the store
+broke. That is a 500, which no `AuthRejection` is, and an application whose
+problems carry its own members wants its own problem there besides. So
+`Authenticator` names what it fails with, `type Error`, which
+`Authorizer::authorize` shares: `AuthRejection` for an authenticator whose
+every failure is a 401, a 403 or a 503, and otherwise the application's own
+`#[derive(ApiError)]` type holding an `AuthRejection` in a transparent variant.
+
+```rust
+#[derive(Debug, thiserror::Error, ApiError)]
+enum SessionError {
+    #[error(transparent)]
+    Rejected(#[from] AuthRejection),
+    #[error("the session could not be read")]
+    #[problem(status = 500)]
+    Unreadable,
+}
+```
+
+- **Breaking, and one line where nothing else changes.** Associated type
+  defaults are unstable, so every authenticator names its error, and one that
+  needs only the three statuses writes `type Error = AuthRejection;`. A type
+  parameter defaulted on the trait was refused: a context's `Authenticates`
+  impl, and `#[provide(authenticates = S)]`, would then have to name the error
+  too, and one authenticator could implement it twice. An additive
+  `AuthRejection::internal()` was refused as well: it fixes the status and
+  leaves the body Kynos's, which is half of what the application asked for.
+- **`From<AuthRejection>` is required, not offered.** A guard answers its own
+  401, for an absent credential, through it, and `?` carries
+  `Presented::require`'s into it, so an authenticator never maps the three
+  statuses by hand. A transparent variant is the intended spelling, which is
+  why `AuthRejection` is one an `ApiError` may hold.
+- **The guard still owns the challenge.** It renders the error as a handler's
+  error is rendered, then writes `WWW-Authenticate` by the status sent: the
+  scheme's challenge on every 401, the application's own 401 included, and the
+  scope challenge on a 403 `authorize` refused. RFC 9110 section 11.6.1 does
+  not depend on which type said 401.
+- **The error's responses join the guard's.** The guard declares its own 401,
+  403 and 503 from its schemes as before, then every response the error
+  declares, so the 500 reaches the description of every operation the guard
+  covers. Only the context names the authenticator, so this half is declared
+  through the handler, which knows the context, rather than through the guard's
+  context-free `Describe`. `AuthRejection` adds nothing there, so an
+  authenticator naming it describes exactly what it did before. Nor does one
+  the error holds in a transparent variant: under a guard it declares the
+  guard's own refusals, not its wide 403, which would win the union and erase
+  a scope set's `FORBIDDEN_TYPE`. So the two spellings describe the same 401,
+  403 and 503, and the error's own statuses join them.
+- **One error per guard.** `AnyOf` and `AllOf` answer whichever scheme refused,
+  as one type, so every scheme they name fails with the same `Error`; two that
+  differ do not compile.
 
 ### A scheme with nothing to forbid opts out of the 403
 
@@ -474,7 +689,9 @@ while any one forbids, since each one's authenticator is consulted.
 - **The guard declares its own refusals.** A handler no longer merges a guard's
   `Rejection::responses` after its `Describe`: `AuthRejection` knows no scheme
   and would put the 403 back. Its `Responses`, the one a hand-written extractor
-  reaches, still declares it.
+  reaches, still declares it. An authenticator's own error is declared whole,
+  a 403 of its own included, since no scheme constrains it; an `AuthRejection`
+  it holds declares only what the guard does.
 
 ### What Kynos does not verify
 
@@ -509,7 +726,9 @@ RFC 6750 defines three ways to present a bearer token. Kynos reads one.
 
 Neither is a gap to be closed later. An *API key* in a query parameter is a
 different matter and is supported, because that is what `api_key(in = "query")`
-describes and the specification permits it.
+describes and the specification permits it. A key named by two pairs is
+`Malformed(Repeated)`, as a header key sent twice is, so a proxy or log reading
+one pair and the authenticator another cannot disagree about the credential.
 
 ### Where mutual TLS fits
 
@@ -623,6 +842,53 @@ then rejected. A fixed slot rejects it at the signature, and moving the
 combination into the type parameter makes the description a function of the
 one type the guard runs.
 
+### Why a scope set may sit on one alternative
+
+`Scoped<AnyOf<…>, R>` demands `R` of every alternative, so "a session, or a
+token holding `write`" could only be said by giving the token scheme default
+scopes: one scheme type per scope set on the same carrier, each repeating the
+description, and one set of authenticator impls per type. OpenAPI's Security
+Requirement Object lists scopes per scheme within each alternative, under 3.1
+and 3.2 alike, so the set belongs to the alternative.
+
+A scope parameter on a derived scheme, `ApiToken<Write>`, was the other
+candidate, and was rejected: the scheme is a carrier and a verifier, and making
+its identity depend on what one operation demands would put a demand into the
+one type every operation shares. `Scoped<S, R>` already reads as "`S` holding
+`R`", so the member spells the same thing with the word a reader knows. It is
+a member and not a `Requirement`, so a guard keeps one spelling: `Scoped<S, R>`,
+never `Auth<Scoped<S, R>>`.
+
+That leaves `Scoped<AnyOf<(A, B)>, R>` and
+`Auth<AnyOf<(Scoped<A, R>, Scoped<B, R>)>>` spelling one shape. Removing the
+first would make the common case, one set over "either", repeat the set once
+per alternative; refusing the second cannot be said in the type system without
+negative bounds. So the two are held to one meaning instead: the members'
+guard narrows its 403 to `R::FORBIDDEN_TYPE` wherever every member names it,
+so neither spelling declares or answers anything the other does not, and the
+shorthand is documented as the one to write.
+
+### Why a group does not declare its operations' guard
+
+A group-level requirement, `Group::require::<Scoped<B, R>>()`, was proposed so
+that a group whose handlers all take the same guard, and mostly never read it,
+could say so once. It would keep requiring and declaring one act, since the
+group's call would do both, and it was declined anyway:
+
+| Considered | Declined because |
+| --- | --- |
+| `Group::require::<G>()` | A reader of one handler could no longer tell whether it is guarded: the requirement would live wherever the group is assembled, which may be another module |
+| `Group::require_when::<M, G>(methods)` | The same, and which operations it covers would turn on each one's method, a second place to look |
+| Refusing a handler guard inside a requiring group | A handler needing the admitted credential would then read it through a second type, `Admitted<G>`, so one guard would have two spellings |
+| Letting a handler's guard narrow the group's | Two guards on one operation, which [one guard per operation](#why-a-second-guard-does-not-compile) exists to rule out |
+
+The unread `_caller: Scoped<B, Write>` argument is the price, and it is the
+declaration doing its job: the handler says what it requires where it is
+written. What the proposal also wanted to fix, a handler that forgot the
+argument and is served to anyone, is fixed without moving the guard: a group
+holding guarded operations refuses an unguarded one that is not declared
+public, which is the mistake made loud rather than made impossible to write.
+
 ### Why `Presented` is owned
 
 A borrowing form — `type Presented<'r>` — would keep the common path
@@ -637,6 +903,31 @@ The price is a few allocations per authenticated request — one for a bearer
 token, two for a generic HTTP scheme's name and credentials, three for Basic's
 decoded text, user-id and password — against a verifier that is about to check a
 signature or read a session store.
+
+`Head<'_>` borrows, and costs no lifetime on the trait: the elided lifetime is
+the method's own, so an `impl Authenticator` still names none and an `async fn`
+in it still unifies with the trait's signature.
+
+### Why the authenticator sees the head
+
+`authenticate` once received the credential alone, so that an authenticator
+could not reach a field the scheme did not declare, and a carrier refused a
+malformed credential before the authenticator was asked. Both held a line the
+applications using them crossed anyway: one that needed the request line, the
+client, or a count of malformed credentials wrote `carrier = manual` and a
+`Presented` that cloned the head, and smuggled the carrier's refusal through it
+as a value, built on every request for a log line written only on refusal.
+
+| Considered | Declined because |
+| --- | --- |
+| Keep both signatures, and add `carrier = optional(malformed = pass)` | It hands the authenticator a malformed credential and still not the head, so the manual carrier copying it stays |
+| A carrier presenting a clone of `Parts` | The workaround this replaces: a copy per request, and a `Presented` that is no longer the credential |
+| `authenticate` taking `&Parts` | A borrowed `Head` names what an authenticator reads — `connection()` and `forwarded()` rather than extension lookups — and still offers `parts()` to a check that reads a whole head |
+
+What survived the change is the half of the old guarantee worth having: the
+credential has one reader, emitted from the attribute that describes it. What
+was given up is a promise the type system kept only for derived carriers
+anyway, since a hand-written one could always present what it liked.
 
 ### Why base64 is not a dependency
 
@@ -666,7 +957,7 @@ not only that one crate is absent from the graph.
 | `jsonwebtoken` is in every user's dependency graph | Named by one example and nothing under `src/` | JWT policy stays the application's |
 | Basic auth is a separate feature with its own validator | One `Carries` seam covers basic, bearer, arbitrary HTTP schemes, API keys and mTLS | One concept, five carriers |
 | Peer certificates are not surfaced | `Carries for MutualTls` yields `PeerCertificates` | mTLS is an authenticable scheme rather than a transport detail |
-| The verifier reads the whole request | `authenticate` receives `S::Presented` only | An authenticator cannot read what the scheme did not declare |
+| The verifier reads the whole request | `authenticate` receives the credential the carrier read, beside the request head | The credential has one reader, the one the description was written from |
 
 The row that matters most is the first. Everything else follows from it: once
 the carrier and the description are the same text, there is no drift left for

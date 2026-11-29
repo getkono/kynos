@@ -1,8 +1,9 @@
 //! The extraction group's handlers: each answers what its base answers, read
 //! through one more extractor, or one extractor read another way.
 //!
-//! The GET rows return `plaintext`'s `Hello, World!` and the body rows
-//! `echo-post`'s document, so the response written is the base's.
+//! The GET rows return `plaintext`'s `Hello, World!`, `path-value` the empty
+//! `204` of `calibration-capture`, and the body rows `echo-post`'s document,
+//! so the response written is the base's.
 
 use kynos::{
     error::rejection::AuthRejection,
@@ -11,8 +12,8 @@ use kynos::{
     http::media,
     prelude::*,
     security::{
-        Authenticates, Authenticator,
-        carrier::{ApiKey, BearerToken, Credentials},
+        Authenticates, Authenticator, Head,
+        carrier::{ApiKey, BearerToken, Credentials, presented::Presented},
         constant_time_eq,
         schemes::{Basic, Bearer},
     },
@@ -52,25 +53,32 @@ pub(crate) struct ServiceKey;
 pub(crate) struct Keys;
 
 impl Authenticator<Bearer<Caller>, App> for Keys {
+    type Error = AuthRejection;
+
     async fn authenticate(
         &self,
-        presented: BearerToken,
+        presented: Presented<BearerToken>,
+        _: Head<'_>,
         context: &App,
     ) -> Result<Caller, AuthRejection> {
         let _ = context;
-        constant_time_eq(presented.as_str().as_bytes(), SECRET)
+        constant_time_eq(presented.require()?.as_str().as_bytes(), SECRET)
             .then_some(Caller)
             .ok_or_else(AuthRejection::unauthenticated)
     }
 }
 
 impl Authenticator<Basic<Caller>, App> for Keys {
+    type Error = AuthRejection;
+
     async fn authenticate(
         &self,
-        presented: Credentials,
+        presented: Presented<Credentials>,
+        _: Head<'_>,
         context: &App,
     ) -> Result<Caller, AuthRejection> {
         let _ = context;
+        let presented = presented.require()?;
         (constant_time_eq(presented.username().as_bytes(), b"ada")
             & constant_time_eq(presented.password().as_bytes(), b"lovelace"))
         .then_some(Caller)
@@ -79,13 +87,16 @@ impl Authenticator<Basic<Caller>, App> for Keys {
 }
 
 impl Authenticator<ServiceKey, App> for Keys {
+    type Error = AuthRejection;
+
     async fn authenticate(
         &self,
-        presented: ApiKey,
+        presented: Presented<ApiKey>,
+        _: Head<'_>,
         context: &App,
     ) -> Result<Caller, AuthRejection> {
         let _ = context;
-        constant_time_eq(presented.as_str().as_bytes(), API_KEY.as_bytes())
+        constant_time_eq(presented.require()?.as_str().as_bytes(), API_KEY.as_bytes())
             .then_some(Caller)
             .ok_or_else(AuthRejection::unauthenticated)
     }
@@ -172,6 +183,14 @@ async fn bounded(Path(item): Path<Bounded>, Query(page): Query<Page>) -> Json<u6
     Json(item.a + item.b + item.c + page.after.unwrap_or(0) + u64::from(page.per))
 }
 
+/// `calibration-capture`'s one capture, read as a lone value rather than a
+/// group of one field.
+#[kynos::get("/value/{id}")]
+async fn path_value(Path(id): Path<u64>) -> NoContent {
+    let _ = id;
+    NoContent
+}
+
 /// `path-params`' query parameters, as the one JSON document OpenAPI 3.2's
 /// `in: querystring` describes.
 #[derive(Schema, Deserialize)]
@@ -213,6 +232,7 @@ pub(crate) fn mount(router: Router<App>) -> Router<App> {
         auth_api_key,
         cookies,
         bounded,
+        path_value,
         querystring,
         one_of,
         text_body

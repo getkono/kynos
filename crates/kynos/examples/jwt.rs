@@ -19,11 +19,13 @@
 //!
 //! * **Nothing here finds the token.** `#[security(bearer(format = "JWT"))]`
 //!   already said where a bearer token travels, so the carrier is emitted from
-//!   that same attribute and `authenticate` receives a [`BearerToken`]. There
-//!   is no `strip_prefix("Bearer ")` to write, and no way to accidentally read
-//!   a field the description does not advertise. RFC 9110 makes the scheme name
+//!   that same attribute and `authenticate` receives a [`BearerToken`], read
+//!   from the field the description advertises. There is no
+//!   `strip_prefix("Bearer ")` to write. RFC 9110 makes the scheme name
 //!   case-insensitive and RFC 6750 permits extra whitespace after it; a
-//!   hand-rolled finder usually honours neither.
+//!   hand-rolled finder usually honours neither. A header that is not a bearer
+//!   credential arrives as `Presented::Malformed`, and `require` refuses it
+//!   with the 401 a forgery earns.
 //! * **`bearerFormat` is documentation, not parsing.** A bearer token is opaque
 //!   by definition. `format = "JWT"` tells a human reading the description what
 //!   to expect; Kynos never looks inside.
@@ -38,7 +40,8 @@
 //!   `Scoped<AccessToken, ReadReports>` writes `reports:read` into the
 //!   operation's security requirement *and* hands `Grant::ReadReports` to the
 //!   check. A misspelling is an unknown variant, a compile error rather than a
-//!   silent grant, and `Grant::name` is the one place a scope is a string.
+//!   silent grant, and `Grant::name`, derived from the variant, is the one
+//!   place a scope is a string.
 //! * **`MaybeAuth` is a description, not a flag.** `/feed` declares
 //!   `[{}, {AccessToken: []}]`, so a reader learns the credential is honoured
 //!   rather than demanded. A token that is present and *wrong* is still a 401
@@ -63,6 +66,7 @@
 use std::{
     collections::HashMap,
     net::Ipv4Addr,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -74,9 +78,9 @@ use kynos::{
     prelude::*,
     router::service::Service,
     security::{
-        Authenticates, Authenticator, Authorizer, Scope,
-        auth::{Auth, MaybeAuth, Scoped, Scopes},
-        carrier::{BearerToken, Credentials},
+        Authenticator, Authorizer, Head, Scope,
+        auth::{Auth, MaybeAuth, Scoped},
+        carrier::{BearerToken, Credentials, presented::Presented},
         constant_time_eq,
         schemes::Basic,
     },
@@ -157,28 +161,21 @@ struct AccessToken;
 /// Every scope an `AccessToken` can carry.
 ///
 /// An enum rather than string literals, so a misspelling is a compile error and
-/// renaming one is a single edit; `name` is how the token and the description
-/// spell it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// renaming one is a single edit; the derived `name` is how the token and the
+/// description spell it. An enum serde also reads, from a configuration, says
+/// `#[serde(rename = "...")]` instead, and the derive names its scopes the
+/// same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, kynos::Scope)]
 enum Grant {
+    #[scope(rename = "reports:read")]
     ReadReports,
 }
 
-impl Scope for Grant {
-    fn name(&self) -> &'static str {
-        match self {
-            Self::ReadReports => "reports:read",
-        }
-    }
-}
-
-/// The scopes `/reports` demands.
+/// The scopes `/reports` demands; `Grant` is the set's scope type because its
+/// scopes are named under it.
+#[derive(kynos::Scopes)]
+#[scopes(Grant::ReadReports)]
 struct ReadReports;
-
-impl Scopes for ReadReports {
-    type Scope = Grant;
-    const REQUIRED: &'static [Grant] = &[Grant::ReadReports];
-}
 
 // --- Verifying ------------------------------------------------------------
 
@@ -194,10 +191,15 @@ struct Key {
 /// starts signing while the previous one keeps verifying until every token it
 /// signed has expired. A framework that owned this would have to own the store
 /// the keys come from.
+///
+/// A handle: `sign_in` takes it as a dependency, and `Provides` hands out an
+/// owned value per request, so a clone shares the one store rather than
+/// copying it.
+#[derive(Clone)]
 struct Keys {
     /// The key new tokens are signed with.
-    current: String,
-    by_id: HashMap<String, Key>,
+    current: Arc<str>,
+    by_id: Arc<HashMap<String, Key>>,
 }
 
 impl Keys {
@@ -217,8 +219,8 @@ impl Keys {
             );
         }
         Self {
-            current: "k2".to_owned(),
-            by_id,
+            current: "k2".into(),
+            by_id: Arc::new(by_id),
         }
     }
 
@@ -235,7 +237,7 @@ impl Keys {
             .as_secs();
 
         let mut header = Header::new(Algorithm::HS256);
-        header.kid = Some(self.current.clone());
+        header.kid = Some(self.current.to_string());
 
         let claims = Claims {
             sub: subject.to_owned(),
@@ -248,19 +250,26 @@ impl Keys {
 
         let key = self
             .by_id
-            .get(&self.current)
+            .get(&*self.current)
             .expect("the current key is one this store holds");
         encode(&header, &claims, &key.encoding).expect("HMAC signing does not fail")
     }
 }
 
 impl<C: Sync> Authenticator<AccessToken, C> for Keys {
+    type Error = AuthRejection;
+
     async fn authenticate(
         &self,
-        presented: BearerToken,
+        presented: Presented<BearerToken>,
+        _: Head<'_>,
         context: &C,
     ) -> Result<Claims, AuthRejection> {
         let _ = context;
+
+        // A header that is no bearer credential is refused like a forgery:
+        // the same 401, whichever rule it broke.
+        let presented = presented.require()?;
 
         // The `kid` says which key signed this, which is the whole of rotation.
         // Reading the header is not trusting it: nothing below the signature
@@ -333,12 +342,16 @@ fn unauthenticated_whatever<E>(error: E) -> AuthRejection {
 struct Passwords;
 
 impl<C: Sync> Authenticator<Basic<Credentials>, C> for Passwords {
+    type Error = AuthRejection;
+
     async fn authenticate(
         &self,
-        presented: Credentials,
+        presented: Presented<Credentials>,
+        _: Head<'_>,
         context: &C,
     ) -> Result<Credentials, AuthRejection> {
         let _ = context;
+        let presented = presented.require()?;
 
         // A real service compares against a password *hash* — argon2 or scrypt
         // — and Kynos ships neither, for the reason it ships no JWT verifier.
@@ -365,34 +378,15 @@ impl<C: Sync> Authenticator<Basic<Credentials>, C> for Passwords {
 /// A router guarding a scheme this context cannot verify does not compile —
 /// which is a different guarantee from a middleware that is simply absent at
 /// run time.
+#[derive(Provider)]
 struct App {
-    keys: std::sync::Arc<Keys>,
+    /// The authenticator for `AccessToken`, and handed out as well, since
+    /// `sign_in` mints with it: `provided` opts it back in.
+    #[provide(authenticates = AccessToken, provided)]
+    keys: Keys,
+    /// Only ever borrowed as the authenticator, so it need not be `Clone`.
+    #[provide(authenticates = Basic<Credentials>)]
     passwords: Passwords,
-}
-
-/// The key store reaches `sign_in` as a dependency and the authenticator as a
-/// borrow, which is why it is behind an `Arc`: `Provides` hands out an owned
-/// value, and one store is one store.
-impl kynos::di::Provides<std::sync::Arc<Keys>> for App {
-    fn provide(&self) -> std::sync::Arc<Keys> {
-        std::sync::Arc::clone(&self.keys)
-    }
-}
-
-impl Authenticates<AccessToken> for App {
-    type Authenticator = Keys;
-
-    fn authenticator(&self) -> &Self::Authenticator {
-        &self.keys
-    }
-}
-
-impl Authenticates<Basic<Credentials>> for App {
-    type Authenticator = Passwords;
-
-    fn authenticator(&self) -> &Self::Authenticator {
-        &self.passwords
-    }
 }
 
 // --- The operations -------------------------------------------------------
@@ -405,7 +399,7 @@ impl Authenticates<Basic<Credentials>> for App {
 #[kynos::post("/session")]
 async fn sign_in(
     Auth(credentials): Auth<Basic<Credentials>>,
-    Inject(keys): Inject<std::sync::Arc<Keys>>,
+    Inject(keys): Inject<Keys>,
 ) -> Json<Token> {
     // The scopes a caller gets are the service's decision, not the caller's.
     let scopes = if credentials.username() == "reporter" {
@@ -482,7 +476,7 @@ fn service() -> kynos::Result<Service<App>> {
         .mount(kynos::routes![me, reports, feed]);
 
     let context = App {
-        keys: std::sync::Arc::new(Keys::seeded()),
+        keys: Keys::seeded(),
         passwords: Passwords,
     };
 
@@ -498,7 +492,8 @@ async fn main() -> kynos::Result<()> {
     Server::new(service)
         .bind((Ipv4Addr::UNSPECIFIED, 3000))
         .serve()
-        .await
+        .await?;
+    Ok(())
 }
 
 // --- The tests ------------------------------------------------------------

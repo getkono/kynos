@@ -353,8 +353,9 @@ yaml = ["kynos-openapi/yaml"]
 
 # --- Testing ---------------------------------------------------------------
 # With `server`, hyper's client half and tokio's `duplex` let
-# `TestClient::through_server` drive `Server::serve_io` in-process.
-test-util = ["dep:jsonschema", "hyper/client", "tokio/io-util"]
+# `TestClient::through_server` drive `Server::serve_io` in-process, and
+# tokio's paused clock lets `TestRequest::send_timed` time a deadline.
+test-util = ["dep:jsonschema", "hyper/client", "tokio/io-util", "tokio/test-util"]
 
 # --- Response cache --------------------------------------------------------
 # `Cache` and `Conditional`; the store is the application's.
@@ -487,7 +488,8 @@ rustls = { workspace = true, features = ["ring", "std"] }
 listenfd = { workspace = true }
 mutants = { workspace = true }
 rust_decimal1 = { workspace = true, features = ["serde"] }
-# Examples install a subscriber and exporter; Kynos depends on neither.
+# Examples, the `TraceSpan::parent_from` doc example and the `middleware/trace`
+# tests install a subscriber and OpenTelemetry; Kynos depends on neither.
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["rt-tokio"] }
