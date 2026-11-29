@@ -103,7 +103,10 @@ guard argument, so a request is checked once.
 
 - **The guard is still the only door.** The handler's argument still declares
   it, so the description is the same with or without the call, and an
-  operation taking no guard is left as it was.
+  operation taking no guard is left as it was. The one difference: under the
+  endpoint's own `catch_panics`, a panic in the guard is answered at the
+  point, so a header an interceptor applied after it places on the
+  operation's 500 is declared without `required`.
 - **Where the call sits is the point.** An interceptor applied before it wraps
   the refusal: a `RequestId` or a `Cors` meant to reach the 401 goes first, a
   `BodySize` after.
@@ -112,6 +115,15 @@ guard argument, so a request is checked once.
 - **A CORS preflight runs no guard**, since it runs no interceptor.
 - **An endpoint's own `catch_panics` still covers its guard**, wherever it
   runs.
+- **An interceptor after the call can key on the caller.** What the guard
+  admitted waits in the request for the handler, and the one reader Kynos
+  gives an interceptor is `RateLimit`'s `key::ByPrincipal`, so a per-account
+  limit is spent before the body is read without a second check, and
+  `Router::build` refuses one the guard does not run ahead of. The guard's
+  value stays crate-private otherwise: an interceptor reading it would be an
+  authorization decision made outside the guard, which this section's first
+  bullet rules out. See
+  [`middleware.md`](middleware.md#keying-on-the-caller).
 
 Moving the guard into an interceptor of the application's own, which this
 replaces, checks twice and has to restate the guard's challenges to keep them
@@ -353,6 +365,28 @@ against another type does not compile. `Authorizer::authorize` receives
 `&[S::Scope]`: a scope it does not handle is a non-exhaustive `match`, not a
 string a `filter_map` silently drops.
 
+`#[derive(Scope)]` writes `name` from the name serde writes each variant
+under, by the rule the `Schema` and `ParamValue` derives read, so on an enum
+deriving serde the scope a configuration parses and the one a token carries are
+one name. An enum serde does not name says it with `#[scope(rename_all)]` and
+`#[scope(rename)]` instead, and only such an enum: either key on an enum
+implementing `Serialize` or `DeserializeOwned` is a compile error, as a
+`#[scope(rename)]` under `#[serde(rename_all)]` is, since each would be a second
+name for one scope. The check probes the traits, so it refuses a key on a
+hand-written serde implementation too, whose names the derive cannot read. A
+generic enum is refused, the probe resolving only on a concrete type. Without
+either key the name is the variant's identifier, as derived serde's is, rather
+than a casing serde would not read. A name a token's space-separated `scope`
+list cannot carry (RFC 6749 section 3.3) and two variants naming one scope are
+compile errors.
+
+That leaves the one drift the derive cannot see. An enum whose `Serialize` or
+`Deserialize` is written by hand and that carries no key still derives `Scope`,
+under its variant identifiers, and nothing compares those with the names its
+serde implementation writes and reads, so a configuration can parse one scope
+and a token carry another. Such an enum implements `Scope` by hand, its `name`
+returning the names its serde implementation uses.
+
 | Where | Scope type |
 | --- | --- |
 | `#[derive(SecurityScheme)]` | `scope = Type`; `Unscoped` when omitted |
@@ -483,12 +517,20 @@ the *scope set* an operation demands is a type, and that is the seam.
 `Scopes::FORBIDDEN_TYPE` is a defaulted associated const beside `REQUIRED`:
 
 ```rust
-impl Scopes for ReadReports {
-    type Scope = Grant;
-    const REQUIRED: &'static [Grant] = &[Grant::ReadReports];
-    const FORBIDDEN_TYPE: Option<&'static str> = Some(INSUFFICIENT_SCOPE);
-}
+const INSUFFICIENT_SCOPE: &str = kynos::problem_type!("insufficient-scope");
+
+#[derive(kynos::Scopes)]
+#[scopes(Grant::ReadReports, forbidden = INSUFFICIENT_SCOPE)]
+struct ReadReports;
 ```
+
+The derive writes `type Scope = Grant` from the path each scope is named
+under, so a scope is never written bare, and refuses a set requiring nothing,
+which is a plain `Auth<S>`. `forbidden` is a `&'static str`, the `const` an
+authorizer also passes to `forbidden_as`, rather than a `ProblemType` marker:
+the scope set is already the type the URI hangs on
+([`errors.md`](errors.md) says why a marker would be a second one), and
+`problem_type!` joins it from the crate's base in a `const`.
 
 A `Scoped<S, R>` argument whose `R` names one declares a 403 publishing **that
 URI or `about:blank`** — a `oneOf` of the two, each branch a `const`.
@@ -537,9 +579,8 @@ stays wide for the same reason it always was.
 
 Where a handler's own error type also names 403, the two meet under
 [`errors.md`](errors.md#where-the-union-happens)'s union rule, which is why the
-narrowing has to reach the contributor that decides the status —
-`ScopedRejection<R>`, the rejection a `Scoped` argument raises — and not only
-the `Describe` beside it.
+narrowing is in what the guard itself declares, the contributor that decides
+the status, and not in a rejection type's `Responses` that no handler merges.
 
 ### An unreachable store is a 503, and the scheme opts in
 
@@ -568,13 +609,67 @@ keeps declaring 401 and 403 alone.
   `const` block, and the variant is `#[non_exhaustive]`, so it is not built any
   other way outside Kynos. The build checks that *some* scheme opted in, not
   that the operation is guarded by it, so two holes are left: an authenticator
-  naming a scheme other than its own, and a handler or custom guard whose error
-  type is `AuthRejection` or `ScopedRejection<R>`, which wraps one through
-  `From`, returning `unavailable::<S>()` on an operation no guard over `S`
-  covers. Neither type's `Responses` declares a 503, since neither knows a
-  scheme, and declaring one there would put a 503 on every operation that
-  names it. The conformance harness, which checks
-  each status against the description, is what finds either.
+  naming a scheme other than its own, and a handler whose error type is
+  `AuthRejection`, or holds one, returning `unavailable::<S>()` on an operation
+  no guard over `S` covers. `AuthRejection`'s `Responses` declares no 503,
+  since it knows no scheme, and declaring one there would put a 503 on every
+  operation that names it. The conformance harness, which checks each status
+  against the description, is what finds either.
+
+### An authenticator may fail with the application's own error
+
+A credential lookup can fail in a way that is neither a verdict on the
+credential nor an outage: a row that will not decode, a constraint the store
+broke. That is a 500, which no `AuthRejection` is, and an application whose
+problems carry its own members wants its own problem there besides. So
+`Authenticator` names what it fails with, `type Error`, which
+`Authorizer::authorize` shares: `AuthRejection` for an authenticator whose
+every failure is a 401, a 403 or a 503, and otherwise the application's own
+`#[derive(ApiError)]` type holding an `AuthRejection` in a transparent variant.
+
+```rust
+#[derive(Debug, thiserror::Error, ApiError)]
+enum SessionError {
+    #[error(transparent)]
+    Rejected(#[from] AuthRejection),
+    #[error("the session could not be read")]
+    #[problem(status = 500)]
+    Unreadable,
+}
+```
+
+- **Breaking, and one line where nothing else changes.** Associated type
+  defaults are unstable, so every authenticator names its error, and one that
+  needs only the three statuses writes `type Error = AuthRejection;`. A type
+  parameter defaulted on the trait was refused: a context's `Authenticates`
+  impl, and `#[provide(authenticates = S)]`, would then have to name the error
+  too, and one authenticator could implement it twice. An additive
+  `AuthRejection::internal()` was refused as well: it fixes the status and
+  leaves the body Kynos's, which is half of what the application asked for.
+- **`From<AuthRejection>` is required, not offered.** A guard answers its own
+  401, for an absent credential, through it, and `?` carries
+  `Presented::require`'s into it, so an authenticator never maps the three
+  statuses by hand. A transparent variant is the intended spelling, which is
+  why `AuthRejection` is one an `ApiError` may hold.
+- **The guard still owns the challenge.** It renders the error as a handler's
+  error is rendered, then writes `WWW-Authenticate` by the status sent: the
+  scheme's challenge on every 401, the application's own 401 included, and the
+  scope challenge on a 403 `authorize` refused. RFC 9110 section 11.6.1 does
+  not depend on which type said 401.
+- **The error's responses join the guard's.** The guard declares its own 401,
+  403 and 503 from its schemes as before, then every response the error
+  declares, so the 500 reaches the description of every operation the guard
+  covers. Only the context names the authenticator, so this half is declared
+  through the handler, which knows the context, rather than through the guard's
+  context-free `Describe`. `AuthRejection` adds nothing there, so an
+  authenticator naming it describes exactly what it did before. Nor does one
+  the error holds in a transparent variant: under a guard it declares the
+  guard's own refusals, not its wide 403, which would win the union and erase
+  a scope set's `FORBIDDEN_TYPE`. So the two spellings describe the same 401,
+  403 and 503, and the error's own statuses join them.
+- **One error per guard.** `AnyOf` and `AllOf` answer whichever scheme refused,
+  as one type, so every scheme they name fails with the same `Error`; two that
+  differ do not compile.
 
 ### A scheme with nothing to forbid opts out of the 403
 
@@ -597,7 +692,9 @@ while any one forbids, since each one's authenticator is consulted.
 - **The guard declares its own refusals.** A handler no longer merges a guard's
   `Rejection::responses` after its `Describe`: `AuthRejection` knows no scheme
   and would put the 403 back. Its `Responses`, the one a hand-written extractor
-  reaches, still declares it.
+  reaches, still declares it. An authenticator's own error is declared whole,
+  a 403 of its own included, since no scheme constrains it; an `AuthRejection`
+  it holds declares only what the guard does.
 
 ### What Kynos does not verify
 
@@ -632,7 +729,9 @@ RFC 6750 defines three ways to present a bearer token. Kynos reads one.
 
 Neither is a gap to be closed later. An *API key* in a query parameter is a
 different matter and is supported, because that is what `api_key(in = "query")`
-describes and the specification permits it.
+describes and the specification permits it. A key named by two pairs is
+`Malformed(Repeated)`, as a header key sent twice is, so a proxy or log reading
+one pair and the authenticator another cannot disagree about the credential.
 
 ### Where mutual TLS fits
 

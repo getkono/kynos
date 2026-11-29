@@ -36,8 +36,15 @@ Server::new(service)
     .bind(address)
     .graceful_shutdown(Shutdown::signals())
     .serve()
-    .await
+    .await?;
 ```
+
+A shutdown it asked for is `Ok` however the drain ended, so `?` exits zero
+and a supervisor restarting on failure leaves the process stopped; the
+`server::lifecycle::Stopped` it carries says whether the deadline or a second
+signal cut in-flight work short. A drain cut short also logs a `WARN` naming
+the outcome, how long it drained and the deadline, so
+`serve().await?` discarding the `Stopped` still leaves it in the log.
 
 `server::shutdown::Shutdown::signals` listens for `SIGINT` and `SIGTERM` on
 Unix and the console events on Windows. On the first, the server stops
@@ -111,7 +118,11 @@ says what it measures.
   do, and `networks` or `addresses` where they are known. Name the
   `ProxyHeader` the proxy appends to, since the other passes through whatever
   the client sent. `everyone` is right only where nothing but the proxies can
-  reach the service. A balancer that relays TCP rather than HTTP names the
+  reach the service. Read both from configuration as they are written:
+  `ProxyHeader` parses from its field's name, and `parse_networks` from a list
+  such as `10.0.0.0/8,192.0.2.7`, an address alone naming one host. An entry
+  written as an interface is, `192.0.2.7/24`, is refused rather than widened
+  to its block. A balancer that relays TCP rather than HTTP names the
   client only through `server::Server::proxy_protocol`.
 - Set the proxy's upstream idle timeout below 30 seconds. Kynos closes an idle
   HTTP/1 connection 30 seconds after its last response, and an idle HTTP/2
@@ -194,7 +205,8 @@ let internal = Server::new(ops)
     .prepare()
     .await?;
 let (public, internal) = tokio::join!(public.serve(), internal.serve());
-public.and(internal)
+public?;
+internal?;
 ```
 
 Where the deployment exposes one port only, mount the operation on the public

@@ -1,8 +1,12 @@
 //! The request body a `TestRequest` sends: what it yields, and what it tells a
 //! reader about its end and its length before the reader polls. And, in
 //! [`assertions`], how each `TestResponse::assert_*` helper fails, in
-//! [`shared_conformance`], what a shared `Coverage` holds a response to, and
-//! in `connected`, what a client built `connect` reaches and refuses.
+//! [`shared_conformance`], what a shared `Coverage` holds a response to, in
+//! [`strict`], what a strict client checks as each response arrives, in
+//! [`view`], what a `ClientView` adds to its client's defaults, in
+//! `connected`, what a client built `connect` reaches and refuses, and in
+//! [`body_rejections`], which requests `assert_body_rejections` plans off a
+//! description.
 //!
 //! `tests/client.rs` holds what a service reads from it; the end and length
 //! signals are read by a body's consumer rather than by the frames, so they
@@ -23,7 +27,7 @@ std::thread_local! {
 }
 
 /// The file and line `fail` panicked at, as the panic hook reads them.
-fn location(fail: impl FnOnce()) -> (String, u32) {
+pub(super) fn location(fail: impl FnOnce()) -> (String, u32) {
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|info| {
         let location = info.location().expect("a panic raised here has a location");
@@ -47,6 +51,8 @@ macro_rules! fails_here {
         )
     };
 }
+
+pub(super) use fails_here;
 
 fn framed(bytes: &'static str, remaining: Option<u64>) -> Framed {
     Framed {
@@ -124,6 +130,41 @@ fn an_undeclared_length_promises_nothing() {
     assert_eq!(next(&mut body), Some(Ok(Bytes::from_static(b"hello"))));
     assert!(!body.is_end_stream());
     assert_eq!(next(&mut body), None);
+}
+
+/// `TestMultipart` keeps its parts in order, a text field stating no media
+/// type as a browser's does and a file stating its name and media type.
+/// `tests/client.rs` holds the body a decoder reads from them.
+#[cfg(feature = "multipart")]
+#[test]
+fn a_multipart_body_holds_its_parts_as_a_browser_writes_them() {
+    use crate::{
+        extract::body::multipart::Part, response::codec::multipart::IntoMultipart,
+        test::multipart::TestMultipart,
+    };
+
+    let parts = TestMultipart::new()
+        .text("source", "mal_xml")
+        .file("file", "list.xml", "application/xml", "<list/>")
+        .into_parts();
+
+    assert_eq!(
+        parts,
+        [
+            Part {
+                name: "source".to_owned(),
+                file_name: None,
+                content_type: None,
+                bytes: Bytes::from_static(b"mal_xml"),
+            },
+            Part {
+                name: "file".to_owned(),
+                file_name: Some("list.xml".to_owned()),
+                content_type: Some("application/xml".to_owned()),
+                bytes: Bytes::from_static(b"<list/>"),
+            },
+        ]
+    );
 }
 
 /// `TestRequest::stalled_body`: a framed body owed one octet that never
@@ -204,6 +245,63 @@ mod stalled_body {
             request.headers.get(header::CONTENT_TYPE),
             Some(&HeaderValue::from_static("application/json"))
         );
+    }
+}
+
+/// `TestRequest::send_stalled_head`'s head: every octet a complete one has
+/// but the blank line that ends it. `tests/client.rs` holds how a server
+/// closes it.
+#[cfg(all(feature = "server", feature = "http1"))]
+mod stalled_head {
+    use crate::{Router, test::TestClient};
+
+    /// The request line, then the client's default field and the request's
+    /// own, then the `Cookie` field its jar assembles, each ended by CRLF and
+    /// no further CRLF after the last.
+    #[test]
+    fn the_head_carries_every_field_and_stops_short_of_its_blank_line() {
+        let client = TestClient::new(
+            Router::<()>::new()
+                .build(())
+                .expect("an empty router is describable"),
+        )
+        .with_default_header("x-default", "a")
+        .with_default_cookie("session", "s1");
+        let head = client
+            .get("/health?probe=1")
+            .header("host", "example.test")
+            .header_bytes("x-opaque", b"\xff")
+            .cookie("theme", "dark")
+            .stalled_head();
+
+        assert_eq!(
+            &head[..],
+            b"GET /health?probe=1 HTTP/1.1\r\n\
+              x-default: a\r\n\
+              host: example.test\r\n\
+              x-opaque: \xff\r\n\
+              cookie: session=s1; theme=dark\r\n"
+        );
+    }
+
+    /// Each refusal is reported at the test's line, not inside the client,
+    /// a request a view begins included.
+    #[test]
+    fn a_stalled_heads_refusal_points_at_its_caller() {
+        let direct = TestClient::new(
+            Router::<()>::new()
+                .build(())
+                .expect("an empty router is describable"),
+        );
+        let served = TestClient::through_server(crate::server::Server::new(
+            Router::<()>::new()
+                .build(())
+                .expect("an empty router is describable"),
+        ));
+        fails_here!(drop(direct.get("/").send_stalled_head()));
+        fails_here!(drop(direct.view().get("/").send_stalled_head()));
+        fails_here!(drop(served.post("/").text("hello").send_stalled_head()));
+        fails_here!(drop(served.get("/a b").send_stalled_head()));
     }
 }
 
@@ -498,6 +596,252 @@ mod defaults {
     }
 }
 
+/// What a `ClientView` adds to its client's defaults, read off the request
+/// `send` would assemble, and that what it sends reaches the client's records.
+mod view {
+    use std::net::SocketAddr;
+
+    use crate::{
+        Router,
+        http::{HeaderValue, Request, Response, StatusCode, body::Body, header},
+        router::service::Service,
+        test::{Coverage, TestClient, TestRequest},
+    };
+
+    fn client() -> TestClient<()> {
+        TestClient::new(
+            Router::<()>::new()
+                .build(())
+                .expect("an empty router is describable"),
+        )
+    }
+
+    fn address(port: u16) -> SocketAddr {
+        SocketAddr::from(([192, 0, 2, 10], port))
+    }
+
+    /// Every `Authorization` the request would send.
+    fn credentials<'r, C>(request: &'r TestRequest<'_, C>) -> Vec<&'r HeaderValue> {
+        request
+            .headers
+            .get_all(header::AUTHORIZATION)
+            .iter()
+            .collect()
+    }
+
+    /// Prefixes join in the order they were given, and the path follows
+    /// them verbatim: a path of its own, a query on the prefix, or nothing.
+    #[test]
+    fn a_view_joins_its_prefixes_before_every_path() {
+        let client = client();
+        let api = client.at("/api").at("/v1");
+
+        assert_eq!(api.get("/reports").path, "/api/v1/reports");
+        assert_eq!(api.get("?page=2").path, "/api/v1?page=2");
+        assert_eq!(api.get("").path, "/api/v1");
+        assert_eq!(client.at("/api").get("/reports").path, "/api/reports");
+    }
+
+    /// A view without a prefix sends the path as the client does, any
+    /// request target included.
+    #[test]
+    fn a_view_without_a_prefix_sends_the_path_as_written() {
+        let client = client();
+
+        assert_eq!(client.view().options("*").path, "*");
+        assert_eq!(client.view().get("/reports").path, "/reports");
+    }
+
+    /// The nearest setting wins, by name: the request's over the view's,
+    /// the view's over the client's, and a client default the view does
+    /// not name still goes.
+    #[test]
+    fn a_view_field_replaces_the_clients_and_a_requests_own_replaces_the_views() {
+        let client = client()
+            .with_default_header("authorization", "Bearer default")
+            .with_default_header("x-trace", "on");
+        let admin = client.view().bearer("admin");
+
+        let request = admin.get("/a");
+        assert_eq!(
+            credentials(&request),
+            [&HeaderValue::from_static("Bearer admin")]
+        );
+        assert_eq!(
+            request.headers.get("x-trace"),
+            Some(&HeaderValue::from_static("on"))
+        );
+
+        let own = admin.get("/a").bearer("own");
+        assert_eq!(credentials(&own), [&HeaderValue::from_static("Bearer own")]);
+
+        let named = admin.header("Authorization", "Basic YTpi").get("/a");
+        assert_eq!(
+            credentials(&named),
+            [&HeaderValue::from_static("Basic YTpi")]
+        );
+    }
+
+    /// A setter leaves the view it was called on as it was, so the view a
+    /// credential was layered on, and the client, still send none.
+    #[test]
+    fn a_setter_leaves_its_view_unchanged() {
+        let client = client();
+        let api = client.at("/api");
+        let admin = api.bearer("admin");
+        let _ = api.at("/v1").header("x-trace", "on").peer(address(1));
+
+        assert!(admin.get("/a").headers.get("x-trace").is_none());
+        let request = api.get("/a");
+        assert_eq!(request.path, "/api/a");
+        assert!(request.headers.is_empty());
+        assert_eq!(request.peer, None);
+        assert!(client.get("/a").headers.is_empty());
+    }
+
+    /// The peer is the request's, else the view's, else the client's.
+    #[test]
+    fn a_view_peer_replaces_the_clients_and_a_requests_own_replaces_the_views() {
+        let client = client().with_peer(address(1));
+
+        assert_eq!(client.view().get("/a").peer, Some(address(1)));
+        let view = client.view().peer(address(2));
+        assert_eq!(view.get("/a").peer, Some(address(2)));
+        assert_eq!(view.get("/a").peer(address(3)).peer, Some(address(3)));
+    }
+
+    /// The client's default cookies reach a view's requests, joined by the
+    /// request's own as they are on the client's.
+    #[test]
+    fn a_view_sends_the_clients_default_cookies() {
+        let client = client().with_default_cookie("session", "abc123");
+        let request = client.at("/api").get("/a").cookie("theme", "dark");
+
+        assert_eq!(
+            request.cookie_field().as_deref(),
+            Some("session=abc123; theme=dark")
+        );
+    }
+
+    /// The issue's case: credentials minted mid-test, interleaved through
+    /// two views of one client. Each request carries its own view's, and
+    /// every exchange reaches the client's record and the shared coverage.
+    #[tokio::test]
+    async fn interleaved_views_send_their_own_credentials_into_one_record() {
+        let document = kynos_openapi::Document::new(
+            kynos_openapi::SpecVersion::V3_1,
+            kynos_openapi::Info::new("Test", "1"),
+        );
+        let service = Service::<()>::new(document, |request: Request| async move {
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = StatusCode::NO_CONTENT;
+            let seen = format!(
+                "{} {}",
+                request.uri(),
+                request
+                    .headers()
+                    .get(header::AUTHORIZATION)
+                    .map_or("-", |value| value.to_str().expect("a test's token"))
+            );
+            response
+                .headers_mut()
+                .insert("x-seen", seen.parse().expect("a field value"));
+            response
+        });
+        let coverage = Coverage::new();
+        let client = TestClient::new(service).with_coverage(&coverage);
+        let api = client.at("/api/v1");
+        let admin = api.bearer("admin");
+        let user = api.bearer("user");
+
+        let mut seen = Vec::new();
+        for (view, path) in [
+            (&admin, "/takedowns"),
+            (&user, "/reports"),
+            (&admin, "/reports"),
+        ] {
+            let response = view.get(path).send().await;
+            seen.push(response.header("x-seen").expect("echoed").to_owned());
+        }
+        seen.push(
+            api.get("/health")
+                .send()
+                .await
+                .header("x-seen")
+                .expect("echoed")
+                .to_owned(),
+        );
+
+        assert_eq!(
+            seen,
+            [
+                "/api/v1/takedowns Bearer admin",
+                "/api/v1/reports Bearer user",
+                "/api/v1/reports Bearer admin",
+                "/api/v1/health -",
+            ]
+        );
+        let recorded: Vec<String> = client
+            .recorded()
+            .iter()
+            .map(|observed| observed.target.clone())
+            .collect();
+        assert_eq!(
+            recorded,
+            [
+                "/api/v1/takedowns",
+                "/api/v1/reports",
+                "/api/v1/reports",
+                "/api/v1/health"
+            ]
+        );
+        assert_eq!(
+            coverage
+                .exchanges
+                .lock()
+                .expect("an unpoisoned record")
+                .len(),
+            4
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "`api` is not a mount prefix: one begins with `/`")]
+    fn a_prefix_not_beginning_with_a_slash_panics() {
+        let _ = client().at("api");
+    }
+
+    /// Each would double a separator or put the path in a query, so each is
+    /// refused.
+    #[test]
+    fn a_prefix_ending_in_a_slash_or_carrying_a_query_panics() {
+        for prefix in ["/", "/api/", "/api?v=1", "/api#top"] {
+            let refused = std::panic::catch_unwind(|| {
+                let _ = client().at(prefix);
+            });
+            assert!(refused.is_err(), "`{prefix}` was taken as a mount prefix");
+        }
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "`reports` is not a path under the view's `/api/v1`: begin it \
+                               with `/`"
+    )]
+    fn a_relative_path_under_a_prefix_panics() {
+        let client = client();
+        let _ = client.at("/api/v1").get("reports");
+    }
+
+    #[test]
+    #[should_panic(expected = "a `Cookie` header on a view would replace the client's \
+                               `with_default_cookie`s")]
+    fn a_view_cookie_header_beside_a_default_cookie_panics() {
+        let client = client().with_default_cookie("session", "abc123");
+        let _ = client.view().header("cookie", "raw=1");
+    }
+}
+
 /// An in-process response carries the `Content-Length` a connection frames it
 /// with, RFC 9110 section 8.6's exceptions included.
 mod content_length {
@@ -661,6 +1005,18 @@ mod assertions {
             body,
             problem_base: None,
         }
+    }
+
+    /// What `fail` panicked with, for a table of cases each refused in its
+    /// own words.
+    fn panic_message(fail: impl FnOnce()) -> String {
+        let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(fail)) else {
+            panic!("the statement did not panic")
+        };
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .expect("a formatted panic message")
     }
 
     /// `received`, from a client built with `with_problem_base(base)`.
@@ -954,6 +1310,302 @@ mod assertions {
     fn assert_problem_fails_on_a_status_member_the_status_line_disagrees_with() {
         received(StatusCode::NOT_FOUND, &[PROBLEM], br#"{"status":410}"#)
             .assert_problem(404, "about:blank");
+    }
+
+    /// The member is compared as JSON, so a string and a number are each
+    /// written as the Rust value they are.
+    #[test]
+    fn assert_problem_extension_passes_on_the_member_as_json() {
+        received(
+            StatusCode::TOO_MANY_REQUESTS,
+            &[PROBLEM],
+            br#"{"code":"quota_exceeded","quota":3}"#,
+        )
+        .assert_problem_extension("code", "quota_exceeded")
+        .assert_problem_extension("quota", 3);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "GET /things -> 429: expected the problem's `code` to be `\"quota_exceeded\"`, \
+                    received `\"rate_limited\"`"
+    )]
+    fn assert_problem_extension_fails_on_another_value() {
+        received(
+            StatusCode::TOO_MANY_REQUESTS,
+            &[PROBLEM],
+            br#"{"code":"rate_limited"}"#,
+        )
+        .assert_problem_extension("code", "quota_exceeded");
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "GET /things -> 429: expected the problem's `code` to be `\"quota_exceeded\"`, \
+                    and the document carries no `code`"
+    )]
+    fn assert_problem_extension_fails_on_an_absent_member() {
+        received(StatusCode::TOO_MANY_REQUESTS, &[PROBLEM], b"{}")
+            .assert_problem_extension("code", "quota_exceeded");
+    }
+
+    /// A JSON body carrying the member is not a problem to a client that
+    /// dispatches on the media type, which is what a hand-rolled check
+    /// reading `body["code"]` alone would let through.
+    #[test]
+    #[should_panic(
+        expected = "GET /things -> 429: expected `Content-Type: application/problem+json`, \
+                    received `Content-Type: application/json`"
+    )]
+    fn assert_problem_extension_fails_on_another_media_type() {
+        received(
+            StatusCode::TOO_MANY_REQUESTS,
+            &[("content-type", "application/json")],
+            br#"{"code":"quota_exceeded"}"#,
+        )
+        .assert_problem_extension("code", "quota_exceeded");
+    }
+
+    /// A registered member is read from its field, so as an extension it
+    /// would always read as absent.
+    #[test]
+    #[should_panic(
+        expected = "GET /things -> 429: `detail` is a member RFC 9457 registers, not an extension"
+    )]
+    fn assert_problem_extension_refuses_a_registered_member() {
+        received(
+            StatusCode::TOO_MANY_REQUESTS,
+            &[PROBLEM],
+            br#"{"detail":"no"}"#,
+        )
+        .assert_problem_extension("detail", "no");
+    }
+
+    #[test]
+    fn assert_has_header_passes_on_any_value() {
+        received(StatusCode::OK, &[("x-id", "")], b"")
+            .assert_has_header("x-id")
+            .assert_has_header("X-Id");
+    }
+
+    #[test]
+    #[should_panic(expected = "GET /things -> 200: `x-id` is not on the response")]
+    fn assert_has_header_fails_on_an_absent_field() {
+        received(StatusCode::OK, &[], b"").assert_has_header("x-id");
+    }
+
+    #[test]
+    #[should_panic(expected = "GET /things -> 200: `x id` is not a header name")]
+    fn assert_has_header_refuses_a_name_no_field_has() {
+        received(StatusCode::OK, &[], b"").assert_has_header("x id");
+    }
+
+    /// The essence alone is compared, in any case (RFC 9110 section 8.3.1).
+    #[test]
+    fn assert_content_type_passes_on_the_essence_whatever_its_parameters() {
+        received(
+            StatusCode::OK,
+            &[("content-type", "Text/Plain ; charset=utf-8")],
+            b"",
+        )
+        .assert_content_type("text/plain")
+        .assert_content_type("TEXT/PLAIN");
+    }
+
+    #[test]
+    #[should_panic(expected = "GET /things -> 200: expected `Content-Type: text/plain`, \
+                    received `Content-Type: text/plainer`")]
+    fn assert_content_type_fails_on_another_essence_sharing_its_prefix() {
+        received(StatusCode::OK, &[("content-type", "text/plainer")], b"")
+            .assert_content_type("text/plain");
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "GET /things -> 200: expected `Content-Type: text/plain`, and the response \
+                    carries none"
+    )]
+    fn assert_content_type_fails_on_an_absent_field() {
+        received(StatusCode::OK, &[], b"").assert_content_type("text/plain");
+    }
+
+    /// Parameters given here would be ignored, so passing on a `charset`
+    /// the response does not carry: refused rather than read as checked.
+    #[test]
+    #[should_panic(
+        expected = "GET /things -> 200: `text/plain; charset=utf-8` is not a media type's \
+                    `type/subtype`"
+    )]
+    fn assert_content_type_refuses_an_essence_with_parameters() {
+        received(StatusCode::OK, &[("content-type", "text/plain")], b"")
+            .assert_content_type("text/plain; charset=utf-8");
+    }
+
+    #[test]
+    #[should_panic(expected = "GET /things -> 200: `text` is not a media type's `type/subtype`")]
+    fn assert_content_type_refuses_a_type_without_a_subtype() {
+        received(StatusCode::OK, &[("content-type", "text/plain")], b"")
+            .assert_content_type("text");
+    }
+
+    /// Every field line is one list (RFC 9110 section 5.6.1), its elements
+    /// trimmed of whitespace, its empty ones ignored, and a field name
+    /// matched in any case.
+    #[test]
+    fn assert_header_lists_reads_every_line_as_one_list() {
+        received(
+            StatusCode::OK,
+            &[
+                (
+                    "access-control-allow-headers",
+                    " , Content-Type,\tX-Trace ,",
+                ),
+                ("access-control-allow-headers", "Authorization"),
+            ],
+            b"",
+        )
+        .assert_header_lists("access-control-allow-headers", "content-type")
+        .assert_header_lists("access-control-allow-headers", "x-trace")
+        .assert_header_lists("access-control-allow-headers", "authorization");
+    }
+
+    /// The substring check this replaces would pass here.
+    #[test]
+    #[should_panic(
+        expected = "GET /things -> 200: expected `access-control-allow-headers` to list \
+                    `authorization`, received `access-control-allow-headers: X-Authorization, \
+                    Authorization-Token`"
+    )]
+    fn assert_header_lists_compares_whole_elements() {
+        received(
+            StatusCode::OK,
+            &[(
+                "access-control-allow-headers",
+                "X-Authorization, Authorization-Token",
+            )],
+            b"",
+        )
+        .assert_header_lists("access-control-allow-headers", "authorization");
+    }
+
+    /// A comma inside a `quoted-string` separates nothing.
+    #[test]
+    fn assert_header_lists_keeps_a_quoted_comma_inside_its_element() {
+        received(
+            StatusCode::OK,
+            &[("if-none-match", r#""a, b", W/"c""#)],
+            b"",
+        )
+        .assert_header_lists("if-none-match", r#""a, b""#)
+        .assert_header_lists("if-none-match", r#"W/"c""#);
+    }
+
+    #[test]
+    #[should_panic(expected = "expected `if-none-match` to list `\"A, B\"`")]
+    fn assert_header_lists_compares_a_quoted_element_octet_for_octet() {
+        received(StatusCode::OK, &[("if-none-match", r#""a, b""#)], b"")
+            .assert_header_lists("if-none-match", r#""A, B""#);
+    }
+
+    /// An element with a parameter is no `token`, so its value's case holds.
+    #[test]
+    #[should_panic(expected = "expected `cache-control` to list `Max-Age=60`")]
+    fn assert_header_lists_compares_an_element_with_a_parameter_octet_for_octet() {
+        let response = received(
+            StatusCode::OK,
+            &[("cache-control", "public, max-age=60")],
+            b"",
+        );
+        response.assert_header_lists("cache-control", "max-age=60");
+        response.assert_header_lists("cache-control", "Max-Age=60");
+    }
+
+    /// Methods are case-sensitive (RFC 9110 section 9.1), where the tokens
+    /// of most other lists are not.
+    #[test]
+    fn assert_header_lists_compares_methods_case_sensitively() {
+        for name in ["allow", "access-control-allow-methods"] {
+            let response = received(StatusCode::OK, &[(name, "GET, HEAD")], b"");
+            response.assert_header_lists(name, "GET");
+            let message = panic_message(|| {
+                response.assert_header_lists(name, "get");
+            });
+            assert!(
+                message.contains(&format!("expected `{name}` to list `get`")),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "GET /things -> 200: `vary` is not on the response")]
+    fn assert_header_lists_fails_on_an_absent_field() {
+        received(StatusCode::OK, &[], b"").assert_header_lists("vary", "origin");
+    }
+
+    /// No element could equal a member holding a separator or padding, so
+    /// the check would fail whatever the response listed.
+    #[test]
+    fn assert_header_lists_refuses_a_member_that_is_not_one_element() {
+        let response = received(StatusCode::OK, &[("vary", "origin, accept")], b"");
+        for member in ["origin, accept", " origin", "", ","] {
+            let message = panic_message(|| {
+                response.assert_header_lists("vary", member);
+            });
+            assert!(
+                message.contains(&format!("`{member}` is not one list element")),
+                "{message}"
+            );
+        }
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn json_at_reads_the_value_a_pointer_names() {
+        let response = received(
+            StatusCode::OK,
+            &[],
+            br#"{"token":"t","items":[{"id":7}],"a/b":{"~":true}}"#,
+        );
+        assert_eq!(response.json_at::<String>("/token"), "t");
+        assert_eq!(response.json_at::<u32>("/items/0/id"), 7);
+        assert!(response.json_at::<bool>("/a~1b/~0"));
+        assert_eq!(
+            response.json_at::<serde_json::Value>("")["token"],
+            serde_json::json!("t")
+        );
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    #[should_panic(expected = "GET /things -> 200: `/items/1` names nothing in the body")]
+    fn json_at_fails_on_a_pointer_naming_nothing() {
+        let _: u32 = received(StatusCode::OK, &[], br#"{"items":[7]}"#).json_at("/items/1");
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    #[should_panic(expected = "GET /things -> 200: `/token` is not a `u32`")]
+    fn json_at_fails_on_a_value_of_another_type() {
+        let _: u32 = received(StatusCode::OK, &[], br#"{"token":"t"}"#).json_at("/token");
+    }
+
+    /// A pointer without its leading `/`, or with an escape RFC 6901 does not
+    /// define, names nothing; refused as the mistake it is rather than read
+    /// as an absent member.
+    #[cfg(feature = "json")]
+    #[test]
+    fn json_at_refuses_what_is_not_a_json_pointer() {
+        let response = received(StatusCode::OK, &[], br#"{"token":"t","~2":1}"#);
+        for pointer in ["token", "/~2", "/a~"] {
+            let message = panic_message(|| {
+                let _: serde_json::Value = response.json_at(pointer);
+            });
+            assert!(
+                message.contains(&format!("`{pointer}` is not a JSON pointer (RFC 6901)")),
+                "{message}"
+            );
+        }
     }
 
     /// Every registered member is read into its field, and only the rest are
@@ -1328,6 +1980,9 @@ mod assertions {
                 "dashed=; Expires=Thu, 01-Jan-1970 00:00:00 GMT",
                 "loose=x; Expires=1 JAN 2000 1:2:3",
                 "two-digit=x; Expires=Wed, 09 Jun 21 10:18:14 GMT",
+                "rfc850=x; Expires=Sunday, 06-Nov-94 08:49:37 GMT",
+                "last-2000s=x; Expires=Tue, 01 Jan 69 00:00:00 GMT",
+                "first-1900s=x; Expires=Thu, 01 Jan 70 00:00:00 GMT",
                 "earliest=x; Expires=Mon, 01 Jan 1601 00:00:00 GMT",
                 "too-early=x; Expires=Sun, 31 Dec 1600 23:59:59 GMT",
                 "leap-second=x; Expires=Thu, 01 Jan 1970 00:00:60 GMT",
@@ -1346,6 +2001,9 @@ mod assertions {
             response.assert_cookie_cleared("dashed");
             assert_eq!(expires("loose"), Some(at(946_684_800 + 3723)));
             assert_eq!(expires("two-digit"), Some(at(1_623_233_894)));
+            assert_eq!(expires("rfc850"), Some(at(784_111_777)));
+            assert_eq!(expires("last-2000s"), Some(at(3_124_224_000)));
+            assert_eq!(expires("first-1900s"), Some(SystemTime::UNIX_EPOCH));
             assert_eq!(
                 expires("earliest"),
                 SystemTime::UNIX_EPOCH.checked_sub(Duration::from_secs(11_644_473_600))
@@ -1547,6 +2205,18 @@ mod misuse_located {
     }
 
     #[test]
+    fn a_view_given_what_it_cannot_carry_points_at_its_caller() {
+        let client = client();
+        fails_here!(let _ = client.at("api"));
+        fails_here!(let _ = client.view().at("/api/"));
+        fails_here!(let _ = client.view().header("a b", "x"));
+        fails_here!(let _ = client.view().bearer("a\nb"));
+        fails_here!(let _ = client.at("/api").get("reports"));
+        fails_here!(let _ = client.at("/api").method("GET", "reports"));
+        fails_here!(let _ = client.view().method("post", "/"));
+    }
+
+    #[test]
     fn a_request_given_what_http_cannot_carry_points_at_its_caller() {
         let client = client();
         fails_here!(let _ = client.get("/").header("a b", "x"));
@@ -1735,6 +2405,104 @@ mod shared_conformance {
     }
 }
 
+/// What a `strict` client checks as each response arrives, and when.
+mod strict {
+    use crate::{
+        http::{Response, StatusCode, body::Body, header::CONTENT_TYPE},
+        router::service::Service,
+        test::TestClient,
+    };
+
+    /// A strict client of a service declaring `GET /things` as a JSON object
+    /// whose `id` is an integer, which it answers with a string `id` when
+    /// asked with the query `bad`, and every other target with a conforming
+    /// one.
+    fn client() -> TestClient<()> {
+        let document: kynos_openapi::Document = serde_json::from_value(serde_json::json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Test", "version": "1" },
+            "paths": { "/things": { "get": { "responses": { "200": {
+                "description": "",
+                "content": { "application/json": { "schema": {
+                    "type": "object",
+                    "properties": { "id": { "type": "integer" } }
+                } } }
+            } } } } }
+        }))
+        .expect("a description");
+        let service = Service::<()>::new(document, |request| async move {
+            let body: &'static [u8] = if request.uri().query() == Some("bad") {
+                br#"{"id":"one"}"#
+            } else {
+                br#"{"id":1}"#
+            };
+            let mut response = Response::new(Body::from_bytes(bytes::Bytes::from_static(body)));
+            response
+                .headers_mut()
+                .insert(CONTENT_TYPE, "application/json".parse().unwrap());
+            *response.status_mut() = StatusCode::OK;
+            response
+        });
+        TestClient::new(service).strict()
+    }
+
+    /// The panic is the `send` that received the response: it reports that
+    /// one alone, and nothing sent after it is reached.
+    #[tokio::test]
+    #[should_panic(expected = "1 response did not conform to the description:\n  \
+                               GET /things?bad -> 200: the body does not match the declared \
+                               schema")]
+    async fn a_strict_client_panics_at_the_send_that_does_not_conform() {
+        let client = client();
+        client.get("/things").send().await;
+        client.get("/things?bad").send().await;
+        client.get("/nowhere").send().await;
+    }
+
+    /// A conforming response passes, through a view and a stream read to its
+    /// end too, and is still recorded for the client's own assertions.
+    #[tokio::test]
+    async fn a_strict_client_passes_and_records_every_conforming_response() {
+        let client = client();
+        client.get("/things").send().await.assert_status(200);
+        client.view().get("/things").send().await;
+        client.get("/things").send_streaming().await.finish().await;
+
+        client.assert_conformance();
+        client.assert_declared_responses_covered();
+    }
+
+    /// A stream's status is checked as its head arrives, before any of its
+    /// body is read.
+    #[tokio::test]
+    #[should_panic(expected = "1 response did not conform to the description:\n  \
+                               GET /nowhere -> 200: no declared path matches this request")]
+    async fn a_strict_stream_is_checked_as_its_head_arrives() {
+        let _ = client().get("/nowhere").send_streaming().await;
+    }
+
+    /// A stream dropped before its body ends is held to its head alone, as
+    /// `assert_conformance` holds it, since its octets are not all known.
+    #[tokio::test]
+    async fn a_strict_stream_dropped_before_its_end_is_held_to_its_head() {
+        let client = client();
+        drop(client.get("/things?bad").send_streaming().await);
+
+        client.assert_conformance();
+    }
+
+    /// A stream's body is checked once the stream reads it to its end.
+    #[tokio::test]
+    #[should_panic(expected = "1 response did not conform to the description:\n  \
+                               GET /things?bad -> 200: the body does not match the declared \
+                               schema")]
+    async fn a_strict_stream_is_checked_once_its_body_ends() {
+        let client = client();
+        let stream = client.get("/things?bad").send_streaming().await;
+        stream.finish().await;
+    }
+}
+
 /// How a `TestStream` reads a body that arrives in frames: what each read
 /// returns, and when the body is filed for `assert_conformance`.
 mod streaming {
@@ -1792,6 +2560,7 @@ mod streaming {
             record: 0,
             coverage: None,
             problem_base: Some("https://errors.example.com/".into()),
+            strict: None,
         }
     }
 
@@ -2152,6 +2921,7 @@ mod connected {
         let peer = address("192.0.2.7:80");
         fails_here!(let _ = TestClient::connect(&running).with_peer(peer));
         fails_here!(let _ = TestClient::connect(&running).get("/").peer(peer));
+        fails_here!(let _ = TestClient::connect(&running).view().peer(peer));
         fails_here!(let _ = TestClient::connect(&running).with_request_body_idle_timeout(None));
     }
 
@@ -2193,5 +2963,316 @@ mod connected {
             .spawn();
         let _ = std::fs::remove_dir_all(&directory);
         let _ = TestClient::connect(&running);
+    }
+}
+
+/// What `TestClient::assert_body_rejections` sends, read off the served
+/// description. `tests/client.rs` holds that each is answered as declared.
+mod body_rejections {
+    #[cfg(feature = "json")]
+    use bytes::Bytes;
+    use kynos_openapi::Document;
+    #[cfg(feature = "json")]
+    use kynos_openapi::{RefOr, Schema};
+    use serde_json::{Value, json};
+
+    use crate::{
+        Router,
+        extract::body::text::Text,
+        http::{Method as HttpMethod, StatusCode, Uri},
+        openapi::{Method, PathTemplate},
+        response::status::NoContent,
+        router::endpoint::builder::EndpointBuilder,
+        test::rejections::{Refusal, plan, sendable},
+    };
+
+    async fn text(_: Text) -> NoContent {
+        NoContent
+    }
+
+    #[cfg(feature = "json")]
+    async fn json_string(_: crate::extract::body::json::Json<String>) -> NoContent {
+        NoContent
+    }
+
+    #[cfg(feature = "json")]
+    async fn json_bool(_: crate::extract::body::json::Json<bool>) -> NoContent {
+        NoContent
+    }
+
+    async fn bodiless() -> NoContent {
+        NoContent
+    }
+
+    /// The description of `POST /items` answered by `handler`.
+    macro_rules! document {
+        ($handler:expr) => {
+            Router::<()>::new()
+                .mount(EndpointBuilder::new(
+                    Method::Post,
+                    PathTemplate::parse("/items").expect("a valid path"),
+                    $handler,
+                ))
+                .build(())
+                .expect("a describable router")
+                .openapi()
+                .clone()
+        };
+    }
+
+    /// The plan for `POST /items`.
+    fn planned(document: &Document, violating: Option<&Value>) -> Result<Vec<Refusal>, String> {
+        plan(
+            document,
+            &HttpMethod::POST,
+            &Uri::from_static("/items"),
+            violating,
+        )
+    }
+
+    /// The `requestBody` content of `POST /items`.
+    #[cfg(feature = "json")]
+    fn content(
+        document: &mut Document,
+    ) -> &mut kynos_openapi::Map<RefOr<kynos_openapi::MediaType>> {
+        let operation = document
+            .paths
+            .items
+            .get_mut("/items")
+            .and_then(|item| item.post.as_deref_mut())
+            .expect("the operation is described");
+        match operation.request_body.as_mut() {
+            Some(RefOr::Item(body)) => &mut body.content,
+            _ => panic!("the request body is inline"),
+        }
+    }
+
+    /// A JSON body is sent every refusal, in the documented order, the 422
+    /// as the first candidate the schema refuses.
+    #[cfg(feature = "json")]
+    #[test]
+    fn a_json_body_is_sent_every_refusal_in_order() {
+        let json = "application/json".to_owned();
+        let mut expected = vec![
+            Refusal::UnsupportedMediaType {
+                media_type: "application/x-kynos-undeclared".to_owned(),
+                coded: false,
+            },
+            Refusal::Malformed {
+                media_type: json.clone(),
+            },
+            Refusal::TooLarge {
+                media_type: json.clone(),
+            },
+        ];
+        #[cfg(feature = "server")]
+        expected.push(Refusal::Stalled {
+            media_type: json.clone(),
+        });
+        expected.push(Refusal::Violating {
+            media_type: json,
+            body: Bytes::from_static(b"true"),
+        });
+
+        assert_eq!(planned(&document!(json_string), None), Ok(expected));
+    }
+
+    /// The 422's candidate is the first the schema refuses, so a boolean
+    /// body is sent a string.
+    #[cfg(feature = "json")]
+    #[test]
+    fn the_422_is_the_first_candidate_the_schema_refuses() {
+        let refusals = planned(&document!(json_bool), None).expect("a plan");
+
+        assert_eq!(
+            refusals.last(),
+            Some(&Refusal::Violating {
+                media_type: "application/json".to_owned(),
+                body: Bytes::from_static(b"\"kynos\""),
+            })
+        );
+    }
+
+    /// A named body replaces the candidate; a schema every candidate
+    /// satisfies needs one.
+    #[cfg(feature = "json")]
+    #[test]
+    fn a_schema_accepting_every_candidate_needs_a_named_body() {
+        let mut document = document!(json_string);
+        if let Some(RefOr::Item(media_type)) = content(&mut document).get_mut("application/json") {
+            media_type.schema = Some(Schema::any());
+        }
+
+        let refused = planned(&document, None).expect_err("no candidate violates");
+        assert!(
+            refused.contains("name one with `assert_body_rejections_violating`"),
+            "{refused}"
+        );
+
+        let named = planned(&document, Some(&json!({ "named": 1 }))).expect("a plan");
+        assert_eq!(
+            named.last(),
+            Some(&Refusal::Violating {
+                media_type: "application/json".to_owned(),
+                body: Bytes::from_static(br#"{"named":1}"#),
+            })
+        );
+    }
+
+    /// Where `*/*` covers every media type, the 415 is a declared one under
+    /// a content coding nothing decodes.
+    #[cfg(feature = "json")]
+    #[test]
+    fn a_body_every_media_type_covers_is_sent_an_undeclared_coding() {
+        let mut document = document!(json_string);
+        let content = content(&mut document);
+        let entry = content["application/json"].clone();
+        content.insert("*/*".to_owned(), entry);
+
+        let refusals = planned(&document, None).expect("a plan");
+        assert_eq!(
+            refusals.first(),
+            Some(&Refusal::UnsupportedMediaType {
+                media_type: "application/json".to_owned(),
+                coded: true,
+            })
+        );
+    }
+
+    /// A body in no JSON type is sent no malformed or schema-violating body,
+    /// whatever it declares, and a named one is refused.
+    #[test]
+    fn a_body_that_is_not_json_is_sent_only_what_holds_for_every_format() {
+        let document = document!(text);
+        let statuses: Vec<_> = planned(&document, None)
+            .expect("a plan")
+            .iter()
+            .map(Refusal::status)
+            .collect();
+
+        assert_eq!(
+            statuses,
+            [
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                #[cfg(feature = "server")]
+                StatusCode::REQUEST_TIMEOUT,
+            ]
+        );
+        let refused = planned(&document, Some(&json!(1))).expect_err("no JSON is read");
+        assert!(refused.contains("reads no JSON body"), "{refused}");
+    }
+
+    /// A `requestBody` referencing `#/components/requestBodies` is planned
+    /// as the component it names, as though it were inline.
+    #[cfg(feature = "json")]
+    #[test]
+    fn a_referenced_request_body_is_read_as_its_component() {
+        let inline = document!(json_string);
+        let mut document = inline.clone();
+        let operation = document
+            .paths
+            .items
+            .get_mut("/items")
+            .and_then(|item| item.post.as_deref_mut())
+            .expect("the operation is described");
+        let body = operation
+            .request_body
+            .replace(RefOr::Ref(kynos_openapi::Ref::request_body("Item")))
+            .expect("the operation reads a body");
+        document
+            .components
+            .request_bodies
+            .insert("Item".to_owned(), body);
+
+        assert_eq!(planned(&document, None), planned(&inline, None));
+    }
+
+    /// A named 422 body for an operation declaring no 422 is refused, since
+    /// it would not be sent.
+    #[cfg(feature = "json")]
+    #[test]
+    fn a_named_body_for_an_operation_declaring_no_422_is_refused() {
+        let mut document = document!(json_string);
+        document
+            .paths
+            .items
+            .get_mut("/items")
+            .and_then(|item| item.post.as_deref_mut())
+            .expect("the operation is described")
+            .responses
+            .responses
+            .shift_remove("422")
+            .expect("a JSON body declares its 422");
+
+        let refused = planned(&document, Some(&json!(1))).expect_err("no 422 is declared");
+        assert_eq!(
+            refused,
+            "a 422 body was named, but `POST /items` declares no 422"
+        );
+    }
+
+    /// A refusal whose answer is the declared problem but breaks the
+    /// declared schema fails, on a client that is not strict.
+    #[tokio::test]
+    #[should_panic(expected = "1 response did not conform to the description:\n  \
+                               POST /items -> 415: the body does not match the declared schema")]
+    async fn a_refusal_breaking_its_declared_schema_fails_on_a_lax_client() {
+        let document: Document = serde_json::from_value(json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Test", "version": "1" },
+            "paths": { "/items": { "post": {
+                "requestBody": { "content": { "application/json": {
+                    "schema": { "type": "string" }
+                } } },
+                "responses": { "415": {
+                    "description": "",
+                    "content": { "application/problem+json": { "schema": {
+                        "type": "object",
+                        "required": ["code"]
+                    } } }
+                } }
+            } } }
+        }))
+        .expect("a description");
+        let service = crate::router::service::Service::<()>::new(document, |_| async {
+            let mut response = crate::http::Response::new(crate::http::body::Body::from_bytes(
+                bytes::Bytes::from_static(br#"{"title":"Unsupported","status":415}"#),
+            ));
+            *response.status_mut() = StatusCode::UNSUPPORTED_MEDIA_TYPE;
+            response.headers_mut().insert(
+                crate::http::header::CONTENT_TYPE,
+                crate::http::HeaderValue::from_static("application/problem+json"),
+            );
+            response
+        });
+        let client = crate::test::TestClient::new(service);
+
+        client
+            .assert_body_rejections(|| client.post("/items"))
+            .await;
+    }
+
+    /// An operation reading no body has nothing to send.
+    #[test]
+    fn an_operation_reading_no_body_is_refused() {
+        let refused = planned(&document!(bodiless), None).expect_err("no body");
+
+        assert_eq!(refused, "`POST /items` declares no `requestBody`");
+    }
+
+    /// A range is sent a type within it, and a multipart type a boundary.
+    #[test]
+    fn a_media_type_is_one_a_request_can_carry() {
+        assert_eq!(sendable("*/*"), "application/octet-stream");
+        assert_eq!(sendable("video/*"), "video/x-kynos");
+        assert_eq!(
+            sendable("text/plain; charset=utf-8"),
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(
+            sendable("multipart/form-data"),
+            "multipart/form-data; boundary=kynos"
+        );
     }
 }

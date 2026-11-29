@@ -11,6 +11,11 @@ mod body;
 mod conformance;
 #[cfg(feature = "cookie")]
 pub mod cookie;
+pub mod document;
+#[cfg(feature = "multipart")]
+pub mod multipart;
+mod rejections;
+pub mod view;
 
 #[cfg(test)]
 mod tests;
@@ -23,11 +28,13 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use http_body_util::BodyExt;
 use kynos_openapi::{
-    Document, Method, OperationAt,
+    Document, Method, OperationAt, StatusPattern,
     model::body::mime_names::APPLICATION_PROBLEM_JSON as PROBLEM_JSON,
 };
 use serde_json::{Map, Value};
 
+#[cfg(all(feature = "server", feature = "http1"))]
+use crate::server::connection::test_client::Stalled;
 use crate::{
     extract::connection::Connection,
     http::{
@@ -76,6 +83,8 @@ pub struct TestClient<C> {
     cookies: Vec<(String, String)>,
     /// What a problem type with no scheme is joined to, for every response.
     problem_base: Option<Arc<str>>,
+    /// Whether each response is checked for conformance as it arrives.
+    strict: bool,
     /// What [`Transport::Direct`] holds a request body to between frames.
     #[cfg(feature = "server")]
     request_body_idle_timeout: IdleTimeout,
@@ -118,9 +127,48 @@ impl<C> TestClient<C> {
             headers: HeaderMap::new(),
             cookies: Vec::new(),
             problem_base: None,
+            strict: false,
             #[cfg(feature = "server")]
             request_body_idle_timeout: IdleTimeout::Default,
         }
+    }
+
+    /// Checks each response for conformance as it arrives, as
+    /// [`assert_conformance`](Self::assert_conformance) checks every one, and
+    /// panics at the request that received it, naming the exchange, so no
+    /// test needs to remember the assertion and a failure points at the
+    /// request that caused it.
+    ///
+    /// [`send`](TestRequest::send) checks the whole response.
+    /// [`send_streaming`](TestRequest::send_streaming) checks its status and
+    /// fields as the head arrives, and its body once the stream reads it to
+    /// its end; a stream dropped before then has its body checked by
+    /// nothing, as `assert_conformance` would not check it either. Every
+    /// exchange is still recorded, so the client's and a shared
+    /// [`Coverage`]'s own assertions read it as before.
+    ///
+    /// Until this is called, a client only records, so a test can inspect a
+    /// response the description does not declare.
+    ///
+    /// ```
+    /// # async fn run(service: kynos::router::service::Service<()>) {
+    /// use kynos::test::TestClient;
+    ///
+    /// let client = TestClient::new(service).strict();
+    /// // Panics here if the response is not one the description declares.
+    /// client.get("/health").send().await;
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn strict(mut self) -> Self {
+        self.strict = true;
+        self
+    }
+
+    /// The description a strict client checks each response against, or
+    /// `None` for one that only records.
+    fn checked_against(&self) -> Option<&Document> {
+        self.strict.then(|| self.openapi())
     }
 
     /// Holds every request body to `timeout` between frames, as a server
@@ -184,6 +232,26 @@ impl<C> TestClient<C> {
             IdleTimeout::Default if stalled => Some(STALLED_BODY_IDLE_TIMEOUT),
             IdleTimeout::Default => Some(crate::server::Server::DEFAULT_REQUEST_BODY_IDLE_TIMEOUT),
         }
+    }
+
+    /// The description the answering service serves, which this client's
+    /// own assertions read: the document to give a [`Coverage`] assertion
+    /// without building the router a second time.
+    ///
+    /// ```
+    /// use kynos::{Router, test::{Coverage, TestClient}};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let coverage = Coverage::new();
+    /// let client = TestClient::new(Router::<()>::new().build(())?).with_coverage(&coverage);
+    /// // ... exercise the client, then:
+    /// coverage.assert_declared_responses_covered(client.openapi());
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn openapi(&self) -> &Document {
+        self.service().openapi()
     }
 
     /// The service that answers, whose description assertions read.
@@ -464,16 +532,68 @@ impl<C> TestClient<C> {
     }
 
     fn request(&self, method: HttpMethod, path: &str) -> TestRequest<'_, C> {
+        self.begin(method, path.to_owned(), self.headers.clone(), self.peer)
+    }
+
+    /// Begins a request to `target`, starting from `headers` and `peer`.
+    fn begin(
+        &self,
+        method: HttpMethod,
+        target: String,
+        headers: HeaderMap,
+        peer: Option<std::net::SocketAddr>,
+    ) -> TestRequest<'_, C> {
         TestRequest {
             client: self,
             method,
-            path: path.to_owned(),
-            headers: self.headers.clone(),
+            path: target,
+            headers,
             body: RequestBody::Whole(Bytes::new()),
             content_length: None,
-            peer: self.peer,
+            peer,
             cookies: Vec::new(),
         }
+    }
+
+    /// Begins a [`ClientView`](view::ClientView) of this client: requests
+    /// sent through it reach this client's transport and records, under the
+    /// defaults the view adds to this client's own.
+    ///
+    /// For what a client cannot be given as it is built: a credential a
+    /// login request through it mints, or two users' credentials
+    /// interleaved in one test.
+    ///
+    /// ```
+    /// # async fn run(client: kynos::test::TestClient<()>) {
+    /// let token = client.post("/login").send().await.text().to_owned();
+    /// let user = client.view().bearer(&token);
+    /// user.get("/me").send().await.assert_status(200);
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn view(&self) -> view::ClientView<'_, C> {
+        view::ClientView::of(self)
+    }
+
+    /// Begins a [`ClientView`](view::ClientView) of this client mounted at
+    /// `prefix`, as [`view().at(prefix)`](view::ClientView::at) does, so a
+    /// suite names its API's mount prefix once.
+    ///
+    /// ```
+    /// # async fn run(client: kynos::test::TestClient<()>) {
+    /// let api = client.at("/api/v1");
+    /// // Requests `/api/v1/reports`.
+    /// api.get("/reports").send().await;
+    /// # }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics as [`ClientView::at`](view::ClientView::at) does.
+    #[must_use]
+    #[track_caller]
+    pub fn at(&self, prefix: &str) -> view::ClientView<'_, C> {
+        self.view().at(prefix)
     }
 
     /// Records one exchange as its head arrived, into the shared coverage
@@ -533,7 +653,7 @@ impl<C> TestClient<C> {
     /// Panics listing every response that did not conform.
     #[track_caller]
     pub fn assert_conformance(&self) {
-        assert_conforms(self.service().openapi(), self.recorded().iter());
+        assert_conforms(self.openapi(), self.recorded().iter());
     }
 
     /// Asserts that every declared response was exercised at least once.
@@ -549,12 +669,101 @@ impl<C> TestClient<C> {
     pub fn assert_declared_responses_covered(&self) {
         let recorded = self.recorded();
         assert_covered(
-            self.service().openapi(),
+            self.openapi(),
             |_| true,
             recorded
                 .iter()
                 .map(|record| (&record.method, &record.uri, record.status)),
+            &[],
         );
+    }
+
+    /// Sends one request for each body refusal the operation `template`
+    /// targets declares, each begun by `template`, and asserts each is
+    /// answered with that refusal as a problem the description declares.
+    ///
+    /// The operation is the one the description serves for the template's
+    /// method and target, and its `requestBody` decides each body; the
+    /// template's own fields, a credential among them, reach every request,
+    /// and its body is replaced. Of the five refusals an operation reading a
+    /// body declares, each one this operation declares is sent, in this
+    /// order:
+    ///
+    /// | Status | Request |
+    /// | --- | --- |
+    /// | 415 | a media type no `requestBody` key covers, or, where `*/*` covers every one, a declared one under a content coding nothing decodes |
+    /// | 400 | malformed JSON |
+    /// | 413 | a body declaring no length and never ending, so the operation's own limit, whatever covers it, stops the read one octet past it |
+    /// | 408 | with the `server` feature, a `stalled_body`, held to the idle timeout every stalled body this client sends is |
+    /// | 422 | well-formed JSON the declared schema refuses, or the test's own body, by [`assert_body_rejections_violating`](Self::assert_body_rejections_violating) |
+    ///
+    /// The 400 and 422 are sent only where the `requestBody` declares JSON,
+    /// `application/json` or a `+json` type, the one format whose malformed
+    /// and schema-violating bodies hold for every operation; the others are
+    /// sent under the first JSON key, else the first key. The 422's body is
+    /// the first of `true`, `"kynos"`, `0`, `[]`, `{}` and `null` the
+    /// declared schema refuses.
+    ///
+    /// Each response is asserted as
+    /// [`assert_problem`](TestResponse::assert_problem) asserts one, with the
+    /// declared response's schema in place of a type URI: the status, an
+    /// `application/problem+json` body whose `status` member agrees, and
+    /// conformance to the description, whether or not the client is
+    /// [`strict`](Self::strict). Every exchange is recorded as
+    /// [`send`](TestRequest::send) records one, so the five count toward
+    /// [`assert_declared_responses_covered`](Self::assert_declared_responses_covered)
+    /// and a shared [`Coverage`].
+    ///
+    /// ```
+    /// # async fn run(client: kynos::test::TestClient<()>, token: &str) {
+    /// client
+    ///     .assert_body_rejections(|| client.post("/api/v1/reports").bearer(token))
+    ///     .await;
+    /// # }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// When `template` begins a request on another client, or another
+    /// request on a later call; when no operation is declared for its method
+    /// and target, the one declared reads no `requestBody`, or it declares
+    /// none of the refusals that can be sent it; when a 422 is declared for a
+    /// JSON body whose schema every candidate satisfies, which
+    /// [`assert_body_rejections_violating`](Self::assert_body_rejections_violating)
+    /// sends a body of the test's own for; and when a response is not the
+    /// refusal it was sent for, as above.
+    pub async fn assert_body_rejections<'c>(&'c self, template: impl Fn() -> TestRequest<'c, C>) {
+        rejections::assert(self, template, None).await;
+    }
+
+    /// [`assert_body_rejections`](Self::assert_body_rejections), sending
+    /// `body`, as JSON, for the 422 in place of the candidate chosen from the
+    /// declared schema: for a schema every candidate satisfies, or a refusal
+    /// the schema does not state, such as one the handler makes.
+    ///
+    /// ```
+    /// # async fn run(client: kynos::test::TestClient<()>) {
+    /// client
+    ///     .assert_body_rejections_violating(
+    ///         || client.post("/notes"),
+    ///         &serde_json::json!({ "body": 7 }),
+    ///     )
+    ///     .await;
+    /// # }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// As [`assert_body_rejections`](Self::assert_body_rejections) does, and
+    /// when `body` cannot be serialized to JSON, or the operation declares no
+    /// 422 or reads no JSON body, so it would not be sent.
+    pub async fn assert_body_rejections_violating<'c, T: serde::Serialize>(
+        &'c self,
+        template: impl Fn() -> TestRequest<'c, C>,
+        body: &T,
+    ) {
+        let body = serde_json::to_value(body).expect("a serializable request body");
+        rejections::assert(self, template, Some(body)).await;
     }
 }
 
@@ -610,6 +819,8 @@ impl<C: 'static> TestClient<C> {
         Self::over(Transport::Served {
             server: Box::new(server),
             exchange: crate::server::Server::exchange,
+            #[cfg(feature = "http1")]
+            stall: crate::server::Server::stall,
         })
     }
 
@@ -708,6 +919,9 @@ enum Transport<C> {
         /// `Server::exchange`, taken where `C: 'static` is known so sending
         /// needs no such bound.
         exchange: fn(&crate::server::Server<C>, Request, Connection) -> Exchanged,
+        /// `Server::stall`, taken for the same reason.
+        #[cfg(feature = "http1")]
+        stall: fn(&crate::server::Server<C>, Bytes, Connection) -> Stalled,
     },
     /// Over one fresh TCP connection each, to a spawned server's listener.
     #[cfg(feature = "server")]
@@ -768,15 +982,29 @@ impl<C> Transport<C> {
                 Ok(with_content_length(&method, response))
             }
             #[cfg(feature = "server")]
-            Self::Served { server, exchange } => {
-                exchange(server, request, connection_from(peer)).await
-            }
+            Self::Served {
+                server, exchange, ..
+            } => exchange(server, request, connection_from(peer)).await,
             // The peer is the socket's own; `with_peer` and `peer` refuse
             // to set one.
             #[cfg(feature = "server")]
             Self::Connected { address, .. } => {
                 crate::server::connection::test_client::exchange_at(*address, request).await
             }
+        }
+    }
+
+    /// Writes `head` on a fresh connection from `peer`, and resolves once the
+    /// server closes it, or `None` for [`Self::Direct`], which has no
+    /// connection to write on.
+    #[cfg(all(feature = "server", feature = "http1"))]
+    fn stall(&self, head: Bytes, peer: Option<std::net::SocketAddr>) -> Option<Stalled> {
+        match self {
+            Self::Direct(_) => None,
+            Self::Served { server, stall, .. } => Some(stall(server, head, connection_from(peer))),
+            Self::Connected { address, .. } => Some(Box::pin(
+                crate::server::connection::test_client::stall_at(*address, head),
+            )),
         }
     }
 }
@@ -973,6 +1201,14 @@ impl Coverage {
     /// [`TestClient::assert_declared_responses_covered`], a `HEAD` answered by
     /// a path's `get` does not count toward that operation.
     ///
+    /// A 403 no test can provoke, from a scheme whose credential grants
+    /// nothing beyond itself, is not declared once the scheme says so with
+    /// [`FORBIDS`](crate::security::SecurityScheme::FORBIDS)
+    /// (`#[security(forbids = false)]`), so it needs no exchange here. One
+    /// that is declared and still unreachable, such as the 500 only a
+    /// recovered panic answers with, is named in an [`Exemptions`] given to
+    /// [`assert_declared_responses_covered_except`](Self::assert_declared_responses_covered_except).
+    ///
     /// # Panics
     ///
     /// Panics listing every declared response that was never seen.
@@ -1065,6 +1301,67 @@ impl Coverage {
         );
     }
 
+    /// Asserts that every response `document` declares was exercised by at
+    /// least one client recording here, except the ones `exempt` names, as
+    /// [`assert_declared_responses_covered`](Self::assert_declared_responses_covered)
+    /// does for all of them.
+    ///
+    /// For a response no test can honestly produce, such as the 500 only a
+    /// recovered panic answers with. Each exemption is checked too, so none
+    /// outlives its reason: one naming a response `document` does not
+    /// declare, or one a client exercised after all, fails the assertion.
+    ///
+    /// ```
+    /// use kynos::test::{Coverage, Exemptions, TestClient};
+    ///
+    /// fn assert_suite_covered<C>(coverage: &Coverage, client: &TestClient<C>) {
+    ///     coverage.assert_declared_responses_covered_except(
+    ///         client.openapi(),
+    ///         &Exemptions::new().except("GET", "/health", 500, "only a panic answers 500"),
+    ///     );
+    /// }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics listing every declared response that was neither seen nor
+    /// exempted, every exemption naming a response `document` does not
+    /// declare, and every exemption of a response that was seen.
+    #[track_caller]
+    pub fn assert_declared_responses_covered_except(
+        &self,
+        document: &Document,
+        exempt: &Exemptions,
+    ) {
+        let exchanges = self.exchanges();
+        assert_covered(
+            document,
+            |_| true,
+            exchanges.iter().map(Exchange::matched),
+            &exempt.entries,
+        );
+    }
+
+    /// Asserts that every response the document given to
+    /// [`for_document`](Self::for_document) declares was exercised by at
+    /// least one client recording here, except the ones `exempt` names, as
+    /// [`assert_declared_responses_covered_except`](Self::assert_declared_responses_covered_except)
+    /// does for an explicit document.
+    ///
+    /// # Panics
+    ///
+    /// Panics when this record was not built
+    /// [`for_document`](Self::for_document), and otherwise as
+    /// [`assert_declared_responses_covered_except`](Self::assert_declared_responses_covered_except)
+    /// does.
+    #[track_caller]
+    pub fn assert_covered_except(&self, exempt: &Exemptions) {
+        self.assert_declared_responses_covered_except(
+            self.bound("assert_declared_responses_covered_except"),
+            exempt,
+        );
+    }
+
     /// The document this record was built for, or a panic naming `explicit`,
     /// the assertion that takes one instead.
     #[track_caller]
@@ -1084,7 +1381,7 @@ impl Coverage {
     #[track_caller]
     fn assert_against(&self, document: &Document, keep: impl Fn(&OperationAt<'_>) -> bool) {
         let exchanges = self.exchanges();
-        assert_covered(document, keep, exchanges.iter().map(Exchange::matched));
+        assert_covered(document, keep, exchanges.iter().map(Exchange::matched), &[]);
     }
 
     /// Reads back what has been recorded so far.
@@ -1093,6 +1390,111 @@ impl Coverage {
         self.exchanges
             .lock()
             .expect("a coverage record whose recorder panicked cannot be asserted on")
+    }
+}
+
+/// Declared responses a coverage assertion leaves out, each with the reason
+/// no test produces it, for
+/// [`Coverage::assert_declared_responses_covered_except`] and
+/// [`Coverage::assert_covered_except`].
+///
+/// Each entry names one response as the description declares it: the
+/// operation's method, its path template exactly as it appears under
+/// `paths`, such as `/users/{id}` rather than a request target, and the
+/// response's key. The assertion refuses an entry that names no declared
+/// response, and one whose response a test exercised after all, so the list
+/// cannot outlive what it records.
+///
+/// ```
+/// use kynos::{http::StatusCode, openapi::StatusPattern, test::Exemptions};
+///
+/// let exempt = Exemptions::new()
+///     .except("GET", "/health", 500, "only a recovered panic answers 500")
+///     .except("GET", "/ready", StatusCode::SERVICE_UNAVAILABLE, "the store never fails in a test")
+///     .except("POST", "/users", StatusPattern::ServerError, "nothing upstream fails in a test")
+///     .except("DELETE", "/users/{id}", "default", "a catch-all no handler returns");
+/// # let _ = exempt;
+/// ```
+#[derive(Clone, Debug, Default)]
+pub struct Exemptions {
+    entries: Vec<Exemption>,
+}
+
+impl Exemptions {
+    /// A list exempting nothing.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Exempts the response `status` that `method` at `path` declares,
+    /// because of `reason`.
+    ///
+    /// `path` is the template as the description declares it, and `status`
+    /// the response's key: a [`StatusCode`] or its number for an exact key,
+    /// a [`StatusPattern`] for a range, or the key's text, which is how
+    /// `default` is written. `reason` is shown beside the exemption
+    /// wherever an assertion reports it.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `method` or `status` names no method or response key, as
+    /// [`IntoMethod`] and [`IntoResponseKey`] say, when `reason` is blank,
+    /// and when the same response is exempted twice.
+    #[must_use]
+    #[track_caller]
+    pub fn except(
+        mut self,
+        method: impl IntoMethod,
+        path: &str,
+        status: impl IntoResponseKey,
+        reason: &str,
+    ) -> Self {
+        let method = method.into_method();
+        let key = status.into_response_key();
+        assert!(
+            !reason.trim().is_empty(),
+            "the exemption of `{method} {path} -> {key}` gives no reason; say why no test \
+             produces it"
+        );
+        assert!(
+            !self
+                .entries
+                .iter()
+                .any(|entry| entry.method == method && entry.template == path && entry.key == key),
+            "`{method} {path} -> {key}` is exempted twice"
+        );
+        self.entries.push(Exemption {
+            method,
+            template: path.to_owned(),
+            key,
+            reason: reason.to_owned(),
+        });
+        self
+    }
+}
+
+/// One response an [`Exemptions`] leaves out.
+#[derive(Clone, Debug)]
+struct Exemption {
+    method: HttpMethod,
+    template: String,
+    key: String,
+    reason: String,
+}
+
+impl Exemption {
+    /// Whether this names the response `key` of `method` at `template`.
+    fn names(&self, template: &str, method: Method, key: &str) -> bool {
+        self.template == template && self.method.as_str() == method.as_wire_str() && self.key == key
+    }
+
+    /// The exemption as a failure lists it.
+    fn line(&self) -> String {
+        format!(
+            "  {} {} -> {} ({})",
+            self.method, self.template, self.key, self.reason
+        )
     }
 }
 
@@ -1166,6 +1568,21 @@ fn assert_conforms<'r>(document: &Document, received: impl Iterator<Item = &'r O
     );
 }
 
+/// Asserts that the exchange filed at `at` in `observed` conforms to
+/// `document`, where a [`strict`](TestClient::strict) client names one.
+///
+/// The record is copied out first, so the panic leaves the lock unpoisoned.
+fn check_strictly(document: Option<&Document>, observed: &Mutex<Vec<Observed>>, at: usize) {
+    let Some(document) = document else {
+        return;
+    };
+    let record = observed
+        .lock()
+        .expect("a test client whose recorder panicked cannot be asserted on")[at]
+        .clone();
+    assert_conforms(document, std::iter::once(&record));
+}
+
 /// Each operation under `document`'s `paths` that a request can name, with
 /// its template and method: the operations a response is matched to, and
 /// the only ones coverage asks of.
@@ -1178,12 +1595,14 @@ fn routed(document: &Document) -> impl Iterator<Item = (&str, Method, OperationA
 }
 
 /// Asserts that every response the operations of `document` that `keep`
-/// selects declare is among `received`.
+/// selects declare is among `received` or `exempt`, and that each of `exempt`
+/// names a declared response none of `received` is.
 #[track_caller]
 fn assert_covered<'r>(
     document: &Document,
     keep: impl Fn(&OperationAt<'_>) -> bool,
     received: impl Iterator<Item = (&'r HttpMethod, &'r Uri, StatusCode)>,
+    exempt: &[Exemption],
 ) {
     let exercised: BTreeSet<(&str, Method, String)> = received
         .filter_map(|(method, uri, status)| {
@@ -1196,20 +1615,101 @@ fn assert_covered<'r>(
         .collect();
 
     let mut missing = Vec::new();
+    let mut declared = vec![false; exempt.len()];
+    let mut seen = Vec::new();
     for (template, method, at) in routed(document).filter(|(_, _, at)| keep(at)) {
         for key in declared_keys(&at.operation.responses) {
-            if !exercised.contains(&(template, method, key.clone())) {
-                missing.push(format!("  {} {template} -> {key}", method.as_wire_str()));
+            let exercised = exercised.contains(&(template, method, key.clone()));
+            match exempt
+                .iter()
+                .position(|entry| entry.names(template, method, &key))
+            {
+                Some(index) => {
+                    declared[index] = true;
+                    if exercised {
+                        seen.push(exempt[index].line());
+                    }
+                }
+                None if !exercised => {
+                    missing.push(format!("  {} {template} -> {key}", method.as_wire_str()));
+                }
+                None => {}
             }
         }
     }
+    let stale: Vec<String> = exempt
+        .iter()
+        .zip(declared)
+        .filter(|(_, declared)| !declared)
+        .map(|(entry, _)| format!("{}: {}", entry.line(), undeclared(document, entry)))
+        .collect();
 
-    assert!(
-        missing.is_empty(),
-        "{} declared but never exercised:\n{}",
-        responses(missing.len()),
-        missing.join("\n")
-    );
+    let mut failures = Vec::new();
+    if !missing.is_empty() {
+        failures.push(format!(
+            "{} declared but never exercised:\n{}",
+            responses(missing.len()),
+            missing.join("\n")
+        ));
+    }
+    if !stale.is_empty() {
+        failures.push(format!(
+            "{} no declared response:\n{}",
+            exemptions_naming(stale.len()),
+            stale.join("\n")
+        ));
+    }
+    if !seen.is_empty() {
+        failures.push(format!(
+            "{} a response a test exercised, which needs no exemption:\n{}",
+            exemptions_naming(seen.len()),
+            seen.join("\n")
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Why `entry` names no response `document` declares.
+fn undeclared(document: &Document, entry: &Exemption) -> String {
+    let Some(item) = document.paths.items.get(&entry.template) else {
+        let target = entry.template.parse::<Uri>().ok();
+        return match target
+            .as_ref()
+            .and_then(|uri| matched_template(document, uri))
+        {
+            Some(template) => format!(
+                "`{}` is a request target; name the template it matches, `{template}`",
+                entry.template
+            ),
+            None => format!("no path `{}` is declared", entry.template),
+        };
+    };
+    let Some(operation) =
+        Method::from_wire_str(entry.method.as_str()).and_then(|method| item.operation(method))
+    else {
+        return format!(
+            "`{}` declares no `{}` operation",
+            entry.template, entry.method
+        );
+    };
+    let keys: Vec<String> = declared_keys(&operation.responses)
+        .iter()
+        .map(|key| format!("`{key}`"))
+        .collect();
+    format!(
+        "the operation declares no `{}` response, only {}",
+        entry.key,
+        keys.join(", ")
+    )
+}
+
+/// `count` exemptions, and the verb agreeing with them.
+fn exemptions_naming(count: usize) -> String {
+    if count == 1 {
+        "1 exemption names".to_owned()
+    } else {
+        format!("{count} exemptions name")
+    }
 }
 
 /// A request under construction.
@@ -1230,6 +1730,11 @@ pub struct TestRequest<'a, C> {
 
 impl<'a, C> TestRequest<'a, C> {
     /// Sets a header.
+    ///
+    /// A bearer token is [`bearer`](Self::bearer), a header every
+    /// request carries is [`TestClient::with_default_header`], and one every
+    /// request a view begins carries is
+    /// [`ClientView::header`](view::ClientView::header).
     ///
     /// # Panics
     ///
@@ -1522,6 +2027,27 @@ impl<'a, C> TestRequest<'a, C> {
         )
     }
 
+    /// Sets a `multipart/form-data` body, and the `Content-Type` naming the
+    /// delimiter it is framed by.
+    ///
+    /// `form` is a [`TestMultipart`](multipart::TestMultipart) assembled
+    /// part by part, or a value of a type deriving `MultipartForm`, written as
+    /// a [`MultipartForm`](crate::extract::body::multipart::MultipartForm)
+    /// response writes it. The delimiter is one no part contains, so a part's
+    /// octets are never mistaken for framing.
+    #[cfg(feature = "multipart")]
+    #[must_use]
+    pub fn multipart(
+        mut self,
+        form: impl crate::response::codec::multipart::IntoMultipart,
+    ) -> Self {
+        let (content_type, body) = crate::response::codec::multipart::encode(form.into_parts());
+        self.body = RequestBody::Whole(body);
+        self.headers
+            .insert(crate::http::header::CONTENT_TYPE, content_type);
+        self
+    }
+
     /// Sends the request.
     ///
     /// The response arrives with the `Content-Length` a connection would
@@ -1540,8 +2066,15 @@ impl<'a, C> TestRequest<'a, C> {
     /// when the response body fails part-way through, or, for a client built
     /// [`through_server`](TestClient::through_server) or
     /// [`connect`](TestClient::connect), when the connection is refused or
-    /// ends without a response.
+    /// ends without a response, and, on a [`strict`](TestClient::strict)
+    /// client, when the response does not conform to the description.
     pub async fn send(self) -> TestResponse {
+        self.send_filed().await.0
+    }
+
+    /// [`send`](Self::send), also returning where the client's record filed
+    /// the exchange.
+    async fn send_filed(self) -> (TestResponse, usize) {
         let Answered {
             client,
             method,
@@ -1562,15 +2095,17 @@ impl<'a, C> TestRequest<'a, C> {
             })
             .to_bytes();
 
-        client.record(&method, &path, uri, &parts, Some(bytes.clone()));
+        let (at, _) = client.record(&method, &path, uri, &parts, Some(bytes.clone()));
+        check_strictly(client.checked_against(), &client.observed, at);
 
-        TestResponse {
+        let response = TestResponse {
             method,
             path,
             response: Response::from_parts(parts, Body::from_bytes(bytes.clone())),
             body: bytes,
             problem_base: client.problem_base.clone(),
-        }
+        };
+        (response, at)
     }
 
     /// Sends the request, and returns as soon as the response head arrives,
@@ -1605,7 +2140,9 @@ impl<'a, C> TestRequest<'a, C> {
     ///
     /// # Panics
     ///
-    /// Panics as [`send`](Self::send) does before the head arrives.
+    /// Panics as [`send`](Self::send) does before the head arrives, and, on
+    /// a [`strict`](TestClient::strict) client, when the status or fields do
+    /// not conform.
     pub async fn send_streaming(self) -> TestStream<'a> {
         let Answered {
             client,
@@ -1617,6 +2154,8 @@ impl<'a, C> TestRequest<'a, C> {
 
         let (parts, body) = response.into_parts();
         let (record, shared) = client.record(&method, &path, uri, &parts, None);
+        let strict = client.checked_against();
+        check_strictly(strict, &client.observed, record);
 
         TestStream {
             method,
@@ -1629,6 +2168,7 @@ impl<'a, C> TestRequest<'a, C> {
             record,
             coverage: client.coverage.as_deref().zip(shared),
             problem_base: client.problem_base.clone(),
+            strict,
         }
     }
 
@@ -1779,6 +2319,149 @@ impl<'a, C> TestRequest<'a, C> {
                 )
             })
     }
+
+    /// Writes the request's head up to, and not including, the blank line
+    /// that ends it, then nothing more, and resolves once the server closes
+    /// the connection: a client that stalled mid-head.
+    ///
+    /// The head is the HTTP/1.1 request line and every field the request
+    /// carries, its cookies and the client's defaults included, each ended
+    /// by its CRLF. A server holds it to its
+    /// [`header_read_timeout`](crate::server::protocol::http1::Http1Config::header_read_timeout),
+    /// or to an earlier first-head deadline where HTTP/2's idle timeout is
+    /// shorter, and closes the connection without a response. With neither
+    /// set, nothing closes it and the future never resolves.
+    ///
+    /// The wait is on tokio's clock, from before the connection opened, so
+    /// [`TestClosed::after`] is never short of the server's deadline. A
+    /// client built [`through_server`](TestClient::through_server) resolves
+    /// at once in real time under
+    /// `#[tokio::test(start_paused = true)]`, at the deadline on the paused
+    /// clock; one built [`connect`](TestClient::connect) waits the
+    /// deadline out on the real clock, so give its server a short one.
+    ///
+    /// Nothing is recorded: with no response, there is nothing to conform
+    /// or to cover.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use kynos::{
+    ///     Router,
+    ///     server::{Server, protocol::http1::Http1Config},
+    ///     test::TestClient,
+    /// };
+    ///
+    /// #[tokio::main(flavor = "current_thread", start_paused = true)]
+    /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    ///     let timeout = Duration::from_secs(5);
+    ///     let server = Server::new(Router::<()>::new().build(())?)
+    ///         .http1(Http1Config::default().header_read_timeout(Some(timeout)));
+    ///     let client = TestClient::through_server(server);
+    ///     let closed = client
+    ///         .get("/health")
+    ///         .header("host", "example.test")
+    ///         .send_stalled_head()
+    ///         .await;
+    ///     assert!(closed.after() >= timeout);
+    ///     assert!(closed.received().is_empty());
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics on a client built with [`TestClient::new`], which has no
+    /// connection to write a head on; when the request was given a body,
+    /// which a head that never ends never reaches; when the path is not a
+    /// request target; and when the connection is refused or fails for any
+    /// reason other than the server closing it.
+    #[cfg(all(feature = "server", feature = "http1"))]
+    #[track_caller]
+    pub fn send_stalled_head(self) -> impl std::future::Future<Output = TestClosed> {
+        let exchange = format!("{} {}", self.method, self.path);
+        assert!(
+            matches!(&self.body, RequestBody::Whole(bytes) if bytes.is_empty()),
+            "{exchange}: a stalled head never ends, so the body set on it is never sent"
+        );
+        assert!(
+            self.path.parse::<Uri>().is_ok(),
+            "`{}` is not a request target",
+            self.path
+        );
+        let (client, peer) = (self.client, self.peer);
+        let Some(stalled) = client.transport.stall(self.stalled_head(), peer) else {
+            panic!(
+                "{exchange}: a client built with `TestClient::new` has no connection to stall a \
+                 head on; build it `through_server` or `connect`"
+            )
+        };
+        async move {
+            stalled.await.unwrap_or_else(|error| {
+                panic!("{exchange}: the connection failed before the server closed it: {error}")
+            })
+        }
+    }
+
+    /// The octets [`send_stalled_head`](Self::send_stalled_head) writes: the
+    /// request line and every field, each ended by its CRLF, and no blank
+    /// line after them.
+    #[cfg(all(feature = "server", feature = "http1"))]
+    fn stalled_head(mut self) -> Bytes {
+        if let Some(jar) = self.cookie_field() {
+            self.headers.insert(
+                crate::http::header::COOKIE,
+                HeaderValue::from_str(&jar).expect("a cookie a test wrote"),
+            );
+        }
+        let mut head = BytesMut::new();
+        head.extend_from_slice(format!("{} {} HTTP/1.1\r\n", self.method, self.path).as_bytes());
+        for (name, value) in &self.headers {
+            head.extend_from_slice(name.as_str().as_bytes());
+            head.extend_from_slice(b": ");
+            head.extend_from_slice(value.as_bytes());
+            head.extend_from_slice(b"\r\n");
+        }
+        head.freeze()
+    }
+}
+
+/// How a connection ended that
+/// [`TestRequest::send_stalled_head`] left waiting mid-head.
+#[cfg(all(feature = "server", feature = "http1"))]
+#[derive(Debug)]
+pub struct TestClosed {
+    pub(crate) after: std::time::Duration,
+    pub(crate) received: Bytes,
+    pub(crate) reset: bool,
+}
+
+#[cfg(all(feature = "server", feature = "http1"))]
+impl TestClosed {
+    /// How long after the connection opened the server closed it, on tokio's
+    /// clock: the server's deadline, or later by the time the close took.
+    #[must_use]
+    pub fn after(&self) -> std::time::Duration {
+        self.after
+    }
+
+    /// The octets the server wrote before it closed the connection: empty
+    /// where it closed at its header-read deadline, which answers nothing.
+    #[must_use]
+    pub fn received(&self) -> &[u8] {
+        &self.received
+    }
+
+    /// Whether the server ended the connection abortively, rather than with
+    /// an orderly close after reading the head: a TCP reset, or a write it
+    /// refused because it had already hung up. A server closing at its
+    /// header-read deadline has read the whole head, so it closes in order
+    /// and this is `false`; one that answers an oversized head and hangs up
+    /// with the rest of it unread makes it `true`.
+    #[must_use]
+    pub fn is_reset(&self) -> bool {
+        self.reset
+    }
 }
 
 /// A request answered as far as its head, with the client that sent it.
@@ -1824,6 +2507,9 @@ pub struct TestStream<'a> {
     /// The client's [`with_problem_base`](TestClient::with_problem_base),
     /// for the response [`finish`](Self::finish) returns.
     problem_base: Option<Arc<str>>,
+    /// The description the body is checked against once it ends, where the
+    /// client is [`strict`](TestClient::strict).
+    strict: Option<&'a Document>,
 }
 
 impl TestStream<'_> {
@@ -1848,7 +2534,8 @@ impl TestStream<'_> {
     ///
     /// # Panics
     ///
-    /// Panics when the body fails part-way.
+    /// Panics when the body fails part-way, and, from a
+    /// [`strict`](TestClient::strict) client, when it ends not conforming.
     pub async fn next_chunk(&mut self) -> Option<Bytes> {
         if self.read == self.received.len() && !self.pull().await {
             return None;
@@ -1868,7 +2555,9 @@ impl TestStream<'_> {
     ///
     /// # Panics
     ///
-    /// Panics when the body fails part-way, or a record is not UTF-8.
+    /// Panics when the body fails part-way, or a record is not UTF-8, and,
+    /// from a [`strict`](TestClient::strict) client, when the body ends not
+    /// conforming.
     pub async fn next_event(&mut self) -> Option<TestEvent> {
         let delimiter = EVENT_DELIMITER.as_bytes();
         loop {
@@ -1898,7 +2587,8 @@ impl TestStream<'_> {
     ///
     /// # Panics
     ///
-    /// Panics when the body fails part-way.
+    /// Panics when the body fails part-way, and, from a
+    /// [`strict`](TestClient::strict) client, when it ends not conforming.
     pub async fn finish(mut self) -> TestResponse {
         while self.pull().await {}
         let body = self.received.freeze();
@@ -1948,6 +2638,7 @@ impl TestStream<'_> {
             .lock()
             .expect("a test client whose recorder panicked cannot be written to")[self.record]
             .body = Some(body);
+        check_strictly(self.strict, self.observed, self.record);
         false
     }
 
@@ -2207,33 +2898,7 @@ impl TestResponse {
     /// differs; and when its `status` member disagrees with the status line.
     #[track_caller]
     pub fn assert_problem(&self, status: impl IntoStatus, type_uri: &str) -> &Self {
-        self.assert_status(status);
-
-        match self
-            .response
-            .headers()
-            .get(crate::http::header::CONTENT_TYPE)
-        {
-            Some(value) => {
-                assert!(
-                    crate::http::eq_ignore_ascii_case(
-                        crate::http::media::split_essence(value.as_bytes()).0,
-                        PROBLEM_JSON.as_bytes()
-                    ),
-                    "{}: expected `Content-Type: {PROBLEM_JSON}`, received `Content-Type: {}`\n{}",
-                    self.exchange(),
-                    value.as_bytes().escape_ascii(),
-                    self.rendered_body()
-                );
-            }
-            None => panic!(
-                "{}: expected `Content-Type: {PROBLEM_JSON}`, and the response carries none\n{}",
-                self.exchange(),
-                self.rendered_body()
-            ),
-        }
-
-        let problem = self.problem();
+        let problem = self.assert_problem_of(status);
         let type_uri = self.problem_type(type_uri);
         let type_uri = type_uri.as_ref();
         assert!(
@@ -2243,6 +2908,24 @@ impl TestResponse {
             problem.type_uri,
             self.rendered_body()
         );
+        self.assert_status_member(&problem);
+        self
+    }
+
+    /// [`assert_problem`](Self::assert_problem)'s checks before the type:
+    /// the status, the media type, and a body that is a problem document,
+    /// which it returns.
+    #[track_caller]
+    fn assert_problem_of(&self, status: impl IntoStatus) -> TestProblem {
+        self.assert_status(status);
+        self.assert_content_type(PROBLEM_JSON);
+        self.problem()
+    }
+
+    /// Asserts that `problem`'s `status` member, where it carries one, names
+    /// the status line, which RFC 9457 section 3.1.2 binds a generator to.
+    #[track_caller]
+    fn assert_status_member(&self, problem: &TestProblem) {
         if let Some(member) = problem.status {
             assert!(
                 member == self.status().as_u16(),
@@ -2252,7 +2935,123 @@ impl TestResponse {
                 self.rendered_body()
             );
         }
+    }
+
+    /// Asserts that this response is `status` as a problem document whose
+    /// `status` member, where it carries one, agrees: what
+    /// [`assert_problem`](Self::assert_problem) asserts but the type.
+    #[track_caller]
+    fn assert_untyped_problem(&self, status: StatusCode) {
+        let problem = self.assert_problem_of(status);
+        self.assert_status_member(&problem);
+    }
+
+    /// Asserts that this response is an RFC 9457 problem whose extension
+    /// member `name` is `expected`.
+    ///
+    /// Checks that `Content-Type` is `application/problem+json`, as
+    /// [`assert_problem`](Self::assert_problem) does, then compares the member
+    /// with `expected` as JSON, so `"quota_exceeded"` matches the string and
+    /// `3` the number. The status and the type are
+    /// [`assert_problem`](Self::assert_problem)'s, which this chains after.
+    ///
+    /// ```
+    /// # async fn run(client: kynos::test::TestClient<()>) {
+    /// client
+    ///     .post("/uploads")
+    ///     .send()
+    ///     .await
+    ///     .assert_problem(429, "https://errors.example.com/quota")
+    ///     .assert_problem_extension("code", "quota_exceeded");
+    /// # }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics when `name` is one of the five members RFC 9457 section 3.1
+    /// registers, which are not extensions; when `Content-Type` is absent or
+    /// another media type; when the body is not a problem document, as
+    /// [`problem`](Self::problem) reads one; when the document does not carry
+    /// `name`; and when it carries another value.
+    #[track_caller]
+    pub fn assert_problem_extension(&self, name: &str, expected: impl serde::Serialize) -> &Self {
+        assert!(
+            !REGISTERED_MEMBERS.contains(&name),
+            "{}: `{name}` is a member RFC 9457 registers, not an extension; \
+             assert it with `assert_problem` or read it from `problem()`",
+            self.exchange()
+        );
+        let expected = match serde_json::to_value(expected) {
+            Ok(expected) => expected,
+            Err(error) => panic!(
+                "{}: the expected `{name}` is not representable as JSON: {error}",
+                self.exchange()
+            ),
+        };
+        self.assert_content_type(PROBLEM_JSON);
+
+        let problem = self.problem();
+        match problem.extensions.get(name) {
+            Some(actual) => assert!(
+                *actual == expected,
+                "{}: expected the problem's `{name}` to be `{expected}`, received `{actual}`\n{}",
+                self.exchange(),
+                self.rendered_body()
+            ),
+            None => panic!(
+                "{}: expected the problem's `{name}` to be `{expected}`, and the document \
+                 carries no `{name}`\n{}",
+                self.exchange(),
+                self.rendered_body()
+            ),
+        }
         self
+    }
+
+    /// The JSON value the RFC 6901 `pointer` names in the body, deserialized.
+    ///
+    /// The empty pointer names the whole document; `/items/0/id` the `id` of
+    /// the first element of `items`; `~1` and `~0` stand for a `/` and a `~`
+    /// inside a member name.
+    ///
+    /// ```
+    /// # async fn run(client: kynos::test::TestClient<()>) {
+    /// let token: String = client.post("/sessions").send().await.json_at("/token");
+    /// # }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics when `pointer` is not a JSON pointer, which is empty or opens
+    /// with `/` and escapes only `~0` and `~1`; when the body is not JSON; when
+    /// `pointer` names nothing in it; and when what it names is not a `T`.
+    #[cfg(feature = "json")]
+    #[must_use]
+    #[track_caller]
+    pub fn json_at<T: serde::de::DeserializeOwned>(&self, pointer: &str) -> T {
+        assert!(
+            is_json_pointer(pointer),
+            "{}: `{pointer}` is not a JSON pointer (RFC 6901): one is empty or opens with `/`, \
+             and escapes only `~0` and `~1`",
+            self.exchange()
+        );
+        let document: Value = self.json();
+        let Some(value) = document.pointer(pointer) else {
+            panic!(
+                "{}: `{pointer}` names nothing in the body\n{}",
+                self.exchange(),
+                self.rendered_body()
+            )
+        };
+        match T::deserialize(value) {
+            Ok(value) => value,
+            Err(error) => panic!(
+                "{}: `{pointer}` is not a `{}`: {error}\n{}",
+                self.exchange(),
+                std::any::type_name::<T>(),
+                self.rendered_body()
+            ),
+        }
     }
 
     /// The body read as an RFC 9457 problem document.
@@ -2426,9 +3225,7 @@ impl TestResponse {
     /// field, naming every value it carries.
     #[track_caller]
     pub fn assert_no_header(&self, name: &str) -> &Self {
-        let Ok(field) = HeaderName::from_bytes(name.as_bytes()) else {
-            panic!("{}: `{name}` is not a header name", self.exchange())
-        };
+        let field = self.field_name(name);
         let values: Vec<String> = self
             .response
             .headers()
@@ -2442,6 +3239,142 @@ impl TestResponse {
             self.exchange(),
             values.join(", ")
         );
+        self
+    }
+
+    /// Asserts a field `name` is on the response, whatever its value.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `name` is not a header name, which no response could
+    /// carry, and when the response carries no such field.
+    #[track_caller]
+    pub fn assert_has_header(&self, name: &str) -> &Self {
+        let field = self.field_name(name);
+        assert!(
+            self.response.headers().contains_key(&field),
+            "{}: `{name}` is not on the response",
+            self.exchange()
+        );
+        self
+    }
+
+    /// Asserts the list-based field `name` lists `member` as one of its
+    /// elements (RFC 9110 section 5.6.1).
+    ///
+    /// Every field line filed under `name` is read as one list, split at each
+    /// comma outside a `quoted-string`, and each element is compared whole, its
+    /// surrounding whitespace aside: `authorization` is listed by
+    /// `Content-Type, Authorization` and not by `X-Authorization`. A `member`
+    /// that is a `token` matches in any ASCII case, as field names, directives
+    /// and codings compare; any other, such as a quoted entity tag or
+    /// `max-age=60`, matches octet for octet, and so does every element of
+    /// `Allow` and `Access-Control-Allow-Methods`, whose methods are
+    /// case-sensitive (RFC 9110 section 9.1): `get` is not `GET`.
+    ///
+    /// ```
+    /// # async fn run(client: kynos::test::TestClient<()>) {
+    /// client
+    ///     .options("/items")
+    ///     .header("origin", "https://app.example.com")
+    ///     .header("access-control-request-method", "POST")
+    ///     .send()
+    ///     .await
+    ///     .assert_header_lists("access-control-allow-headers", "authorization")
+    ///     .assert_header_lists("vary", "origin");
+    /// # }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics when `name` is not a header name; when `member` is not one list
+    /// element, being empty, padded with whitespace or holding a comma outside
+    /// quotes, which no element could equal; when the response carries no such
+    /// field; and when no element is `member`, naming every line received.
+    #[track_caller]
+    pub fn assert_header_lists(&self, name: &str, member: &str) -> &Self {
+        let field = self.field_name(name);
+        let mut elements = list_elements(member.as_bytes());
+        assert!(
+            elements.next() == Some(member.as_bytes()) && elements.next().is_none(),
+            "{}: `{member}` is not one list element, so no `{name}` could list it",
+            self.exchange()
+        );
+
+        let lines = self.response.headers().get_all(&field);
+        assert!(
+            lines.iter().next().is_some(),
+            "{}: `{name}` is not on the response",
+            self.exchange()
+        );
+        let methods = METHOD_LISTS.contains(&field);
+        let listed = lines.iter().any(|line| {
+            list_elements(line.as_bytes())
+                .any(|element| lists_member(element, member.as_bytes(), methods))
+        });
+        assert!(
+            listed,
+            "{}: expected `{name}` to list `{member}`, received {}",
+            self.exchange(),
+            lines
+                .iter()
+                .map(|line| format!("`{name}: {}`", line.as_bytes().escape_ascii()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        self
+    }
+
+    /// Asserts the `Content-Type` names the media type `essence`, its
+    /// parameters aside: `text/plain` passes for `text/plain;
+    /// charset=utf-8`. Type and subtype compare in any ASCII case (RFC 9110
+    /// section 8.3.1).
+    ///
+    /// ```
+    /// # async fn run(client: kynos::test::TestClient<()>) {
+    /// client.get("/metrics").send().await.assert_content_type("text/plain");
+    /// # }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics when `essence` is not a `type/subtype` pair of tokens, which a
+    /// `Content-Type` carrying parameters to compare would not be either;
+    /// when the response carries no `Content-Type`; and when it names
+    /// another media type.
+    #[track_caller]
+    pub fn assert_content_type(&self, essence: &str) -> &Self {
+        assert!(
+            essence
+                .split_once('/')
+                .is_some_and(|(kind, subtype)| crate::http::is_token(kind.as_bytes())
+                    && crate::http::is_token(subtype.as_bytes())),
+            "{}: `{essence}` is not a media type's `type/subtype`; \
+             `assert_content_type` compares no parameters, and \
+             `assert_header` compares the field whole",
+            self.exchange()
+        );
+        match self
+            .response
+            .headers()
+            .get(crate::http::header::CONTENT_TYPE)
+        {
+            Some(value) => assert!(
+                crate::http::eq_ignore_ascii_case(
+                    crate::http::media::split_essence(value.as_bytes()).0,
+                    essence.as_bytes()
+                ),
+                "{}: expected `Content-Type: {essence}`, received `Content-Type: {}`\n{}",
+                self.exchange(),
+                value.as_bytes().escape_ascii(),
+                self.rendered_body()
+            ),
+            None => panic!(
+                "{}: expected `Content-Type: {essence}`, and the response carries none\n{}",
+                self.exchange(),
+                self.rendered_body()
+            ),
+        }
         self
     }
 
@@ -2554,6 +3487,19 @@ impl TestResponse {
         )
     }
 
+    /// `name` as a header name.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `name` is not one, which no response could carry.
+    #[track_caller]
+    fn field_name(&self, name: &str) -> HeaderName {
+        let Ok(field) = HeaderName::from_bytes(name.as_bytes()) else {
+            panic!("{}: `{name}` is not a header name", self.exchange())
+        };
+        field
+    }
+
     /// Takes the string member `name` out of a problem document's `members`.
     #[track_caller]
     fn problem_string(&self, members: &mut Map<String, Value>, name: &str) -> Option<String> {
@@ -2610,6 +3556,71 @@ mod sealed {
 
     /// What closes [`IntoMethod`](super::IntoMethod) to the types here.
     pub trait SealedMethod {}
+
+    /// What closes [`IntoResponseKey`](super::IntoResponseKey) to the types
+    /// here.
+    pub trait SealedKey {}
+}
+
+/// A response key an [`Exemptions`] entry names: a [`StatusCode`] or its
+/// number for an exact key such as `500`, a [`StatusPattern`] for a range,
+/// or the key as a description writes it, `5XX` and `default` included.
+///
+/// Sealed: implemented for `StatusCode`, `u16`, `StatusPattern` and `&str`.
+pub trait IntoResponseKey: sealed::SealedKey {
+    /// The key as a `Responses` object writes it.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a status is not 100 to 599, and when text is neither such
+    /// a status in three digits, a range from `1XX` to `5XX`, nor `default`.
+    fn into_response_key(self) -> String;
+}
+
+impl sealed::SealedKey for StatusCode {}
+impl sealed::SealedKey for u16 {}
+impl sealed::SealedKey for StatusPattern {}
+impl sealed::SealedKey for &str {}
+
+impl IntoResponseKey for StatusCode {
+    #[track_caller]
+    fn into_response_key(self) -> String {
+        self.as_u16().into_response_key()
+    }
+}
+
+impl IntoResponseKey for u16 {
+    #[track_caller]
+    fn into_response_key(self) -> String {
+        assert!(
+            (100..600).contains(&self),
+            "`{self}` is no response key, which is a status from 100 to 599"
+        );
+        StatusPattern::Code(self).to_string()
+    }
+}
+
+impl IntoResponseKey for StatusPattern {
+    #[track_caller]
+    fn into_response_key(self) -> String {
+        match self {
+            Self::Code(code) => code.into_response_key(),
+            range => range.to_string(),
+        }
+    }
+}
+
+impl IntoResponseKey for &str {
+    #[track_caller]
+    fn into_response_key(self) -> String {
+        assert!(
+            self == "default" || self.parse::<StatusPattern>().is_ok(),
+            "`{}` is no response key: write a status such as `500`, a range from `1XX` \
+             to `5XX`, or `default`",
+            self.escape_debug()
+        );
+        self.to_owned()
+    }
 }
 
 /// A method [`TestClient::method`] sends: a [`Method`](crate::http::Method),
@@ -2735,6 +3746,56 @@ fn has_scheme(reference: &str) -> bool {
     })
 }
 
+/// The elements of one list-based field line (RFC 9110 section 5.6.1):
+/// split at each comma outside a `quoted-string`, with the optional
+/// whitespace around each trimmed and the empty ones a recipient ignores
+/// dropped.
+fn list_elements(line: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = Some(line);
+    std::iter::from_fn(move || {
+        let piece = rest?;
+        let Some(at) = crate::http::unquoted_position(piece, b',') else {
+            return rest.take();
+        };
+        rest = Some(&piece[at + 1..]);
+        Some(&piece[..at])
+    })
+    .map(<[u8]>::trim_ascii)
+    .filter(|element| !element.is_empty())
+}
+
+/// The list fields whose elements are methods, which compare case-sensitively
+/// (RFC 9110 section 9.1) where most listed tokens do not.
+const METHOD_LISTS: [HeaderName; 2] = [
+    crate::http::header::ALLOW,
+    crate::http::header::ACCESS_CONTROL_ALLOW_METHODS,
+];
+
+/// Whether `element` is the list member `member`: in any ASCII case where
+/// `member` is a `token` and the field lists no `methods`, as the tokens
+/// most list fields carry compare (field names, connection options and
+/// content codings: RFC 9110 sections 5.1, 7.6.1 and 8.4.1), and octet for
+/// octet otherwise, as a method, a `quoted-string` or a parameter's value
+/// does.
+fn lists_member(element: &[u8], member: &[u8], methods: bool) -> bool {
+    if !methods && crate::http::is_token(member) {
+        crate::http::eq_ignore_ascii_case(element, member)
+    } else {
+        element == member
+    }
+}
+
+/// Whether `pointer` is an RFC 6901 JSON pointer: empty, or `/`-prefixed
+/// reference tokens in which every `~` opens `~0` or `~1`.
+#[cfg(feature = "json")]
+fn is_json_pointer(pointer: &str) -> bool {
+    (pointer.is_empty() || pointer.starts_with('/'))
+        && pointer
+            .split('~')
+            .skip(1)
+            .all(|escaped| escaped.starts_with(['0', '1']))
+}
+
 /// `n responses`, or `1 response`, for an assertion message that counts them.
 fn responses(count: usize) -> String {
     if count == 1 {
@@ -2818,6 +3879,9 @@ impl TestEvent {
     }
 }
 
+/// The members RFC 9457 section 3.1 registers, which no extension may be.
+const REGISTERED_MEMBERS: [&str; 5] = ["type", "title", "status", "detail", "instance"];
+
 /// An RFC 9457 problem document, as [`TestResponse::problem`] read it.
 ///
 /// The members section 3.1 registers are typed; every other member is an
@@ -2853,7 +3917,7 @@ impl TestProblem {
     #[track_caller]
     pub fn extension<T: serde::de::DeserializeOwned>(&self, name: &str) -> Option<T> {
         assert!(
-            !["type", "title", "status", "detail", "instance"].contains(&name),
+            !REGISTERED_MEMBERS.contains(&name),
             "`{name}` is a member RFC 9457 registers, not an extension; read its field"
         );
         let value = self.extensions.get(name)?;

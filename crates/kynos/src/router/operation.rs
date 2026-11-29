@@ -1,5 +1,7 @@
 //! Describing one operation while the router is built.
 
+use std::ops::Range;
+
 use kynos_openapi::{
     ComponentName, Method, RefOr, Response, StatusPattern,
     model::body::mime_names::APPLICATION_PROBLEM_JSON,
@@ -74,6 +76,9 @@ pub struct OperationCx<'a> {
     /// Response headers whose placement reads the finished set of responses,
     /// filed by [`finish`](Self::finish) in the order they were placed.
     placed: Vec<(Deferred, String, kynos_openapi::Header)>,
+    /// Who answers the operation's 500, which [`finish`](Self::finish) reads
+    /// to tell which placed headers ride it.
+    recovered: Recovered,
     /// Whether [`read_request_body`](Self::read_request_body) set the request
     /// body, so a stall can answer it with `BodyRejection::Stalled`'s 408.
     #[cfg(feature = "server")]
@@ -81,6 +86,9 @@ pub struct OperationCx<'a> {
     /// How [`set_derived_operation_id`](Self::set_derived_operation_id)
     /// spells what it is given: the describing router's.
     operation_id_case: OperationIdCase,
+    /// The variables of the template the operation is declared at, before
+    /// any prefix, which a lone path value is named after.
+    path_variables: &'a [String],
 }
 
 impl<'a> OperationCx<'a> {
@@ -93,33 +101,123 @@ impl<'a> OperationCx<'a> {
             tags: Vec::new(),
             links: Vec::new(),
             placed: Vec::new(),
+            recovered: Recovered::default(),
             #[cfg(feature = "server")]
             reads_body: false,
             operation_id_case: OperationIdCase::AsWritten,
+            path_variables: &[],
         }
     }
 
-    /// Spells every derived `operationId` this describes in `case`.
-    pub(crate) fn with_operation_id_case(mut self, case: OperationIdCase) -> Self {
-        self.operation_id_case = case;
-        self
+    /// Begins describing the operation a router mounts: declared at
+    /// `template`, its own before any prefix, whose variables
+    /// [`path_variables`](Self::path_variables) reads, and spelling every
+    /// derived `operationId` in `case`.
+    pub(crate) fn at(
+        registry: &'a mut Registry,
+        template: &'a kynos_openapi::PathTemplate,
+        case: OperationIdCase,
+    ) -> Self {
+        Self {
+            operation_id_case: case,
+            path_variables: template.variables(),
+            ..Self::new(registry)
+        }
+    }
+
+    /// The variables the operation's own template declares, before any
+    /// prefix: none for one described outside a router, which is how a
+    /// [`Lone`](crate::extract::params::path::Lone) path value comes to refuse
+    /// it.
+    pub(crate) fn path_variables(&self) -> &'a [String] {
+        self.path_variables
     }
 
     /// Finishes the operation being described.
+    ///
+    /// An interceptor's header placed on a response held as a `$ref` is left
+    /// off it here: only a router, which sees the document the reference
+    /// resolves in, files it.
     #[must_use]
-    pub fn finish(mut self) -> kynos_openapi::Operation {
+    pub fn finish(self) -> kynos_openapi::Operation {
+        self.finish_referred().0
+    }
+
+    /// [`finish`](Self::finish), plus each placed header that met a `$ref`,
+    /// in the order placed, for the router to file once the document
+    /// declares what the reference names.
+    pub(crate) fn finish_referred(mut self) -> (kynos_openapi::Operation, Vec<Referred>) {
         let responses = &mut self.operation.responses.responses;
-        for (placement, name, header) in &self.placed {
+        let recovered = StatusPattern::Code(500).to_string();
+        let mut referred = Vec::new();
+        for (index, (placement, name, header)) in self.placed.iter().enumerate() {
             let keys: Vec<String> = responses
                 .iter()
-                .filter(|(_, response)| reached_by(*placement, response))
+                .filter(|(_, response)| match response {
+                    RefOr::Item(response) => placement.reaches(response),
+                    RefOr::Ref(_) => true,
+                })
                 .map(|(key, _)| key.clone())
                 .collect();
             for key in keys {
-                declare_header(responses, &key, name, header);
+                let header = if key == recovered {
+                    match self.recovered.carries(index) {
+                        Carried::Always => header.clone(),
+                        Carried::Sometimes => {
+                            let mut optional = header.clone();
+                            optional.required = None;
+                            optional
+                        }
+                        Carried::Never => continue,
+                    }
+                } else {
+                    header.clone()
+                };
+                match responses.get(&key) {
+                    Some(RefOr::Ref(reference)) => referred.push(Referred {
+                        status: key,
+                        location: reference.location.clone(),
+                        placement: *placement,
+                        name: name.clone(),
+                        header,
+                    }),
+                    _ => declare_header(responses, &key, name, &header),
+                }
             }
         }
-        self.operation
+        (self.operation, referred)
+    }
+
+    /// Declares the 500 a panic recovery answers with, around every
+    /// interceptor described so far and inside every one described after.
+    ///
+    /// A header placed so far never rides that 500, so [`finish`](Self::finish)
+    /// leaves it off the operation's 500, or declares it optional where
+    /// something else answering the 500 does carry it.
+    pub(crate) fn add_recovered_responses(&mut self, responses: &kynos_openapi::Responses) {
+        if self.recovered.answers.is_empty() {
+            self.recovered.declared = self
+                .operation
+                .responses
+                .responses
+                .contains_key(&StatusPattern::Code(500).to_string());
+        }
+        self.recovered.answers.push(self.placed.len()..usize::MAX);
+        self.add_responses(responses);
+    }
+
+    /// Declares that the operation's guard runs here, ahead of every
+    /// interceptor described after, under the recovery the endpoint described
+    /// first, where it described one.
+    ///
+    /// A panic in that guard is answered at this point, so its 500 carries a
+    /// header placed since that recovery and before this call, and none
+    /// placed inside the recovery or after.
+    pub(crate) fn recover_guard_here(&mut self) {
+        if let Some(endpoint) = self.recovered.answers.first() {
+            let answer = endpoint.start..self.placed.len();
+            self.recovered.answers.push(answer);
+        }
     }
 }
 
@@ -431,20 +529,76 @@ enum Deferred {
     Problems,
 }
 
-/// Whether a header deferred under `placement` lands on `response`. A `$ref`
-/// is never reached into, so it is never reached.
-fn reached_by(placement: Deferred, response: &RefOr<Response>) -> bool {
-    let RefOr::Item(response) = response else {
-        return false;
-    };
-    match placement {
-        Deferred::Every => true,
-        Deferred::Problems => response.content.keys().any(|media_type| {
-            eq_ignore_ascii_case(
-                split_essence(media_type.as_bytes()).0,
-                APPLICATION_PROBLEM_JSON.as_bytes(),
-            )
-        }),
+/// Who answers an operation's 500, as
+/// [`OperationCx::add_recovered_responses`] records it.
+#[derive(Debug, Default)]
+struct Recovered {
+    /// Whether the operation declared a 500 before any recovery did, which
+    /// passes through every interceptor.
+    declared: bool,
+    /// For each point a recovered panic is answered at, in the order
+    /// described, the indices of the placed headers whose interceptors the
+    /// 500 it answers with passes through; it misses every other one.
+    answers: Vec<Range<usize>>,
+}
+
+impl Recovered {
+    /// Whether the header placed at `index` rides each 500 the operation
+    /// answers with.
+    fn carries(&self, index: usize) -> Carried {
+        let missed = self.answers.iter().any(|answer| !answer.contains(&index));
+        let ridden = self.declared || self.answers.iter().any(|answer| answer.contains(&index));
+        match (ridden, missed) {
+            (_, false) => Carried::Always,
+            (true, true) => Carried::Sometimes,
+            (false, true) => Carried::Never,
+        }
+    }
+}
+
+/// What [`Recovered::carries`] answers.
+#[derive(Clone, Copy, Debug)]
+enum Carried {
+    Always,
+    Sometimes,
+    Never,
+}
+
+impl Deferred {
+    /// Whether a header deferred under this placement lands on `response`.
+    fn reaches(self, response: &Response) -> bool {
+        match self {
+            Self::Every => true,
+            Self::Problems => response.content.keys().any(|media_type| {
+                eq_ignore_ascii_case(
+                    split_essence(media_type.as_bytes()).0,
+                    APPLICATION_PROBLEM_JSON.as_bytes(),
+                )
+            }),
+        }
+    }
+}
+
+/// An interceptor's header placed on a response an operation holds as a
+/// `$ref`, which [`OperationCx::finish_referred`] hands the router to file.
+#[derive(Clone, Debug)]
+pub(crate) struct Referred {
+    /// The key the reference is declared at.
+    pub(crate) status: String,
+    /// The reference, as the operation was finished with it.
+    pub(crate) location: String,
+    placement: Deferred,
+    /// The header's name.
+    pub(crate) name: String,
+    /// The header, already without `required` where the operation's 500
+    /// does not always carry it.
+    pub(crate) header: kynos_openapi::Header,
+}
+
+impl Referred {
+    /// Whether the header lands on `response`, what the reference names.
+    pub(crate) fn reaches(&self, response: &Response) -> bool {
+        self.placement.reaches(response)
     }
 }
 

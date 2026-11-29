@@ -14,7 +14,7 @@ use crate::router::operation::OperationIdCase;
 /// Each `HEAD` a `GET` describes, held until every declared operation is in
 /// `paths`: its key, its `operationId` and the `GET`.
 #[derive(Default)]
-pub(super) struct Heads(Vec<(String, String, Operation)>);
+pub(super) struct Heads(pub(super) Vec<(String, String, Operation)>);
 
 impl Heads {
     /// Holds the `HEAD` `mounted` describes, if any, from `operation`, its
@@ -47,8 +47,8 @@ impl Heads {
         }
     }
 
-    /// Adds each held `HEAD` to `paths`, once `components`, which a response
-    /// may reference, are complete too.
+    /// Adds each held `HEAD` to `paths`, from the `components` the router
+    /// declared, and returns what it added for [`Derived::after_edits`].
     ///
     /// A path that declares its own `HEAD` keeps it, and is reported; a second
     /// `GET` describing one is already reported as a duplicate `GET`.
@@ -57,13 +57,13 @@ impl Heads {
         paths: &mut Paths,
         components: &Components,
         violations: &mut Vec<Violation<RouterError>>,
-    ) {
-        let mut derived: HashSet<String> = HashSet::new();
+    ) -> Derived {
+        let mut derived = Derived::default();
         for (key, head, get) in self.0 {
             let operation = derived_head(get, &head, components);
             let item: &mut PathItem = paths.items.entry(key.clone()).or_default();
             if item.operation(Method::Head).is_some() {
-                if !derived.contains(&key) {
+                if !derived.paths.contains(&key) {
                     violations.push(error_at(
                         format!("{}/head", path_location(&key)),
                         RouterError::HeadDescribedTwice { path: key },
@@ -71,8 +71,77 @@ impl Heads {
                 }
                 continue;
             }
-            item.set_operation(Method::Head, operation);
-            derived.insert(key);
+            item.set_operation(Method::Head, operation.clone());
+            derived.paths.insert(key.clone());
+            derived.heads.push((key, operation));
+        }
+        derived
+    }
+}
+
+/// Each `HEAD` [`Heads::describe`] added: its path, and the operation as it
+/// was derived.
+#[derive(Default)]
+pub(super) struct Derived {
+    heads: Vec<(String, Operation)>,
+    paths: HashSet<String>,
+}
+
+impl Derived {
+    /// Each added `HEAD` the application's edits, which have just run in
+    /// `paths`, left as it was derived.
+    ///
+    /// A `HEAD` an edit rewrote, or removed, is the application's own account
+    /// of it, and is left as the edit left it. Read before anything the
+    /// router does after the edits, so a copy
+    /// [`Placed::file`](super::referred::Placed::file) writes in place of a
+    /// `HEAD`'s `$ref` is not taken for an edit.
+    pub(super) fn after_edits(self, paths: &Paths) -> Unedited {
+        let heads = self
+            .heads
+            .into_iter()
+            .filter(|(key, derived)| {
+                paths
+                    .items
+                    .get(key)
+                    .and_then(|item| item.operation(Method::Head))
+                    == Some(derived)
+            })
+            .map(|(key, _)| key)
+            .collect();
+        Unedited {
+            heads,
+            paths: self.paths,
+        }
+    }
+}
+
+/// The paths of each `HEAD` [`Heads::describe`] added, and of those the
+/// application's edits left unchanged, from [`Derived::after_edits`].
+pub(super) struct Unedited {
+    heads: Vec<String>,
+    paths: HashSet<String>,
+}
+
+impl Unedited {
+    /// Each path a `HEAD` was added at, an edited one's included.
+    pub(super) fn paths(&self) -> &HashSet<String> {
+        &self.paths
+    }
+
+    /// Derives each unedited `HEAD` again from the `components` the edits
+    /// left: a reference to a response, or a parameter, an edit declared is
+    /// resolved as one the router declared is, and one a header was filed on
+    /// is inlined with that header.
+    pub(super) fn derive_again(self, paths: &mut Paths, components: &Components) {
+        for key in self.heads {
+            if let Some(head) = paths
+                .items
+                .get_mut(&key)
+                .and_then(|item| item.operation_mut(Method::Head))
+            {
+                without_ranges_or_content(head, components);
+            }
         }
     }
 }
@@ -116,9 +185,17 @@ pub(super) fn derived_head(
     components: &Components,
 ) -> Operation {
     get.operation_id = Some(operation_id.to_owned());
-    get.parameters
+    without_ranges_or_content(&mut get, components);
+    get
+}
+
+/// `operation` without range handling or a response carrying content, as
+/// [`derived_head`] describes; deriving twice changes nothing more.
+fn without_ranges_or_content(operation: &mut Operation, components: &Components) {
+    operation
+        .parameters
         .retain(|parameter| !is_range(parameter, components));
-    let responses = &mut get.responses;
+    let responses = &mut operation.responses;
     for status in RANGE_STATUSES {
         responses.responses.shift_remove(status);
     }
@@ -129,7 +206,6 @@ pub(super) fn derived_head(
     {
         without_content(response, components);
     }
-    get
 }
 
 /// The statuses only a ranged `GET` answers: 206 Partial Content and 416
@@ -173,15 +249,8 @@ fn without_content(response: &mut RefOr<Response>, components: &Components) {
             else {
                 return;
             };
-            let mut inlined = target.clone();
+            let mut inlined = super::referred::in_place(reference, target);
             inlined.content.clear();
-            if let Some(description) = &reference.description {
-                inlined.description = Some(description.clone());
-            }
-            #[cfg(feature = "openapi32")]
-            if let Some(summary) = &reference.summary {
-                inlined.summary = Some(summary.clone());
-            }
             *response = RefOr::Item(inlined);
         }
     }

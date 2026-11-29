@@ -3,13 +3,17 @@
 
 use proc_macro2::{Span, TokenStream as TokenStream2, TokenTree};
 use quote::{ToTokens, quote};
-use syn::{Data, DeriveInput, Fields, GenericParam, Generics, Ident, Type, Variant};
+use syn::{
+    Data, DeriveInput, Fields, GenericParam, Generics, Ident, LitStr, Type, Variant, ext::IdentExt,
+};
 
 use super::{
-    Extension, Failure, Outcome, TypeUri,
+    Extension, Failure, Outcome,
     args::{Base, Constant, Markers, Position, ProblemArgs, check_field_markers, parse_problem},
     fields::{header_field, retry_after_field},
+    slug::{self, Refusal},
     transparent::{self, error_transparent},
+    type_uri::TypeUri,
 };
 use crate::doc::doc_string;
 
@@ -19,12 +23,25 @@ pub(super) fn outcomes(input: &DeriveInput, args: &ProblemArgs) -> syn::Result<V
 
     match &input.data {
         Data::Enum(data) => {
-            // A status belongs on each variant, not the enum.
             if let Some(status) = args.status {
                 return Err(syn::Error::new(
                     status.1,
                     "a status belongs on each variant, because the point of an `ApiError` enum is \
                      that its variants fail differently. Move it to the variants",
+                ));
+            }
+            if let Some((_, span)) = args.title.as_ref().or(args.type_uri.as_ref()) {
+                return Err(syn::Error::new(
+                    *span,
+                    "a `title` or `type` names one failure, so it belongs on each variant, \
+                     which never reads the enum's. Move it to them; a shared URI prefix is `base`",
+                ));
+            }
+            if let Some((_, span)) = &args.slug {
+                return Err(syn::Error::new(
+                    *span,
+                    "`slug` names one failure's type URI under `base`, so it belongs on each \
+                     variant publishing under it. Move it to the variants",
                 ));
             }
             if let Some(constant) = args.constants.first() {
@@ -85,8 +102,8 @@ pub(super) fn outcomes(input: &DeriveInput, args: &ProblemArgs) -> syn::Result<V
                 headers: header_field(&data.fields, &markers)?,
                 retry_after: retry_after_field(&data.fields, &markers)?,
                 status,
-                type_uri: type_uri(args, base, &input.ident),
-                title: args.title.clone(),
+                type_uri: type_uri(args, base, &input.ident)?,
+                title: args.title.as_ref().map(|(title, _)| title.clone()),
                 doc: doc_string(&input.attrs),
             })])
         }
@@ -169,8 +186,8 @@ fn variant_outcome(
         headers: header_field(&variant.fields, &markers)?,
         retry_after: retry_after_field(&variant.fields, &markers)?,
         status,
-        type_uri: type_uri(&args, base, &variant.ident),
-        title: args.title,
+        type_uri: type_uri(&args, base, &variant.ident)?,
+        title: args.title.map(|(title, _)| title),
         doc: doc_string(&variant.attrs),
     }))
 }
@@ -217,15 +234,42 @@ fn first_named(tokens: TokenStream2, params: &[String]) -> Option<String> {
 
 /// The URI identifying this failure's *type*, if the declaration gives one.
 ///
-/// An explicit `type` wins, else `base` plus the name as a slug, `base =
-/// default` reading the crate's `kynos::problem_base!`; with neither,
-/// the problem keeps RFC 9457's `about:blank`.
-fn type_uri(args: &ProblemArgs, base: Option<&Base>, name: &Ident) -> Option<TypeUri> {
-    if let Some(uri) = &args.type_uri {
-        return Some(TypeUri::Literal(uri.clone()));
+/// An explicit `type` wins, else `base` plus the `slug`, or the name as one,
+/// `base = default` reading the crate's `kynos::problem_base!`; with neither,
+/// the problem keeps RFC 9457's `about:blank`. A `slug` beside `type`, or
+/// with no `base` to hang under, is refused: either would be dropped unread.
+fn type_uri(args: &ProblemArgs, base: Option<&Base>, name: &Ident) -> syn::Result<Option<TypeUri>> {
+    match (&args.slug, &args.type_uri, base) {
+        (Some((_, span)), Some(_), _) => {
+            return Err(syn::Error::new(
+                *span,
+                "`type` is the whole URI and `slug` its part after `base`, so they cannot \
+                 both name it; keep `slug` to publish under `base`, or `type` alone",
+            ));
+        }
+        (Some((_, span)), None, None) => {
+            return Err(syn::Error::new(
+                *span,
+                format!(
+                    "`slug` names the type URI's part after `base`, and `{name}` has no `base` \
+                     to hang it under; add `base = ...` to the type, or write the whole URI as \
+                     `type = \"...\"`"
+                ),
+            ));
+        }
+        _ => {}
     }
-    let slug = kebab(&name.to_string());
-    base.map(|base| match base {
+    if let Some((uri, _)) = &args.type_uri {
+        return Ok(Some(TypeUri::Literal(uri.clone())));
+    }
+    let Some(base) = base else {
+        return Ok(None);
+    };
+    let slug = match &args.slug {
+        Some((slug, _)) => spelled(slug)?,
+        None => named(name)?,
+    };
+    Ok(Some(match base {
         Base::Literal(base) => TypeUri::Literal(format!("{base}{slug}")),
         Base::Const(path) => TypeUri::Joined {
             base: path.clone(),
@@ -237,7 +281,65 @@ fn type_uri(args: &ProblemArgs, base: Option<&Base>, name: &Ident) -> Option<Typ
             base: syn::parse_quote_spanned!(*span=> crate::__KYNOS_PROBLEM_BASE),
             slug,
         },
+    }))
+}
+
+/// A `slug` as [`slug::refusal`] admits it. It is joined verbatim onto
+/// `base`, as the kebab-cased name is, so it is refused wherever it would
+/// publish a URI a sibling's slug names differently or one resolution would
+/// rewrite.
+fn spelled(literal: &LitStr) -> syn::Result<String> {
+    let slug = literal.value();
+    let span = literal.span();
+    Err(match slug::refusal(&slug) {
+        None => return Ok(slug),
+        Some(Refusal::Characters) => syn::Error::new(
+            span,
+            "`slug` is the part of the type URI after `base`, so it is a non-empty run of the \
+             characters a URI path admits, written percent-encoded as it is sent",
+        ),
+        Some(Refusal::LeadingSlash) => syn::Error::new(
+            span,
+            "`slug` is joined onto `base` verbatim, as the kebab-cased name is, so `base` \
+             carries the separator; a leading `/` under a `base` ending in one publishes an \
+             empty path segment, a type URI other than the one a sibling's `slug` without it \
+             names. Drop the leading `/`",
+        ),
+        Some(Refusal::TrailingSlash) => syn::Error::new(
+            span,
+            "a `slug` ending in `/` publishes a type URI other than the same slug without it, \
+             as a kebab-cased name never ends in one. Drop the trailing `/`",
+        ),
+        Some(Refusal::EmptySegment) => syn::Error::new(
+            span,
+            "`//` in a `slug` is an empty path segment, publishing a type URI other than \
+             the one naming it with a single `/`. Write a single `/` between segments",
+        ),
+        Some(Refusal::DotSegment) => syn::Error::new(
+            span,
+            "`.` and `..` in a `slug`, percent-encoded as `%2E` or not, are dot segments, \
+             which RFC 3986 reference resolution removes, so a client resolving the type \
+             URI reads another one. Name the segment",
+        ),
     })
+}
+
+/// The slug a failure naming none publishes: its name as written, without a
+/// raw identifier's `r#`, kebab-cased, and held to [`slug::refusal`] as a
+/// `slug` is, since a non-ASCII name kebab-cases to no URI path.
+fn named(name: &Ident) -> syn::Result<String> {
+    let slug = kebab(&name.unraw().to_string());
+    match slug::refusal(&slug) {
+        None => Ok(slug),
+        Some(_) => Err(syn::Error::new(
+            name.span(),
+            format!(
+                "`{name}` would publish its kebab-cased name `{slug}` under `base`, which a \
+                 URI path cannot hold unencoded; name its type URI with \
+                 `#[problem(slug = \"...\")]`, percent-encoded as it is sent"
+            ),
+        )),
+    }
 }
 
 /// A Rust type or variant name as a URI slug.

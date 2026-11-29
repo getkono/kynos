@@ -11,12 +11,13 @@ use std::collections::HashSet;
 use super::build::TrialTable;
 use super::install::{
     catches, cors_conflict, error_at, highest_version, invalid, lift, lowest_expressing,
-    path_location, placeholder_info, refuse_registry_conflicts, unique_tags,
+    path_location, placeholder_info, refuse_registry_conflicts, refused_examples, unique_tags,
 };
 use super::{
     DeclaredTag, Document, Error, OperationCx, PanicPolicy, PathItem, Paths, Registry, Result,
     Router, RouterError, Severity, SpecError, SpecVersion, Violation, dispatch,
 };
+use super::{head::Heads, referred::Placed};
 use crate::error::members::Hook;
 
 impl<C, P: PanicPolicy, I, S> Router<C, P, I, S> {
@@ -47,7 +48,8 @@ impl<C, P: PanicPolicy, I, S> Router<C, P, I, S> {
     /// 3.1 for an API using no 3.2-only construct, and 3.2 for one that does —
     /// a `QUERY` operation, an item stream such as `Sse`, an `in: querystring`
     /// parameter. The `openapi32` feature does not decide it, since Cargo
-    /// unifies features across the dependency graph.
+    /// unifies features across the dependency graph. A response several
+    /// operations declare alike is [shared](Router#responses-operations-share).
     ///
     /// # Errors
     ///
@@ -229,7 +231,7 @@ impl<C, P: PanicPolicy, I, S> Router<C, P, I, S> {
         self.declare_security_schemes(&mut registry, &mut violations);
         self.name_instantiations(&mut registry);
         // Before any operation describes a problem carrying them.
-        if let Some(error) = Hook::declare(self.problem_members, &mut registry) {
+        if let Some(error) = Hook::declare(self.problems, &mut registry) {
             violations.push(error_at("#", error));
         }
 
@@ -240,23 +242,21 @@ impl<C, P: PanicPolicy, I, S> Router<C, P, I, S> {
 
         let mut links = crate::extract::link::Resolver::default();
 
-        // The `HEAD`s the `GET`s describe wait for every declared operation.
-        let (mut paths, mut heads) = (Paths::new(), super::head::Heads::default());
+        // `HEAD`s wait for every operation, headers placed on a `$ref` for edits.
+        let (mut paths, mut heads, mut referred) = <(Paths, Heads, Placed)>::default();
         for mounted in &self.mounted {
             let key = mounted.path.as_str().to_owned();
             let location = path_location(&key);
             let method = mounted.endpoint.method();
 
-            let mut cx = OperationCx::new(&mut registry).with_operation_id_case(self.id_case());
+            let mut cx = OperationCx::at(&mut registry, mounted.endpoint.path(), self.id_case());
             mounted.endpoint.describe(&mut cx);
 
             links.record(cx.operation_id(), method, &mounted.path, cx.links());
 
             // Router's interceptors outermost, then the enclosing scopes'; the
             // endpoint described itself first, so its responses win.
-            for interceptor in mounted.covered_by(&self.interceptors) {
-                interceptor.describe(&mut cx);
-            }
+            mounted.describe_covered(&self.interceptors, self.guard_first, &mut cx);
 
             for tag in self.tags.iter().chain(&mounted.tags) {
                 cx.add_tag(*tag);
@@ -271,7 +271,7 @@ impl<C, P: PanicPolicy, I, S> Router<C, P, I, S> {
             // The one place that sees every scope's tags, the endpoint's own included.
             tag_metadata.extend(cx.declared_tags().iter().map(DeclaredTag::metadata));
 
-            let operation = cx.finish();
+            let operation = referred.finish(&key, method, cx);
             #[cfg(feature = "openapi32")]
             let operation = super::install::declare_accept_query(method, operation);
 
@@ -286,7 +286,8 @@ impl<C, P: PanicPolicy, I, S> Router<C, P, I, S> {
                 }
                 operation
             };
-            violations.extend(super::group::unguarded(mounted));
+            violations.extend(self.guard_refusals(mounted));
+            violations.extend(super::install::refused_params(&mut registry, &key, method));
 
             heads.defer(mounted, method, &operation, self.id_case(), &mut violations);
 
@@ -312,6 +313,7 @@ impl<C, P: PanicPolicy, I, S> Router<C, P, I, S> {
             }
         }
 
+        violations.extend(refused_examples(&registry));
         refuse_registry_conflicts(&registry)?;
 
         let mut document = Document::new(
@@ -323,31 +325,30 @@ impl<C, P: PanicPolicy, I, S> Router<C, P, I, S> {
         document.paths = paths;
         document.tags = unique_tags(&tag_metadata);
         document.components = registry.into_components();
-        heads.describe(&mut document.paths, &document.components, &mut violations);
+        let derived = heads.describe(&mut document.paths, &document.components, &mut violations);
 
         // Before the version is chosen and the document validated, so both
         // read what the application publishes.
         super::map::apply(&self.document_edits, &mut document, &mut violations);
+        referred.file(&mut document, derived);
 
         // From what the document uses, never from a (unified) cargo feature.
-        let document = lowest_expressing(&document)?;
+        let mut document = lowest_expressing(&document)?;
 
         // Before validation, which rejects an unstamped opaque document.
         #[cfg(feature = "unchecked")]
-        let document = {
-            let mut document = document;
-            self.unchecked.annotate(&mut document);
-            document
-        };
-
-        let version = document.spec_version().unwrap_or_default();
+        self.unchecked.annotate(&mut document);
 
         violations.extend(
-            kynos_openapi::validate::Validator::new(version)
+            kynos_openapi::validate::Validator::new(document.spec_version().unwrap_or_default())
                 .validate(&document)
                 .into_iter()
                 .map(lift),
         );
+        // After validation, so a violation inside a response several
+        // operations share is reported at each, where it was written; sharing
+        // changes what no operation says, so it adds none.
+        super::hoist::shared_responses(&mut document.paths, &mut document.components);
 
         if self.deny_unchecked_schemas {
             for violation in &mut violations {

@@ -162,6 +162,7 @@ pub mod rate_limit;
 pub mod request_id;
 pub mod security_headers;
 pub mod stack;
+pub mod stamp;
 pub mod trusted_hosts;
 
 // Never `pub`, so `Pin<Box<dyn Future>>` reaches no user signature.
@@ -272,6 +273,20 @@ pub trait Interceptor<C: Sync + 'static>: Send + Sync + 'static {
     #[doc(hidden)]
     const __METHODS: Methods = Methods::EVERY;
 
+    /// Not part of the API: every guard whose admission this interceptor
+    /// keys on, each of which the router refuses to build unless a scope's
+    /// `guard_first` runs that guard ahead of it.
+    ///
+    /// Every interceptor but a [`RateLimit`](rate_limit::RateLimit), which
+    /// answers what its policy's
+    /// [`reads_admitted`](rate_limit::decision::RateLimitPolicy::reads_admitted)
+    /// does, leaves it at its default, naming none. Read only while the
+    /// router is built, never per request.
+    #[doc(hidden)]
+    fn __reads_admitted(&self) -> Vec<crate::__private::GuardType> {
+        Vec::new()
+    }
+
     /// Handles a request, calling `next` to continue.
     ///
     /// `reads` arrives already extracted from the request headers; a failure to
@@ -297,8 +312,26 @@ pub trait Interceptor<C: Sync + 'static>: Send + Sync + 'static {
 ///
 /// Each placement files the header on the declared responses it reaches, under
 /// whatever key each is already declared at, and never mints an entry, a range
-/// included. It leaves a response held as a `$ref` and a header that response
-/// already declares alone.
+/// included. It leaves a header that response already declares alone. A Kynos
+/// refusal is no `$ref` here: it is declared in place, and shared under
+/// `components/responses` only once described.
+///
+/// [`Every`](Self::Every) and [`Problems`](Self::Problems) also reach a
+/// response held as a `$ref` to a component the router's description
+/// declares, a [`map_openapi`](crate::Router::map_openapi) edit's included,
+/// by what that component is. The header is filed on the component where
+/// every reference to it is covered, and on a copy written in place of each
+/// covered reference otherwise. [`Success`](Self::Success) is filed before
+/// any edit runs, so it leaves a `$ref` alone, as does every placement on a
+/// reference an edit rewrote.
+///
+/// The 500 of a panic recovered around the interceptor never passes through
+/// it, so no placement files the header on that 500: a router's or group's
+/// `catch_panics` wraps every interceptor of both scopes, and an endpoint's
+/// wraps its own and, for a guard a scope's `guard_first` runs ahead, every
+/// interceptor mounted after that point. Where something else answering the
+/// operation's 500 does pass through, the header is declared on it without
+/// `required`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Placement {
@@ -310,7 +343,7 @@ pub enum Placement {
 
     /// Every response the finished operation declares, whatever contributed
     /// it: the handler, an extractor, any interceptor's short circuit this one
-    /// included, and panic recovery's 500.
+    /// included, and the 500 of a panic recovered inside this interceptor.
     ///
     /// For a header written onto every response, as a request identifier is.
     Every,
@@ -367,7 +400,8 @@ impl Covers {
 
 /// An interceptor configured with a combination it cannot honour.
 ///
-/// Checked once, while the router is assembled, and never per request.
+/// Checked once, where the interceptor is constructed or while the router is
+/// assembled, and never per request.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum MiddlewareError {
@@ -395,6 +429,15 @@ pub enum MiddlewareError {
          `expose_headers` should expose, or drop `allow_credentials`"
     )]
     CredentialedWildcardExposure,
+
+    /// A [`Stamp`](stamp::Stamp) was given a header group holding a value
+    /// that is not a field value (RFC 9110 section 5.5), so no response could
+    /// carry the group it declares.
+    ///
+    /// Boxed, so the field name it holds widens neither this error nor
+    /// every `kynos::Result`.
+    #[error("a `Stamp` was given a header group that no response can carry")]
+    UnencodableStamp(#[source] Box<crate::extract::params::header::UnencodableHeader>),
 }
 
 /// A response that came back through the rest of the chain.
@@ -445,10 +488,11 @@ impl Continued<()> {
 
     /// Attaches group `G` from the fields it already encoded, as
     /// [`with_headers`](Continued::with_headers) does, for an interceptor that
-    /// set the same fields on the request.
+    /// set the same fields on the request, or encoded them once for every
+    /// response.
     pub(crate) fn with_encoded<G: EncodeHeaders>(
         mut self,
-        encoded: Vec<(crate::http::HeaderName, crate::http::HeaderValue)>,
+        encoded: impl IntoIterator<Item = (crate::http::HeaderName, crate::http::HeaderValue)>,
     ) -> Continued<G> {
         crate::response::headers::write_encoded::<G>(self.response.headers_mut(), encoded);
         self.retag()
@@ -582,6 +626,11 @@ pub struct Next<'a, C> {
     terminal: &'a dyn ErasedTerminal<C>,
     context: &'a C,
     route: Option<Route<'a>>,
+    /// The problem policy each refusal along the chain is rendered under.
+    ///
+    /// Eight bytes in every interceptor's future, which holds the `Next` it
+    /// is handed until it runs it.
+    problems: crate::__private::Refusing,
 }
 
 impl<C> std::fmt::Debug for Next<'_, C> {
@@ -606,7 +655,15 @@ impl<'a, C: Sync + 'static> Next<'a, C> {
             terminal,
             context,
             route,
+            problems: crate::__private::Refusing::default(),
         }
+    }
+
+    /// Renders each refusal along the chain under `problems`, the policy
+    /// the router installed.
+    pub(crate) fn with_problems(mut self, problems: Option<crate::error::members::Policy>) -> Self {
+        self.problems = crate::__private::Refusing(problems);
+        self
     }
 
     /// Runs the rest of the chain.
@@ -628,11 +685,15 @@ impl<'a, C: Sync + 'static> Next<'a, C> {
     /// timer such as `tokio::time::timeout` starts after that work, which,
     /// being synchronous, it could never have interrupted.
     pub fn run(self, request: Request) -> impl Future<Output = Continued<()>> + Send + 'a {
+        // The policy rides in the interceptor's arm, the only one reading it.
+        // It widens nothing here, the terminal arm's tag fitting in the
+        // pointer's niche, but leaves no niche for an enum around this future.
         enum Rest<I, T> {
-            Interceptor(I),
+            Interceptor(I, crate::__private::Refusing),
             Terminal(T),
         }
 
+        let problems = self.problems;
         let mut rest = match self.remaining.split_first() {
             Some((head, remaining)) => {
                 let next = Self {
@@ -640,8 +701,9 @@ impl<'a, C: Sync + 'static> Next<'a, C> {
                     terminal: self.terminal,
                     context: self.context,
                     route: self.route,
+                    problems,
                 };
-                Rest::Interceptor((**head).intercept(request, self.context, next))
+                Rest::Interceptor((**head).intercept(request, self.context, next), problems)
             }
             None => Rest::Terminal(self.terminal.call(request, self.context)),
         };
@@ -649,7 +711,9 @@ impl<'a, C: Sync + 'static> Next<'a, C> {
         // Both arms are boxed, so polling them in place needs no pinning here.
         std::future::poll_fn(move |context| {
             match &mut rest {
-                Rest::Interceptor(intercepted) => intercepted.as_mut().poll_settle(context),
+                Rest::Interceptor(intercepted, problems) => {
+                    intercepted.as_mut().poll_settle(context, *problems)
+                }
                 Rest::Terminal(terminal) => terminal.as_mut().poll(context),
             }
             .map(Continued::new)
