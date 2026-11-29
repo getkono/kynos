@@ -8,7 +8,7 @@ use kynos_openapi::{RefOr, StatusPattern, model::body::mime_names};
 use crate::{
     error::problem::Problem,
     http::{HeaderValue, Response, StatusCode, body::Body, header},
-    response::{IntoResponse, Responses, codec::json_bytes, status},
+    response::{IntoResponse, Responses, codec::json_bytes, headers::declares, status},
     schema::registry::Registry,
 };
 
@@ -114,7 +114,8 @@ pub fn describe<T: Responses>(
 /// the variant's entry still lacks a representation or header the failure
 /// declares (a unit variant's empty 404 beside a held type's problem, say),
 /// it gains them, and the failure's description is appended after a `"; "`,
-/// less any sentence the entry's already holds.
+/// less any sentence the entry's already holds. A header the entry declares in
+/// another case is not lacking (RFC 9110 section 5.1).
 /// A `$ref` entry on either side is kept as is.
 pub fn join(responses: &mut kynos_openapi::Responses, failures: &kynos_openapi::Responses) {
     responses.union_from(failures);
@@ -135,7 +136,7 @@ pub fn join(responses: &mut kynos_openapi::Responses, failures: &kynos_openapi::
             }
         }
         for (name, header) in &incoming.headers {
-            if !declared.headers.contains_key(name) {
+            if !declares(declared, name) {
                 declared.headers.insert(name.clone(), header.clone());
                 gained = true;
             }
