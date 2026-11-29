@@ -671,6 +671,31 @@ macro_rules! numeric {
 
 numeric!(i8, i16, i32, i64, u8, u16, u32, u64, f32, f64);
 
+/// Emits [`Numeric`] for each `NonZero` width that has a schema, as the
+/// integer it holds.
+macro_rules! numeric_nonzero {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl Numeric for $ty {
+                fn number(&self) -> Option<f64> {
+                    self.get().number()
+                }
+            }
+        )+
+    };
+}
+
+numeric_nonzero!(
+    std::num::NonZeroI8,
+    std::num::NonZeroI16,
+    std::num::NonZeroI32,
+    std::num::NonZeroI64,
+    std::num::NonZeroU8,
+    std::num::NonZeroU16,
+    std::num::NonZeroU32,
+    std::num::NonZeroU64,
+);
+
 impl Textual for String {
     fn text(&self) -> Option<&str> {
         Some(self)

@@ -1029,6 +1029,7 @@ mod checking {
     use std::{
         borrow::Cow,
         collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+        num::{NonZeroI8, NonZeroI16, NonZeroU8, NonZeroU32, NonZeroU64},
         sync::Arc,
     };
 
@@ -1036,7 +1037,7 @@ mod checking {
         __private::constraints::{aliased, is_multiple, max_length, minimum, unique_items},
         schema::{
             MapKey, Nullable, Schema,
-            constraints::{Items, Pointer, Textual, UniqueItems, Violations},
+            constraints::{Items, Numeric, Pointer, Textual, UniqueItems, Violations},
             registry::Registry,
         },
     };
@@ -1118,6 +1119,33 @@ mod checking {
 
         assert_eq!(Box::new("ab".to_owned()).text(), Some("ab"));
         assert_eq!(Arc::new("ab".to_owned()).text(), Some("ab"));
+    }
+
+    /// A numeric bound on a `NonZero` field holds the integer it carries, so
+    /// `#[schema(maximum = 10)] NonZeroU32` checks both sides of its range.
+    #[test]
+    fn a_nonzero_is_bounded_as_the_integer_it_holds() {
+        assert_eq!(NonZeroU8::MAX.number(), Some(255.0));
+        assert_eq!(NonZeroI8::MIN.number(), Some(-128.0));
+        assert_eq!(NonZeroU64::MIN.number(), Some(1.0));
+
+        let mut violations = Violations::new();
+        minimum(
+            &NonZeroU32::MIN,
+            2.0,
+            Pointer::root().member("n"),
+            &mut violations,
+        );
+        minimum(
+            &NonZeroI16::MIN,
+            -1.0,
+            Pointer::root().member("m"),
+            &mut violations,
+        );
+        assert_eq!(
+            violations.into_failures().into_keys().collect::<Vec<_>>(),
+            ["/m", "/n"]
+        );
     }
 
     #[test]
