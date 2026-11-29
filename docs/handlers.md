@@ -16,6 +16,7 @@ An argument that contributes nothing to the contract says so, by implementing
 | [`ConnectInfo`](../crates/kynos/src/extract/connection.rs) | nothing | it is a property of the connection, not the API |
 | [`Connection`](../crates/kynos/src/extract/connection.rs) | nothing | it is the connection itself — peer, local address, TLS — not the API |
 | [`Forwarded`](../crates/kynos/src/http/forwarded.rs) | nothing | it is what the deployment's proxies say about the connection, not the API |
+| [`Option<AssignedId>`](../crates/kynos/src/middleware/request_id.rs) | nothing | the header it arrives in is the covering `RequestId`'s to describe; an operation no `RequestId` covers reads `None` |
 | [`Draining`](../crates/kynos/src/server/lifecycle.rs) | nothing | it is the server's state, not the API |
 | [`Readiness`](../crates/kynos/src/server/lifecycle.rs) | nothing | it is the server's state, not the API; a probe's 503 is its own operation's to declare |
 
@@ -99,7 +100,7 @@ There is no way to choose a status at run time.
 | --- | --- | --- |
 | [`NoContent`](../crates/kynos/src/response/status.rs) | 204 | |
 | [`Created<T>`](../crates/kynos/src/response/status.rs) | 201 | `location` is a required field, not an option |
-| [`Accepted<T>`](../crates/kynos/src/response/status.rs) | 202 | |
+| [`Accepted<T, L>`](../crates/kynos/src/response/status.rs) | 202 | `Accepted::at` makes `L` a `Location`, the status monitor; `Accepted::new` leaves it `()` |
 | [`Redirect<CODE>`](../crates/kynos/src/response/status.rs) | `CODE` | 301, 302, 303, 307 or 308 only |
 | [`WithHeaders<T, H>`](../crates/kynos/src/response/headers.rs) | `T`'s | `H` implements `HeaderParams`, usually by deriving it, so `Response.headers` is complete |
 
@@ -118,18 +119,28 @@ content rather than choosing between promises it did not make — including
 where only one of them carries content, since the others reach the same status
 carrying none.
 
-`Created` and `Redirect` both carry a
+`Created`, `Redirect` and `Accepted::at` carry a
 [`Location`](../crates/kynos/src/response/status.rs), which exists because a
 route attribute's `relative_uri` and a `Link`'s `uri` return an `http::Uri`,
 and neither that type
 nor `String` is Kynos's to write a conversion between. Naming the concept is
-what lets a typed URI arrive without a call-site conversion. Both wrappers
-declare the header `required`, so a `Location` is an RFC 9110 field value by
+what lets a typed URI arrive without a call-site conversion. Each declares
+the header `required`, so a `Location` is an RFC 9110 field value by
 construction: a string is checked by `TryFrom` or `parse`, a literal by
 `Location::from_static` (at compile time in a `const`), and a URI needs no
 check. Refusing at construction rather than dropping the field when sending
 keeps the description true. Nothing beyond the field is validated: a
 `Location` value is a URI reference, and relative forms are legal.
+
+A 202 may point at a status monitor (RFC 9110 §15.3.3) or not, so whether it
+does is `Accepted`'s second type parameter rather than an `Option` field. A
+description is read from the type alone, and an optional field would leave
+every `Accepted<T>` declaring a `Location` it may never send, and `at` unable
+to declare one required. `Accepted<T>` declares none and sends none;
+`Accepted<T, Location>` declares it required and always sends it. Returning
+`Accepted::at` from a handler typed `Accepted<T>` does not compile, so the
+signature is the promise. `AcceptedLocation` is sealed over `()` and
+`Location`, since each state decides a header the description declares.
 
 `Redirect<CODE>` is bounded on `(): ValidRedirectCode<CODE>`, a witness
 implemented for exactly those five codes. Both the trait and `()` are foreign to
@@ -183,8 +194,11 @@ A body's media type is its type's. `Json<T>` is `application/json`;
 under the `application/json` or `+json` type its marker names, so two versions
 of a document are two distinct types in one `OneOf` or `Negotiated` rather than
 a branch on a header. [`TextAs<M>`](../crates/kynos/src/extract/body/text_as.rs)
-is `Text` under the `text/*` type its marker names; it decodes only UTF-8, so a
-marker stating another charset fails the build.
+is `Text` under the type its marker names; it decodes only UTF-8, so a marker
+stating another charset fails the build. That type is `text/*` unless the marker
+states `charset=utf-8`, which is how a text format registered elsewhere, such
+as `application/openmetrics-text`, is carried: RFC 6657's UTF-8 default reaches
+only `text/*`, so elsewhere the charset is the only evidence the body is text.
 
 Putting a body under a media type is a ladder of three rungs, each taken only
 when the one before cannot carry the body:

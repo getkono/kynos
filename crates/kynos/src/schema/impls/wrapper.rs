@@ -1,6 +1,6 @@
-//! Transparent wrappers, and the one that adds nullability.
+//! Transparent wrappers, and the two that add nullability.
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use kynos_openapi::{
     ComponentName, Schema as OpenApiSchema,
@@ -8,8 +8,8 @@ use kynos_openapi::{
 };
 
 use crate::schema::{
-    Schema,
-    constraints::{Pointer, Violations},
+    Nullable, Schema,
+    constraints::{ConstraintProblem, Pointer, Violations},
     flatten::{AdmitsAny, ClosedFlatten, Flatten, OpenMap},
     impls::with_object,
     registry::Registry,
@@ -50,7 +50,7 @@ pub(crate) fn nullable(schema: OpenApiSchema) -> OpenApiSchema {
 /// question, answered by the `required` list the derive builds.
 impl<T: Schema> Schema for Option<T> {
     // `null` breaks no bound, so every failure is `T`'s.
-    const CONSTRAINT_TYPE: Option<&'static str> = T::CONSTRAINT_TYPE;
+    const CONSTRAINT_PROBLEM: Option<ConstraintProblem> = T::CONSTRAINT_PROBLEM;
 
     fn schema(registry: &mut Registry) -> OpenApiSchema {
         nullable(registry.resolve::<T>())
@@ -63,12 +63,28 @@ impl<T: Schema> Schema for Option<T> {
     }
 }
 
+/// A merge-patch member, described as `Option<T>` is: whether it may be left
+/// out is the `required` list's answer, which the derive gives it.
+impl<T: Schema> Schema for Nullable<T> {
+    const CONSTRAINT_PROBLEM: Option<ConstraintProblem> = T::CONSTRAINT_PROBLEM;
+
+    fn schema(registry: &mut Registry) -> OpenApiSchema {
+        Option::<T>::schema(registry)
+    }
+
+    fn check_constraints(&self, at: Pointer<'_>, violations: &mut Violations) {
+        if let Nullable::Value(value) = self {
+            value.check_constraints(at, violations);
+        }
+    }
+}
+
 /// Emits a delegating implementation for a wrapper with no wire form of its own.
 macro_rules! transparent {
     ($($ty:ident),+ $(,)?) => {
         $(
-            impl<T: Schema> Schema for $ty<T> {
-                const CONSTRAINT_TYPE: Option<&'static str> = T::CONSTRAINT_TYPE;
+            impl<T: Schema + ?Sized> Schema for $ty<T> {
+                const CONSTRAINT_PROBLEM: Option<ConstraintProblem> = T::CONSTRAINT_PROBLEM;
 
                 fn schema(registry: &mut Registry) -> OpenApiSchema {
                     T::schema(registry)
@@ -87,8 +103,44 @@ macro_rules! transparent {
 }
 
 // `name` delegates too, so a `Box<User>` and a `User` are one component; and
-// `CONSTRAINT_TYPE`, so one answers as the other does.
+// `CONSTRAINT_PROBLEM`, so one answers as the other does. Over unsized `T`
+// too, so `Box<str>` and `Arc<[T]>` are `str`'s and `[T]`'s answer.
 transparent!(Box, Arc);
+
+// A borrow is what it points at, as `Box` is, unsized `T` included. Any
+// lifetime: a schema describes a type, never how long one of its values lives.
+impl<T: Schema + ?Sized> Schema for &T {
+    const CONSTRAINT_PROBLEM: Option<ConstraintProblem> = T::CONSTRAINT_PROBLEM;
+
+    fn schema(registry: &mut Registry) -> OpenApiSchema {
+        T::schema(registry)
+    }
+
+    fn name() -> Option<ComponentName> {
+        T::name()
+    }
+
+    fn check_constraints(&self, at: Pointer<'_>, violations: &mut Violations) {
+        T::check_constraints(*self, at, violations);
+    }
+}
+
+// Borrowed or owned, the wire form is `B`'s: serde writes either as `B`.
+impl<B: Schema + ToOwned + ?Sized> Schema for Cow<'_, B> {
+    const CONSTRAINT_PROBLEM: Option<ConstraintProblem> = B::CONSTRAINT_PROBLEM;
+
+    fn schema(registry: &mut Registry) -> OpenApiSchema {
+        B::schema(registry)
+    }
+
+    fn name() -> Option<ComponentName> {
+        B::name()
+    }
+
+    fn check_constraints(&self, at: Pointer<'_>, violations: &mut Violations) {
+        B::check_constraints(self, at, violations);
+    }
+}
 
 // The flatten markers carry across as `T`'s answer. Written out rather than in
 // `transparent!`, so rustc's unsatisfied-trait notes do not name the macro.

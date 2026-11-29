@@ -322,6 +322,126 @@ fn each_event_of_a_stream_is_written_as_its_own_record() {
     assert_eq!(&third[..], b"data: 5\n\n");
 }
 
+/// A tagged payload, implementing by hand what `#[derive(Schema)]` would.
+#[derive(serde::Serialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+enum Phase {
+    Started,
+    Stopped { code: u8 },
+}
+
+impl crate::schema::SerdeTagged for Phase {
+    const TAG: &'static str = "phase";
+    const VARIANTS: &'static [&'static str] = &["started", "stopped"];
+
+    fn variant(&self) -> &'static str {
+        match self {
+            Self::Started => "started",
+            Self::Stopped { .. } => "stopped",
+        }
+    }
+}
+
+impl crate::schema::Schema for Phase {
+    fn schema(_: &mut crate::schema::registry::Registry) -> kynos_openapi::Schema {
+        kynos_openapi::Schema::of_type(kynos_openapi::model::schema::types::SchemaType::Object)
+    }
+}
+
+/// A tagged event is sent under its payload's variant, keeping every field it
+/// was given, bare or as a `Result`'s `Ok`.
+#[test]
+fn a_tagged_event_is_named_by_its_payloads_variant() {
+    use super::SseItem;
+
+    let tagged = || {
+        Event::tagged(Phase::Stopped { code: 3 })
+            .id("7")
+            .retry(Duration::from_millis(5))
+            .comment("bye")
+    };
+    let Ok(bare) = tagged().into_event();
+    let carried = Ok::<_, std::io::Error>(tagged())
+        .into_event()
+        .expect("an `Ok` item");
+
+    for event in [bare, carried] {
+        assert_eq!(
+            &encode(&event).expect("an encodable event")[..],
+            b": bye\nevent: stopped\nid: 7\nretry: 5\ndata: {\"phase\":\"stopped\",\"code\":3}\n\n"
+        );
+    }
+
+    let Ok(started) = Event::tagged(Phase::Started).into_event();
+    assert_eq!(started.event.as_deref(), Some("started"));
+}
+
+/// A stream that never yields, standing for any stream of `I`.
+struct Never<I>(std::marker::PhantomData<I>);
+
+impl<I> crate::response::stream::Stream for Never<I> {
+    type Item = I;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<I>> {
+        std::task::Poll::Ready(None)
+    }
+}
+
+/// The `event` member of the `itemSchema` a stream of `I` declares, and the
+/// members it requires.
+fn described_event<I>() -> (serde_json::Value, serde_json::Value)
+where
+    I: super::SseItem,
+    I::Data: crate::schema::Schema,
+{
+    use crate::response::Responses;
+
+    let described = serde_json::to_value(super::Sse::<Never<I>>::responses(
+        &mut crate::schema::registry::Registry::new(),
+    ))
+    .expect("serializable responses");
+    let item = &described["200"]["content"]["text/event-stream"]["itemSchema"];
+    (
+        item["properties"]["event"].clone(),
+        item["required"].clone(),
+    )
+}
+
+/// A stream of tagged events names every value `event` takes, and requires
+/// it, since each event carries one; bare or as a `Result`'s `Ok` alike.
+#[test]
+fn a_tagged_stream_describes_each_name_its_events_carry() {
+    let tagged = (
+        serde_json::json!({ "type": "string", "enum": ["started", "stopped"] }),
+        serde_json::json!(["data", "event"]),
+    );
+
+    assert_eq!(described_event::<super::TaggedEvent<Phase>>(), tagged);
+    assert_eq!(
+        described_event::<Result<super::TaggedEvent<Phase>, std::io::Error>>(),
+        tagged
+    );
+}
+
+/// The control: an event names itself, or nothing, so its stream declares any
+/// string `event` may leave out, whatever its payload's tag.
+#[test]
+fn an_untagged_stream_describes_any_name() {
+    let free = (
+        serde_json::json!({ "type": "string" }),
+        serde_json::json!(["data"]),
+    );
+
+    assert_eq!(described_event::<Event<Phase>>(), free);
+    assert_eq!(
+        described_event::<Result<Event<Phase>, std::io::Error>>(),
+        free
+    );
+}
+
 /// A zero interval re-arms the keep-alive timer at the instant it fired, so an
 /// idle stream would write heartbeat records back to back. It is refused where
 /// it is configured rather than discovered on a live connection.

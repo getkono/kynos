@@ -21,6 +21,13 @@ pub(super) enum RequestBody {
     /// Never a chunk, nor an end.
     #[cfg(feature = "server")]
     Stalled,
+    /// These octets, unless empty, then never a chunk nor an end.
+    #[cfg(feature = "server")]
+    StalledAfter(Bytes),
+    /// A chunk of spaces whenever polled, never an end, so an operation's own
+    /// limit is what stops the read, one octet past it, whatever that limit
+    /// is.
+    Endless,
 }
 
 impl RequestBody {
@@ -32,18 +39,20 @@ impl RequestBody {
             Self::Streamed(chunks) => chunks.as_mut().poll_next(context),
             #[cfg(feature = "server")]
             Self::Stalled => Poll::Pending,
+            #[cfg(feature = "server")]
+            Self::StalledAfter(first) if first.is_empty() => Poll::Pending,
+            #[cfg(feature = "server")]
+            Self::StalledAfter(first) => Poll::Ready(Some(std::mem::take(first))),
+            Self::Endless => Poll::Ready(Some(Bytes::from_static(&SPACES))),
         }
     }
 
     /// Whether this is the body [`TestRequest::stalled_body`] sends.
     ///
     /// [`TestRequest::stalled_body`]: crate::test::TestRequest::stalled_body
+    #[cfg(feature = "server")]
     pub(super) const fn is_stalled(&self) -> bool {
-        match self {
-            #[cfg(feature = "server")]
-            Self::Stalled => true,
-            _ => false,
-        }
+        matches!(self, Self::Stalled)
     }
 }
 
@@ -54,9 +63,19 @@ impl fmt::Debug for RequestBody {
             Self::Streamed(_) => formatter.debug_tuple("Streamed").finish_non_exhaustive(),
             #[cfg(feature = "server")]
             Self::Stalled => formatter.write_str("Stalled"),
+            #[cfg(feature = "server")]
+            Self::StalledAfter(first) => {
+                formatter.debug_tuple("StalledAfter").field(first).finish()
+            }
+            Self::Endless => formatter.write_str("Endless"),
         }
     }
 }
+
+/// The octets one chunk of an [`Endless`](RequestBody::Endless) body
+/// carries: spaces, which are insignificant before a JSON value, so no reader
+/// refuses them as malformed before its limit refuses them as too many.
+static SPACES: [u8; 64 * 1024] = [b' '; 64 * 1024];
 
 /// A request body read as hyper reads one: frame by frame, and under a
 /// declared length exactly that many octets end it, nothing past them is read,

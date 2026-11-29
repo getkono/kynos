@@ -1,14 +1,23 @@
 //! Request tracing: the one standard way to log at the operation level.
 
-use crate::{http, middleware::Observer, router::operation::Route};
+use crate::{
+    http,
+    middleware::{Abandonment, Exchange, Observer, request_id::AssignedId},
+    router::operation::Route,
+};
 
 /// Emits a `tracing` event for each end of an operation.
 ///
-/// Both carry `method`, `matched_path`, `operation_id` and `request_id`; the
-/// closing one adds `status` and `latency`. The opening event's `method` is the
+/// Both carry `method`, `matched_path` and `operation_id`; the closing one
+/// adds `status`, `latency` and `request_id`, which the opening one carries
+/// only when it has an identifier to name. The opening event's `method` is the
 /// request's; the closing one's is the matched operation's, so it joins with
 /// `operation_id` on its own line: `GET` for a `HEAD` that a `GET` answers, and
-/// the same placeholder as `matched_path` where nothing matched.
+/// the request's own where nothing matched.
+///
+/// A request dropped before its response head closes with a `request
+/// abandoned` event instead, at the opening event's level, carrying the same
+/// `method`, `matched_path` and `operation_id` and the `latency` to the drop.
 ///
 /// Handler bodies use plain `tracing::info!` and inherit whatever span the
 /// application established. A 5xx a derived `ApiError` answers with logs its
@@ -19,8 +28,11 @@ use crate::{http, middleware::Observer, router::operation::Route};
 /// [`RequestId`](super::request_id::RequestId) assigning an identifier. Its
 /// `request_id` is the one the client sent where
 /// [`correlating`](Trace::correlating) names a `RequestId` that echoes it, and
-/// empty otherwise, since an identifier `RequestId` replaces is not the
-/// request's. The closing event carries the identifier the response does.
+/// the field is left out otherwise, since an identifier `RequestId` replaces
+/// is not the request's. The closing event carries the
+/// [`AssignedId`] the response does, whatever header group `RequestId` was
+/// given, and an empty one where no `RequestId` reached it, even if a header
+/// of the same name is present.
 ///
 /// The two agree only on operations that `RequestId` covers and reaches. The
 /// opening event cannot know whether it will: where a trusting `RequestId` is
@@ -40,6 +52,8 @@ use crate::{http, middleware::Observer, router::operation::Route};
 #[derive(Clone, Debug)]
 pub struct Trace {
     level: Level,
+    /// The closing event's level by status; `level` where unset.
+    closing: Option<fn(http::StatusCode) -> Level>,
     recorded: &'static [&'static str],
     correlation: &'static [&'static str],
     trust_client: bool,
@@ -102,10 +116,15 @@ pub const REDACTED: &[&str] = &[
 
 impl Trace {
     /// Traces every operation at [`Level::Info`].
+    ///
+    /// Its events stand alone; [`span`](Trace::span) also wraps the chain in
+    /// one `request` span carrying the request id, which the handler's own
+    /// events and spans inherit.
     #[must_use]
     pub fn new() -> Self {
         Self {
             level: Level::Info,
+            closing: None,
             recorded: &[],
             correlation: DEFAULT_CORRELATION,
             trust_client: false,
@@ -116,7 +135,10 @@ impl Trace {
     ///
     /// Pass the [`RequestId`](super::request_id::RequestId) the router mounts:
     /// the header names and whether an inbound identifier is echoed are read
-    /// from it, so the two cannot disagree on either setting. Which operations
+    /// from it, so the two cannot disagree on either setting. Only what
+    /// precedes the assignment reads them, the opening event and a span
+    /// mounted outside `RequestId`; whatever follows it reads the
+    /// [`AssignedId`] instead. Which operations
     /// it covers is not read: `Trace` observes every one, so see [`Trace`] for
     /// where the two events can still differ. Without this, `Trace` assumes
     /// [`RequestId::new`](super::request_id::RequestId::new).
@@ -145,12 +167,15 @@ impl Trace {
 
     /// The identifier the opening event carries: the inbound one `RequestId`
     /// echoes, under the first declared name present as it reads it, or none.
-    fn inbound<'a>(&self, headers: &'a http::HeaderMap) -> &'a str {
+    ///
+    /// `None` leaves the field off the event, since `tracing` records nothing
+    /// for it; an empty value is none too, so the event never logs `""`.
+    fn inbound<'a>(&self, headers: &'a http::HeaderMap) -> Option<&'a str> {
         if !self.trust_client {
-            return "";
+            return None;
         }
 
-        self.present(headers)
+        Some(self.present(headers)).filter(|id| !id.is_empty())
     }
 
     /// The identifier `headers` carry under the first correlation name
@@ -163,23 +188,49 @@ impl Trace {
             .unwrap_or_default()
     }
 
-    /// The identifier the closing event carries: the one the response does,
-    /// which `RequestId` writes under every declared name.
-    fn assigned<'a>(&self, headers: &'a http::HeaderMap) -> &'a str {
-        self.correlation
-            .first()
-            .and_then(|name| headers.get(*name))
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-    }
-
     /// Sets the level events are emitted at.
     ///
-    /// A panic is always reported at `ERROR`, whatever this says.
+    /// The opening event and a [`span`](Trace::span) are emitted at it, and
+    /// so is the closing one unless [`level_for`](Trace::level_for) chooses
+    /// its level instead, whichever of the two is called first. A panic is
+    /// always reported at `ERROR`, whatever this says.
     #[must_use]
     pub fn level(mut self, level: Level) -> Self {
         self.level = level;
         self
+    }
+
+    /// Chooses the closing `response sent` event's level from the status
+    /// being sent, so a server failure can be logged louder than a success.
+    ///
+    /// Only the closing event reads it: the opening event and a
+    /// [`span`](Trace::span) open before any status exists, and stay at
+    /// [`level`](Trace::level). Called again, the last rule wins.
+    ///
+    /// A function rather than a closure, so `Trace` stays one cloneable type;
+    /// a closure that captures nothing is one.
+    ///
+    /// ```
+    /// use kynos::middleware::trace::{Level, Trace};
+    ///
+    /// let trace = Trace::new().level_for(|status| {
+    ///     if status.is_server_error() {
+    ///         Level::Error
+    ///     } else {
+    ///         Level::Info
+    ///     }
+    /// });
+    /// # let _ = trace;
+    /// ```
+    #[must_use]
+    pub fn level_for(mut self, level: fn(http::StatusCode) -> Level) -> Self {
+        self.closing = Some(level);
+        self
+    }
+
+    /// The level the closing event for `status` is emitted at.
+    fn closing(&self, status: http::StatusCode) -> Level {
+        self.closing.map_or(self.level, |level| level(status))
     }
 
     /// Records request headers matching these names on the `request received`
@@ -211,9 +262,9 @@ impl Trace {
     /// It is an [`Interceptor`](super::Interceptor), so it covers what is
     /// mounted inside it and nothing outside; mount it first to cover the
     /// whole chain. `request_id` is the identifier the request carries when
-    /// the span opens, so mount it after the [`RequestId`] that
-    /// [`correlating`](Trace::correlating) names: the identifier is then the
-    /// one `RequestId` assigned, and before it, whatever the client sent.
+    /// the span opens, so mount it after the [`RequestId`]: the identifier is
+    /// then the [`AssignedId`], and before it, whatever the client sent under
+    /// the names [`correlating`](Trace::correlating) read.
     /// A request the client abandons before the chain answers closes the span
     /// without `status` or `latency_ms`.
     ///
@@ -244,6 +295,8 @@ impl Trace {
         TraceSpan {
             callsite: SpanCallsite::interned(self.level, fields),
             trace: self,
+            parent: None,
+            on_open: None,
         }
     }
 
@@ -298,25 +351,45 @@ impl<C> Observer<C> for Trace {
         );
     }
 
-    fn on_response(
-        &self,
-        response: &http::Response,
-        route: Option<Route<'_>>,
-        elapsed: std::time::Duration,
-    ) {
+    fn on_response(&self, exchange: &Exchange<'_>, context: &C) {
+        let _ = context;
+        let (response, route) = (exchange.response, exchange.route);
+
         emit!(
-            self.level,
-            method = %route.map_or(UNMATCHED, |route| route.method().as_wire_str()),
+            self.closing(response.status()),
+            method = %closing_method(exchange.method, route),
             matched_path = route.map_or(UNMATCHED, |route| route.path()),
             operation_id = route.map_or(UNMATCHED, |route| route.operation_id()),
             status = response.status().as_u16(),
-            latency = ?elapsed,
-            request_id = self.assigned(response.headers()),
+            latency = ?exchange.elapsed,
+            request_id = AssignedId::of_response(response)
+                .and_then(AssignedId::as_str)
+                .unwrap_or_default(),
             "response sent",
         );
     }
 
-    fn on_panic(&self, payload: &(dyn std::any::Any + Send), route: Option<Route<'_>>) {
+    fn on_abandoned(&self, abandonment: &Abandonment<'_>, context: &C) {
+        let _ = context;
+        let route = abandonment.route;
+
+        emit!(
+            self.level,
+            method = %closing_method(abandonment.method, route),
+            matched_path = route.map_or(UNMATCHED, |route| route.path()),
+            operation_id = route.map_or(UNMATCHED, |route| route.operation_id()),
+            latency = ?abandonment.elapsed,
+            "request abandoned",
+        );
+    }
+
+    fn on_panic(
+        &self,
+        payload: &(dyn std::any::Any + Send),
+        route: Option<Route<'_>>,
+        context: &C,
+    ) {
+        let _ = context;
         // Always `ERROR`, so no level filter hides a panic.
         tracing::error!(
             matched_path = route.map_or(UNMATCHED, |route| route.path()),
@@ -325,6 +398,12 @@ impl<C> Observer<C> for Trace {
             "handler panicked",
         );
     }
+}
+
+/// The `method` a closing event names: the matched operation's, so it joins
+/// with `operation_id`, and the request's own where nothing matched.
+fn closing_method<'a>(method: &'a http::Method, route: Option<Route<'_>>) -> &'a str {
+    route.map_or(method.as_str(), |route| route.method().as_wire_str())
 }
 
 /// What a panic payload says, when it is one of the two shapes `panic!` makes.
@@ -342,19 +421,138 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
 ///
 /// Reads, adds and answers nothing, so mounting it changes no operation's
 /// description.
-#[derive(Clone)]
-pub struct TraceSpan {
+///
+/// `G` is what [`parent_from`](TraceSpan::parent_from)'s function returns, and
+/// `()` until it is called.
+pub struct TraceSpan<G = ()> {
     trace: Trace,
     callsite: &'static SpanCallsite,
+    /// Called just before the span is created; what it returns is dropped
+    /// right after.
+    parent: Option<fn(&http::Request) -> G>,
+    /// Called inside the span once it is open, before the chain runs.
+    on_open: Option<fn(&http::Request)>,
 }
 
-impl std::fmt::Debug for TraceSpan {
+// By hand, since a derive would ask `G: Clone` of a type only a function
+// pointer names.
+impl<G> Clone for TraceSpan<G> {
+    fn clone(&self) -> Self {
+        Self {
+            trace: self.trace.clone(),
+            callsite: self.callsite,
+            parent: self.parent,
+            on_open: self.on_open,
+        }
+    }
+}
+
+impl<G> std::fmt::Debug for TraceSpan<G> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("TraceSpan")
             .field("trace", &self.trace)
             .field("fields", &self.callsite.declared)
+            .field("parent_from", &self.parent.is_some())
+            .field("on_open", &self.on_open.is_some())
             .finish()
+    }
+}
+
+impl<G> TraceSpan<G> {
+    /// Creates each span while what `attach` returns for the request is held,
+    /// so the span takes its parent from the trace context the request
+    /// carries.
+    ///
+    /// `attach` is called with the request just before the span is created,
+    /// and what it returns is dropped right after, before anything inside the
+    /// span runs: hold a propagator's context guard there, and a layer that
+    /// reads the current context when a span is created, as
+    /// `tracing-opentelemetry`'s does, makes the caller's span its parent.
+    /// Neither `tracing` nor any propagator's types appear here, so the
+    /// propagation format stays the application's choice.
+    ///
+    /// It is called only where the span is created: a subscriber that filters
+    /// the span out, by [`level`](Trace::level) or otherwise, skips it. The
+    /// guard needs no `Send` bound, since no `.await` comes between taking
+    /// and dropping it. Called again, the last function wins. A function
+    /// rather than a closure, for the reason
+    /// [`level_for`](Trace::level_for) gives.
+    ///
+    /// A `traceparent` is an assertion by whoever sent it: believing one from
+    /// an untrusted client lets it join any trace whose identifier it guesses.
+    /// Attach the caller's context only where something in front of the
+    /// service sets or vets it.
+    ///
+    /// ```
+    /// use kynos::{http, middleware::trace::Trace};
+    /// use opentelemetry::{propagation::Extractor, trace::TraceContextExt as _};
+    ///
+    /// /// The request's headers as a propagator reads them.
+    /// struct Headers<'a>(&'a http::HeaderMap);
+    ///
+    /// impl Extractor for Headers<'_> {
+    ///     fn get(&self, key: &str) -> Option<&str> {
+    ///         self.0.get(key).and_then(|value| value.to_str().ok())
+    ///     }
+    ///
+    ///     fn keys(&self) -> Vec<&str> {
+    ///         self.0.keys().map(http::HeaderName::as_str).collect()
+    ///     }
+    /// }
+    ///
+    /// let span = Trace::new().span(&[]).parent_from(|request| {
+    ///     let parent = opentelemetry::global::get_text_map_propagator(|propagator| {
+    ///         propagator.extract(&Headers(request.headers()))
+    ///     });
+    ///     // A request with no valid `traceparent` starts a trace of its own.
+    ///     parent
+    ///         .span()
+    ///         .span_context()
+    ///         .is_valid()
+    ///         .then(|| parent.attach())
+    /// });
+    /// # let _ = span;
+    /// ```
+    #[must_use]
+    pub fn parent_from<H: 'static>(self, attach: fn(&http::Request) -> H) -> TraceSpan<H> {
+        TraceSpan {
+            trace: self.trace,
+            callsite: self.callsite,
+            parent: Some(attach),
+            on_open: self.on_open,
+        }
+    }
+
+    /// Calls `hook` with the request inside each span once it is open, before
+    /// anything mounted inside it runs.
+    ///
+    /// For what a span can take only once it exists: a field recorded with
+    /// `tracing::Span::current().record(..)`, or a parent set after creation
+    /// by a layer that accepts one then. A field must be declared by
+    /// [`span`](Trace::span)'s list for a record to land.
+    ///
+    /// Like [`parent_from`](TraceSpan::parent_from)'s function, it is called
+    /// only where the span is created. Called again, the last hook wins.
+    ///
+    /// ```
+    /// use kynos::middleware::trace::Trace;
+    ///
+    /// let span = Trace::new().span(&["tenant"]).on_open(|request| {
+    ///     if let Some(tenant) = request
+    ///         .headers()
+    ///         .get("x-tenant")
+    ///         .and_then(|value| value.to_str().ok())
+    ///     {
+    ///         tracing::Span::current().record("tenant", tenant);
+    ///     }
+    /// });
+    /// # let _ = span;
+    /// ```
+    #[must_use]
+    pub fn on_open(mut self, hook: fn(&http::Request)) -> Self {
+        self.on_open = Some(hook);
+        self
     }
 }
 
@@ -504,7 +702,17 @@ impl Level {
     }
 }
 
-impl TraceSpan {
+impl<G> TraceSpan<G> {
+    /// The identifier the span opens with: the one a `RequestId` outside it
+    /// assigned, or, with none, whatever the client sent under the names
+    /// [`correlating`](Trace::correlating) read.
+    fn request_id<'a>(&self, request: &'a http::Request) -> &'a str {
+        match AssignedId::of(request) {
+            Some(assigned) => assigned.as_str().unwrap_or_default(),
+            None => self.trace.present(request.headers()),
+        }
+    }
+
     /// The span for `request`, or a disabled one where nothing listens.
     fn open(&self, request: &http::Request, route: Option<Route<'_>>) -> tracing::Span {
         use tracing::field::Value;
@@ -527,6 +735,9 @@ impl TraceSpan {
         let recorded =
             (!self.trace.recorded.is_empty()).then(|| self.trace.recorded(request.headers()));
 
+        // Held while the span is created, and dropped before anything runs in it.
+        let _parent = self.parent.map(|attach| attach(request));
+
         tracing::Span::new(
             metadata,
             &fields.value_set(&[
@@ -539,10 +750,7 @@ impl TraceSpan {
                     &operation_id,
                     Some(&route.map_or(UNMATCHED, |route| route.operation_id()) as &dyn Value),
                 ),
-                (
-                    &request_id,
-                    Some(&self.trace.present(request.headers()) as &dyn Value),
-                ),
+                (&request_id, Some(&self.request_id(request) as &dyn Value)),
                 (
                     &headers,
                     recorded.as_ref().map(|recorded| recorded as &dyn Value),
@@ -552,10 +760,12 @@ impl TraceSpan {
     }
 }
 
-impl<C: Sync + 'static> super::Interceptor<C> for TraceSpan {
+impl<C: Sync + 'static, G: 'static> super::Interceptor<C> for TraceSpan<G> {
     type Reads = ();
     type Adds = ();
     type Short = std::convert::Infallible;
+
+    const READS_BODY: bool = false;
 
     // The span is entered around `next.run` as well as around its future, so
     // the inner interceptors' work before their futures is inside it too.
@@ -571,7 +781,15 @@ impl<C: Sync + 'static> super::Interceptor<C> for TraceSpan {
         let _ = (reads, context);
         let started = std::time::Instant::now();
         let span = self.open(&request, next.route());
-        let run = span.in_scope(|| next.run(request)).instrument(span);
+        let on_open = self.on_open.filter(|_| !span.is_disabled());
+        let run = span
+            .in_scope(|| {
+                if let Some(hook) = on_open {
+                    hook(&request);
+                }
+                next.run(request)
+            })
+            .instrument(span);
 
         async move {
             let mut run = std::pin::pin!(run);

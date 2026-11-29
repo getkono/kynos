@@ -5,7 +5,10 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote, quote_spanned};
 use syn::{Ident, spanned::Spanned};
 
-use super::{Constant, Extension, Failure, Transparent};
+use super::{
+    Constant, Extension, Failure, Transparent,
+    written::{self, Described},
+};
 use crate::derive::common::optional;
 
 /// The `responses` body: one response per distinct status, over the `Problem`
@@ -18,12 +21,23 @@ use crate::derive::common::optional;
 /// described by this enum's own declarations of the variants it holds. A
 /// status no kept failure answers with is left out, and so is the `Problem`
 /// component until one does.
+///
+/// A status `described` writes a description of is described by it, once the
+/// transparent variants' responses have joined theirs, so it is what the
+/// whole enum says of that status.
 pub(super) fn responses(
     failures: &[&Failure],
     statuses: &[u16],
     delegates: &[&Transparent],
+    described: &[Described],
     filtered: bool,
 ) -> TokenStream2 {
+    let text = |status: u16| {
+        described
+            .iter()
+            .find(|described| described.status == status)
+            .map(|described| described.text.as_str())
+    };
     // Whether the variant is described, as an expression of the body.
     let kept = |variant: Option<&Ident>| match variant {
         Some(variant) if filtered => {
@@ -43,21 +57,25 @@ pub(super) fn responses(
             .iter()
             .map(|failure| kept(failure.variant.as_ref()))
             .collect();
-        entry(*status, &declaring, &kept)
+        entry(*status, text(*status), &declaring, &kept)
     });
 
+    // A held error's lone branch is titled at each of these first, as the
+    // description that said its title is about to be written over.
+    let written = described.iter().map(|described| described.status);
+    let written = quote!(&[#(#written),*]);
     let handed_over = delegates.iter().map(|delegate| {
-        let ty = &delegate.ty;
         let kept = kept(Some(&delegate.variant));
-        // As for a headers group: the type's path is spanned, the bindings
-        // are not.
-        let inner = quote_spanned!(ty.span()=> <#ty as ::kynos::response::Responses>::responses);
+        let held = delegate.responses();
         quote! {
             if #kept {
-                ::kynos::__private::problem::union_responses(&mut responses, &#inner(registry));
+                ::kynos::__private::problem::union_responses(&mut responses, #held, #written);
             }
         }
     });
+    // A held error's description joins the enum's on a status both answer
+    // with, so the enum's own is written again over the union.
+    let rewritten = written::rewritten(described, delegates);
 
     let keep = filtered.then(|| {
         quote! {
@@ -79,13 +97,73 @@ pub(super) fn responses(
         let mut responses = ::kynos::openapi::Responses::new();
         #(#entries)*
         #(#handed_over)*
+        #rewritten
         responses
     }
 }
 
+impl Transparent {
+    /// The responses it declares, as an expression reading `registry`.
+    fn responses(&self) -> TokenStream2 {
+        let ty = &self.ty;
+        match &self.of {
+            // As for a headers group: the type's path is spanned, the
+            // bindings are not.
+            None => {
+                let inner = quote_spanned! {ty.span()=>
+                    <#ty as ::kynos::__private::problem::HeldError>::responses
+                };
+                quote!(#inner(registry))
+            }
+            Some(of) => super::variant_of::described_as(ty, of),
+        }
+    }
+}
+
+impl Failure {
+    /// The headers this failure declares, as an expression reading
+    /// `registry`: its group, `()` where it has none, joined by its delay.
+    fn group(&self) -> TokenStream2 {
+        let group = self.headers.as_ref().map_or_else(
+            || quote!(::kynos::__private::problem::headers::<()>(registry)),
+            |field| {
+                let ty = &field.ty;
+                // Only the path is spanned to the field: `registry` keeps the
+                // derive's hygiene context, wherever the type's tokens came
+                // from.
+                let headers = quote_spanned!(ty.span()=>
+                    ::kynos::__private::problem::headers::<#ty>
+                );
+                quote!(#headers(registry))
+            },
+        );
+
+        // The delay joins the failure's own group, so it is required where
+        // every failure answering with the status sends it.
+        let Some(field) = &self.retry_after else {
+            return group;
+        };
+        let ty = &field.ty;
+        let with = quote_spanned!(ty.span()=>
+            ::kynos::__private::problem::with_retry_after::<#ty>
+        );
+        quote! {{
+            let mut __kynos_group = #group;
+            #with(registry, &mut __kynos_group);
+            __kynos_group
+        }}
+    }
+}
+
 /// The statement describing `status`, answered by `declaring`, each described
-/// where its expression in `kept` holds, and the status only where one does.
-fn entry(status: u16, declaring: &[&&Failure], kept: &[TokenStream2]) -> TokenStream2 {
+/// where its expression in `kept` holds, and the status only where one does;
+/// under `described` where the enum wrote its description.
+fn entry(
+    status: u16,
+    described: Option<&str>,
+    declaring: &[&&Failure],
+    kept: &[TokenStream2],
+) -> TokenStream2 {
     // Each kept failure's members are resolved into a list of their own,
     // which its branch borrows.
     let lists = declaring
@@ -130,32 +208,22 @@ fn entry(status: u16, declaring: &[&&Failure], kept: &[TokenStream2]) -> TokenSt
                 }
             }
         });
+    let described = optional(described);
     let response = quote! {
-        ::kynos::__private::problem::response(__kynos_schema, #status, &__kynos_branches)
+        ::kynos::__private::problem::response(
+            __kynos_schema,
+            #status,
+            #described,
+            &__kynos_branches,
+        )
     };
 
-    let describe = if declaring.iter().all(|failure| failure.headers.is_none()) {
-        quote! {
-            responses = responses.with(#status, #response);
-        }
-    } else {
+    let describe = if declaring.iter().any(|failure| failure.sends_headers()) {
         // One group per kept failure, `()` where it sends none, so a
         // header only some of them send is declared without being
         // required.
         let groups = declaring.iter().zip(kept).map(|(failure, kept)| {
-            let group = failure.headers.as_ref().map_or_else(
-                || quote!(::kynos::__private::problem::headers::<()>(registry)),
-                |field| {
-                    let ty = &field.ty;
-                    // Only the path is spanned to the field: `registry`
-                    // keeps the derive's hygiene context, wherever the
-                    // type's tokens came from.
-                    let headers = quote_spanned!(ty.span()=>
-                        ::kynos::__private::problem::headers::<#ty>
-                    );
-                    quote!(#headers(registry))
-                },
-            );
+            let group = failure.group();
             quote! {
                 if #kept {
                     __kynos_groups.push(#group);
@@ -171,6 +239,10 @@ fn entry(status: u16, declaring: &[&&Failure], kept: &[TokenStream2]) -> TokenSt
                 ::kynos::__private::problem::declare_headers(&mut response, &__kynos_groups);
                 response
             });
+        }
+    } else {
+        quote! {
+            responses = responses.with(#status, #response);
         }
     };
 

@@ -13,21 +13,23 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
 };
 
 use kynos::{
     Router,
     error::rejection::AuthRejection,
-    extract::body::text::Text,
-    http::{Request, Response, StatusCode, header},
-    middleware::{Continued, Interceptor, Next, Observer, limits::body_size::BodySize},
+    extract::{body::text::Text, params::query::Query},
+    http::{Request, StatusCode, header},
+    middleware::{
+        Continued, Covers, Exchange, Interceptor, Next, Observer,
+        limits::body_size::{BodySize, BodySizeExceeded},
+    },
     response::status::NoContent,
     router::{group::Group, operation::Route},
     security::{
-        Authenticates, Authenticator,
+        Authenticates, Authenticator, Head,
         auth::{Auth, MaybeAuth},
-        carrier::ApiKey,
+        carrier::{ApiKey, presented::Presented},
     },
 };
 
@@ -71,9 +73,16 @@ struct UploadKey;
 struct Keys;
 
 impl Authenticator<UploadKey, Gate> for Keys {
-    async fn authenticate(&self, presented: ApiKey, gate: &Gate) -> Result<Holder, AuthRejection> {
+    type Error = AuthRejection;
+
+    async fn authenticate(
+        &self,
+        presented: Presented<ApiKey>,
+        _: Head<'_>,
+        gate: &Gate,
+    ) -> Result<Holder, AuthRejection> {
         gate.checks.fetch_add(1, Ordering::SeqCst);
-        match presented.as_str() {
+        match presented.require()?.as_str() {
             "k_ok" => Ok(Holder),
             "k_panic" => panic!("the credential store failed"),
             _ => Err(AuthRejection::unauthenticated()),
@@ -137,9 +146,9 @@ struct Heard(Arc<AtomicUsize>);
 impl Observer<Gate> for Heard {
     fn on_request(&self, _: &Request, _: Option<Route<'_>>, _: &Gate) {}
 
-    fn on_response(&self, _: &Response, _: Option<Route<'_>>, _: Duration) {}
+    fn on_response(&self, _: &Exchange<'_>, _: &Gate) {}
 
-    fn on_panic(&self, _: &(dyn Any + Send), _: Option<Route<'_>>) {
+    fn on_panic(&self, _: &(dyn Any + Send), _: Option<Route<'_>>, _: &Gate) {
         self.0.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -163,8 +172,10 @@ async fn feed(MaybeAuth(holder): MaybeAuth<UploadKey>) -> Text {
     )
 }
 
-/// Takes no guard at all.
+/// Takes no guard at all, and says so, as its group's guarded operations
+/// require.
 #[kynos::get("/open")]
+#[kynos::public]
 async fn open() -> NoContent {
     NoContent
 }
@@ -233,6 +244,32 @@ async fn the_guard_runs_between_the_interceptors_either_side_of_the_call() {
     assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
     assert_eq!(gate.passed(), ["outer"]);
     assert_eq!(gate.checks(), 0, "an absent key is refused unasked");
+}
+
+/// A malformed key is not absence: ahead of the interceptors too, the
+/// authenticator is asked, once, and its refusal is the 401 the request gets.
+#[tokio::test]
+async fn a_malformed_key_is_the_authenticators_to_refuse() {
+    let gate = Gate::default();
+    let group = Group::new("/api")
+        .intercept(Witness("outer"))
+        .guard_first()
+        .intercept(Witness("inner"));
+    let service = served!(group, gate);
+
+    let refused = post(&service, "/api/uploads")
+        .header("x-api-key", "k_ok")
+        .header("x-api-key", "k_proxy")
+        .call()
+        .await;
+
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        refused.field(header::WWW_AUTHENTICATE.as_str()).as_deref(),
+        Some("ApiKey")
+    );
+    assert_eq!(gate.passed(), ["outer"]);
+    assert_eq!(gate.checks(), 1, "a key sent twice is asked about, once");
 }
 
 /// An admitted request is checked once, ahead of the interceptors, and the
@@ -341,6 +378,131 @@ async fn an_operation_without_a_guard_keeps_its_chain() {
 
     assert_eq!(open.status, StatusCode::NO_CONTENT);
     assert_eq!(gate.passed(), ["inner"]);
+}
+
+// --- Beside an interceptor covering only bodies -----------------------------
+
+/// Records that a request passed through it, as [`Witness`] does, and covers
+/// only the operations that read a body; declares a 413 it never answers, so
+/// the description shows where it covers.
+struct BodyWitness(&'static str);
+
+impl Interceptor<Gate> for BodyWitness {
+    type Reads = ();
+    type Adds = ();
+    type Short = BodySizeExceeded;
+
+    const COVERS: Covers = Covers::BodyReading;
+
+    async fn intercept(
+        &self,
+        request: Request,
+        (): (),
+        gate: &Gate,
+        next: Next<'_, Gate>,
+    ) -> Result<Continued, BodySizeExceeded> {
+        gate.passed.lock().expect("an unpoisoned log").push(self.0);
+        Ok(next.run(request).await)
+    }
+}
+
+/// Reads the head alone behind the key, through an extractor after the guard.
+#[kynos::get("/mine")]
+async fn mine(Auth(_): Auth<UploadKey>, Query(_): Query<Page>) -> NoContent {
+    NoContent
+}
+
+/// What `/mine` reads from the request target.
+#[derive(kynos::Schema, kynos::QueryParams)]
+struct Page {
+    page: Option<u32>,
+}
+
+/// A guard takes no part in whether a handler reads a body: behind one, as
+/// without, only the operation whose last argument reads the body is covered.
+#[test]
+fn a_guard_leaves_what_a_handler_reads_to_its_other_arguments() {
+    let document = Router::new()
+        .group(
+            Group::new("/api")
+                .intercept(BodyWitness("body"))
+                .mount(kynos::routes![upload, feed, open, mine]),
+        )
+        .openapi()
+        .expect("a describable router");
+
+    for (path, covered) in [
+        ("/api/uploads", true),
+        ("/api/feed", false),
+        ("/api/open", false),
+        ("/api/mine", false),
+    ] {
+        let item = &document.paths.items[path];
+        let (_, operation) = item.operations().next().expect("one operation");
+        assert_eq!(
+            operation.responses.responses.contains_key("413"),
+            covered,
+            "{path}"
+        );
+    }
+}
+
+/// A guard run first keeps its point among the interceptors that cover an
+/// operation once one covering only bodies is left out of it.
+#[tokio::test]
+async fn a_guard_run_first_keeps_its_point_beside_an_interceptor_left_out() {
+    let gate = Gate::default();
+    let group = Group::new("/api")
+        .intercept(Witness("outer"))
+        .guard_first()
+        .intercept(BodyWitness("inner"));
+    let service = served!(group, gate);
+
+    let refused = get(&service, "/api/feed")
+        .header("x-api-key", "k_wrong")
+        .call()
+        .await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(gate.passed(), ["outer"]);
+    assert_eq!(gate.checks(), 1);
+
+    let admitted = post(&service, "/api/uploads")
+        .header("x-api-key", "k_ok")
+        .header("content-type", "text/plain")
+        .body("payload")
+        .call()
+        .await;
+    assert_eq!(admitted.status, StatusCode::NO_CONTENT);
+    assert_eq!(gate.passed(), ["outer", "outer", "inner"]);
+    assert_eq!(gate.checks(), 2);
+}
+
+/// A guard run first reads the head alone, so one covering only bodies
+/// mounted above it still leaves an operation reading none: the guard is
+/// checked, and the interceptor above it never runs.
+#[tokio::test]
+async fn a_guard_run_first_reads_no_body_for_an_interceptor_above_it() {
+    let gate = Gate::default();
+    let service = Router::new()
+        .group(
+            Group::new("/api")
+                .intercept(BodyWitness("body"))
+                .guard_first()
+                .mount(kynos::routes![mine]),
+        )
+        .build(gate.clone())
+        .expect("a describable router");
+
+    let admitted = get(&service, "/api/mine")
+        .header("x-api-key", "k_ok")
+        .header("content-length", "4")
+        .body("left")
+        .call()
+        .await;
+
+    assert_eq!(admitted.status, StatusCode::NO_CONTENT);
+    assert_eq!(gate.checks(), 1);
+    assert!(gate.passed().is_empty(), "{:?}", gate.passed());
 }
 
 // --- Scopes, nested --------------------------------------------------------

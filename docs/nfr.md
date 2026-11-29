@@ -44,7 +44,7 @@ Currently wired: `cargo-nextest`, `cargo-llvm-cov`, `cargo-hack`, `convco`,
 `gungraun` over Valgrind, `cargo-fuzz`, rustdoc with
 `missing_docs = "deny"`, and `cargo-semver-checks` — the last through both
 release-plz, at default features and fail-open, and `mise run semver:check`, at
-every feature — `cargo-deny`, `cargo-public-api` on `KYNOS_NIGHTLY`'s
+every feature — `cargo-deny`, `cargo-public-api` on `KYNOS_API_NIGHTLY`'s
 rustdoc, and `cargo-edit`'s `cargo upgrade`, as a report. Not yet present:
 `cargo-udeps`. `criterion` is not on this list and will not be: benchmarks live
 in `kynos-bench`.
@@ -181,6 +181,7 @@ exercises them: a description the corpus does not contain is not covered.
 | correctness | A route with no expressible template is recorded rather than described | [`tests/unchecked.rs`](../crates/kynos/tests/unchecked.rs) asserting a catch-all takes no `paths` key and reaches `x-kynos-opaque-routes` | `enforced` |
 | operability | Metric labels derive from operation IDs, never request paths | [`tests/dispatch.rs`](../crates/kynos/tests/dispatch.rs) asserting `MatchedPath` is the template rather than the request target, so two concrete paths under one template produce one label | `enforced` |
 | correctness | The description a service serves is the description it emits | [`tests/docs.rs`](../crates/kynos/tests/docs.rs), byte-comparing the description route's body against `Router::openapi`'s JSON, and asserting a nested mount moves both routes and the page's pointer with them | `enforced` |
+| correctness | The `HEAD` a `GET` describes declares no response carrying content (RFC 9110 §9.3.2), a `$ref` to a component a `map_openapi` edit adds included, and a `HEAD` an edit rewrote is left as the edit wrote it | `a_described_head_is_its_get_without_content`, `a_described_heads_ref_to_an_edited_in_component_is_inlined_without_content`, `a_head_a_covered_get_describes_is_a_covered_reference`, `a_heads_ref_beside_a_copied_one_is_inlined_without_content` and `a_described_head_an_edit_rewrote_or_removed_is_left_as_edited` in [`tests/description.rs`](../crates/kynos/tests/description.rs); `a_derived_heads_range_ref_to_an_edited_in_component_is_left_out` in [`router/tests.rs`](../crates/kynos/src/router/tests.rs) | `enforced` for the `HEAD` the router derived; `by-design` for one an edit rewrote, which is the application's account of it ([`routing.md`](routing.md#application-level-policies)) |
 
 **The first instruction counts say where a request's work goes, and it is
 rarely routing.** First recorded at rustc 1.97.1 on an AMD EPYC 9V45;
@@ -276,8 +277,8 @@ do not pay.
 counted the same way on one connection with a per-request allocation counter,
 is 14 blocks and 10129 bytes through Kynos and 13 and 9200 through axum 0.8
 over the same hyper; both pay the 8 KiB buffer. Kynos allocates 989 bytes
-axum does not — the dispatch and endpoint futures (432 and 320, below), the
-routing record (120), the read deadline axum's `serve` does not arm (96), the
+axum does not — the dispatch and endpoint futures (440 and 320, below), the
+routing record (112), the read deadline axum's `serve` does not arm (96), the
 handler's own string (13) and the `Connection` handle (8) — and axum 60 Kynos
 does not. Without hyper's buffer, Kynos allocates 1897 bytes a request to
 axum's 968, the near-2× `kynos-bench`'s first sessions recorded against
@@ -306,22 +307,22 @@ decision.** DHAT over `alloc_counter_agreement.static_match`, the same request
 | Was | Site | Decision |
 | --- | --- | --- |
 | 264 B | the handler's future, boxed again by the endpoint's terminal | **removed**: with no interceptors of its own an endpoint awaits the handler in place, inside the box its own future already has |
-| 16 B, 48 B → 88 B → 120 B | `MatchedPath` and `Forwarded`, each its own extension | **merged**: the router inserts one record holding the matched path, the captures and the resolved origin, read back through `MatchedPath`, `Path`, `Forwarded` (an argument, or `Forwarded::of` from a `&Request`) and `ByClientAddress`; a capture's own insert goes the same way. The record's one block is **kept** |
+| 16 B, 48 B → 88 B → 120 B → 112 B | `MatchedPath` and `Forwarded`, each its own extension | **merged**: the router inserts one record holding the matched path, the captures and the resolved origin, read back through `MatchedPath`, `Path`, `Forwarded` (an argument, or `Forwarded::of` from a `&Request`) and `ByClientAddress`; a capture's own insert goes the same way. The record's one block is **kept** |
 | 32 B, 148 B | the extension map's box and its table, on first insert | **kept**: any extension costs them, and a request from the server already pays both for its `Connection` |
-| 1928 B → 1904 B → 432 B | the dispatch future, boxed by `Service::call` | **kept**: unboxing it needs a public bound; narrowed below |
+| 1928 B → 1904 B → 432 B → 440 B | the dispatch future, boxed by `Service::call` | **kept**: unboxing it needs a public bound; narrowed below |
 | 920 B → 912 B → 536 B → 320 B | the endpoint's future, boxed by `DynEndpoint` | **kept**: it is the erasure every operation in one table needs; narrowed below |
 
 **Five remain, and none is the router's to remove.** They are
 [`requests.tsv`](../crates/kynos-profile/requests.tsv)'s 1052 bytes for that
-row: the map's box and table (32 and 148), the record (120), and the dispatch
-and endpoint futures (432 and 320).
+row: the map's box and table (32 and 148), the record (112), and the dispatch
+and endpoint futures (440 and 320).
 
 - The dispatch future is boxed because `Service<C>` erases it, and generic
   code calls `Service::call` under no bound on `C`, as `examples/csrf.rs`'s
   `send` and the server's own `serve_http` do. Returning `serve`'s future
   unboxed names one that is `Send` only for `C: Send + Sync + 'static`, so it
   needs that bound on `call`: a breaking change, and the one that would remove
-  the block, carrying its 432 bytes inline in every future awaiting `call`.
+  the block, carrying its 440 bytes inline in every future awaiting `call`.
 - An inline slot instead of either box, used when the future fits, stores an
   erased value in place. Writing one here needs `unsafe`, which the workspace
   forbids. Taking a vetted one, the way `alloc_counter` keeps that rule
@@ -375,11 +376,31 @@ layer's continuation and panic recovery are started on the call, and recovery
 boxes what it guards then, so a future that awaits it reserves a pointer. The
 closure returns `serve`'s future rather than awaiting it, and `Service::call`
 returns the box itself, so the request is routed, and every observer told,
-when it is called rather than when it is first polled. The box holds 432
+when it is called rather than when it is first polled. The box holds 440
 bytes, from 2208 in a Linux test build at rustc 1.97.1 at both feature sets,
-and the future a caller holds is the box's 16-byte pointer.
+and the future a caller holds is the box's 16-byte pointer. The request's
+method, which an observer is handed on the response or the abandonment after
+the chain consumed the request, widens it by nothing: one a description can
+declare sits in a byte of the routing tag's padding, where the `HEAD` flag
+was, and any other token, always refused 501, behind a pointer. The problem
+policy an interceptor's refusal is rendered under widens it by 8, from 432,
+since the refusal is rendered where its interceptor's future settles and
+nowhere is the policy closer
+([`errors.md`](errors.md#the-policy-over-the-problems-kynos-renders)). The
+chain's own future holds the pointer in its interceptor arm and stays 24
+bytes, the terminal arm's tag fitting in the pointer's niche; the 8 is the
+tag the choice between a recovered and an unguarded chain needs once that
+niche is spent. The pointer also rides down the chain in each `Next`, which
+every interceptor's future holds until it runs it, so each interceptor's box
+is 8 bytes wider too: `scenarios.layers_4` and `layers_8` measured 40 and 72
+heap bytes more than before the policy, on one host, and every request 18
+program instructions more, plus about 7 per interceptor. Holding the pointer
+once in each interceptor's box, beside the future it settles, would need pin
+projection, so `unsafe` or a new dependency; reading it from the request's
+extensions at each level would trade those bytes for a lookup per
+interceptor.
 [`router/dispatch/tests.rs`](../crates/kynos/src/router/dispatch/tests.rs)
-holds the box to under two requests everywhere and to its 432 on Linux, where
+holds the box to under two requests everywhere and to its 440 on Linux, where
 only the crate can name it.
 
 **The endpoint's future holds one.** An endpoint splits the request before
@@ -393,8 +414,8 @@ for it. A handler taking nothing boxes 320 bytes, from 536 when
 `Endpoint::call` and the handler each kept a request of their own, and 808
 before that; one taking a JSON body boxes 584, from 576 before the handler
 kept the head it lent the body extractor, to render that extractor's
-rejection with the members `Router::problem_members` installs
-([`errors.md`](errors.md#members-on-the-problems-kynos-renders)), and from
+rejection under the policy `Router::problems` installs
+([`errors.md`](errors.md#the-policy-over-the-problems-kynos-renders)), and from
 632, 1528 and 1800 before that. What it holds past the head is the codec's
 read: the body, its first frame, and the buffer later frames are joined into.
 [`tests/alloc.rs`](../crates/kynos/tests/alloc.rs) holds the first to under
@@ -463,13 +484,13 @@ rewrite.
 | --- | --- | --- | --- |
 | reliability | No extractor panics on any input | `cargo-fuzz` targets in [`fuzz/`](../fuzz/), one per hand-written parser of untrusted input, each asserting no panic and a round trip or an independent oracle where one exists; [`fuzz.yml`](../.github/workflows/fuzz.yml) searches each nightly, and [`full.yml`](../.github/workflows/full.yml) replays the committed [`fuzz/corpus/`](../fuzz/corpus/) | `enforced` for Kynos's own parsers of client input, each header field and body framing a client controls having a target: a committed input that panics or breaks its oracle fails the release, and a new one found by the search fails the nightly job, which no merge waits on, and lands as a bug fix whose input joins the corpus ([`testing.md`](testing.md#fuzzing) gives the reason the search gates nothing). A codec whose parser is a dependency's (`serde_json`, `serde_html_form`, `multer`'s part framing, `prost`) is not fuzzed here, though what Kynos builds on one is, such as the strict JSON reader over `serde_json`. [`testing.md`](testing.md#fuzzing) lists them |
 | security | Header count and header-list size are bounded by default | The driver is configured from [`Http1Config`](../crates/kynos/src/server/protocol/http1.rs) and [`Http2Config`](../crates/kynos/src/server/protocol/http2.rs) on every connection; [`server/tests.rs`](../crates/kynos/src/server/tests.rs) asserts over a real socket that a head at the default and at a configured HTTP/1 header count is served and one field more is answered 431, and that an HTTP/2 header list past the default and past a configured size is answered 431 on its stream | `enforced` |
-| security | Every buffered request body is capped by default, the cap is declared wherever a body is read, and a mounted limit replaces it per operation | [`tests/limits.rs`](../crates/kynos/tests/limits.rs) asserting a 2 MiB default refuses at default+1 counted and declared, accepts at the default, declares its 413 only on operations reading a body, is raised past itself by a `BodySize` on one operation, and holds for multipart, where a text part is also refused past `TEXT_PART_LIMIT` under any body limit and a closed form refuses an undeclared part before reading it; a mounted limit asserted at limit+1 and refused from a declared length before the body is read; [`json_lines/tests.rs`](../crates/kynos/src/extract/body/json_lines/tests.rs) bounding a streamed body as a whole, counted, cut mid-frame and declared, and `read_all` with it | `enforced`; `planned` for the allocation bound |
+| security | Every buffered request body is capped by default, the cap is declared wherever a body is read, and a mounted limit replaces it per operation | [`tests/limits.rs`](../crates/kynos/tests/limits.rs) asserting a 2 MiB default refuses at default+1 counted and declared, accepts at the default, declares its 413 only on operations reading a body, is raised past itself by a `BodySize` on one operation, and holds for multipart, where a text part is also refused past `TEXT_PART_LIMIT` under any body limit and a closed form refuses an undeclared part before reading it; a mounted limit asserted at limit+1 and refused from a declared length before the body is read, and, at router, group and endpoint scope, declaring its 413 and its deadline's 408 only on operations reading a body while leaving an operation reading none, and every fallback, unrefused under any declared length, and `Decompression`, whose limit is the route's, held to the same: declaring its 400, 413 and 415 only on operations reading a body and leaving a head-only operation and every fallback to ignore a coding it cannot decode; [`tests/interceptors.rs`](../crates/kynos/tests/interceptors.rs) asserting, at router, group, merged-router and endpoint scope, that an interceptor covering bodies above one that may read the body covers, runs on and declares on every operation and fallback beneath it, and above one that reads only the head or below one that reads the body covers only the operations whose handler reads one, and above one that may read the body but is itself left off a fallback leaves that fallback alone, with [`tests/assets.rs`](../crates/kynos/tests/assets.rs) and [`tests/docs.rs`](../crates/kynos/tests/docs.rs) holding the asset and docs routes uncovered; [`json_lines/tests.rs`](../crates/kynos/src/extract/body/json_lines/tests.rs) bounding a streamed body as a whole, counted, cut mid-frame and declared, and `read_all` with it | `enforced`; `planned` for the allocation bound |
 | security | Per-IP connection caps | — | `absent`, and recorded below and in [`middleware.md`](middleware.md#what-bounds-a-request-before-an-interceptor-runs): a connection is counted before any header is read, and `Router::trusted_proxies` applies only after routing. A per-IP request rate, `RateLimit` keyed `ByClientAddress`, is the supported bound |
 | correctness | Every Rust type expressible as a handler input has a valid JSON Schema projection | Property test over a macro fixture set, validated against 3.1 and 3.2 validators | `planned` |
 | dx | Every rejection produces an error naming the field and the fix | `trybuild` UI tests, plus [`error/rejection/tests.rs`](../crates/kynos/src/error/rejection/tests.rs) counting every variant and asserting each renders a sentence rather than a debug dump | `enforced` for the counting; `planned` for the snapshots |
-| correctness | A member `Router::problem_members` installs is sent on every problem whose response declares it, and declared on every response whose problem sends it | [`tests/problem_members.rs`](../crates/kynos/tests/problem_members.rs) validating each refusal's body with `assert_conformance` against the schema requiring the members; a hidden `IntoResponse` and `Responses` pair that a type overrides both halves of or neither | `enforced` for extractor and guard rejections, an interceptor's `Reads` 400, an asset endpoint's 416, the router's fallbacks and a CORS preflight's 405 and 501; `absent` for a returned rejection, a ranged `Delivery`'s 416, an interceptor's own refusal and a recovered panic's 500, which carry none and declare none, each for the reason [`errors.md`](errors.md#members-on-the-problems-kynos-renders) records |
+| correctness | The type, title and members the policy `Router::problems` installs are sent on every problem whose response declares them, and declared on every response whose problem sends them | [`tests/problem_policy.rs`](../crates/kynos/tests/problem_policy.rs) validating each refusal's body with `assert_conformance` against the schema narrowing its `type` and requiring the members; an identity read from the origin and status alone, which is all the description knows; a hidden `IntoResponse` and `Responses` pair, and a hidden `ShortCircuit` pair, that a type overrides both halves of or neither | `enforced` for extractor and guard rejections, an interceptor's `Reads` 400, an asset endpoint's 416, the router's fallbacks, a CORS preflight's 405 and 501, every refusal an interceptor Kynos ships answers with, and a recovered panic's 500; `absent` for a returned rejection, a ranged `Delivery`'s 416 and an application's own `Short`, which are sent and declared as without a policy, each for the reason [`errors.md`](errors.md#the-policy-over-the-problems-kynos-renders) records |
 | security | A credential is read from the field its scheme declared, and from no other | `Carries` is emitted by the same derive as `describe`, so the two are one text; [`tests/matrix.rs`](../crates/kynos/tests/matrix.rs) drives a derived API-key carrier to 200, 401 and 403 over a live service | `enforced` |
-| security | An authenticator cannot read a request field the scheme did not declare | Structural: `Authenticator::authenticate` receives `S::Presented` and is never given the request | `enforced` |
+| security | An authenticator receives its credential from the carrier its scheme's description was written from, and a malformed one is never treated as absence | Structural: `Authenticator::authenticate` receives `Presented<S::Presented>`, which `Carries::present` alone builds; [`carrier/tests.rs`](../crates/kynos/src/security/carrier/tests.rs) classifies every malformed field by its reason, and [`security/auth/tests.rs`](../crates/kynos/src/security/auth/tests.rs) hands a malformed credential to the authenticator under `Auth` and `MaybeAuth` alike and absence only from an optional carrier | `enforced` for the credential; `absent` for the rest of the request head, which `Head` hands the authenticator by design, as [`security.md`](security.md#why-the-authenticator-sees-the-head) records |
 | security | A header a carrier reads beside its credential is declared on every operation a guard naming the scheme covers, required only where every admitted request presents that credential | A derived `reads = T` writes `SecurityScheme::reads` and the carrier from one `T`; [`tests/derives.rs`](../crates/kynos/tests/derives.rs) reads the group only beside a presented credential and declares it, and [`security/auth/tests.rs`](../crates/kynos/src/security/auth/tests.rs) declares it required under `Auth`, `Scoped` and `AllOf` and optional under `MaybeAuth` and `AnyOf`. A hand-written `Carries` reading more than its credential is held to its own override | `enforced` for a derived carrier; `absent` for a hand-written one, which the type system cannot tie to its declaration |
 | performance | An opt-in body codec's added allocations on an operation that mounts it are at most a recorded number, in both directions | [`tests/alloc_codecs.rs`](../crates/kynos/tests/alloc_codecs.rs), taking each codec against the same service's bodyless floor, its `Binary<OctetStream>` transport floor and its bodyless responding floor | `enforced` |
 | performance | What mounting an opt-in payload codec costs a linked artifact is recorded and compared | `mise run cost:codecs` over [`cost/codec.rs`](../crates/kynos/cost/codec.rs), which mounts one operation each way per codec above a transport floor, with `.text` deltas against the committed [`cost/codec.tsv`](../crates/kynos/cost/codec.tsv) | `partial`: a release is refused only for numbers nobody recorded, never a pull request for a cost, and **no ceiling is set** — the figures in [`cost/codec.tsv`](../crates/kynos/cost/codec.tsv) are a first recorded measurement in the sense [Thresholds](#thresholds) requires, and none of them yet supports one |
@@ -583,7 +604,9 @@ resolves.
 | correctness | An interceptor scoped to methods runs on, and is declared on, only the operations whose method it names, with an undeclared `HEAD` covered exactly when `GET` is | `a_method_scoped_interceptor_runs_only_on_the_methods_it_names`, `an_undeclared_head_is_covered_exactly_when_get_is` and `a_method_scoped_interceptor_is_declared_only_on_the_methods_it_names` in [`tests/interceptors.rs`](../crates/kynos/tests/interceptors.rs); the `guard_first` point recounted per operation in `router/group/tests.rs` | `enforced` |
 | correctness | Two scoped interceptors are compared for a collision only where their methods overlap, since disjoint methods cover no operation in common | the passing and `compile_fail` doctests on `Group::intercept_when`; `interceptors_scoped_to_disjoint_methods_never_meet_on_an_operation` in [`tests/interceptors.rs`](../crates/kynos/tests/interceptors.rs); `two_sets_overlap_exactly_where_they_share_a_method` in `router/group/tests.rs` | `enforced` at compile time, by method set rather than by mounted operation: overlapping sets collide even where no operation declares a shared method ([`middleware.md`](middleware.md#the-order-a-chain-runs-in)) |
 | correctness | An interceptor attaches exactly the header group it declared, and that group writes only the names it declared | `with_headers` on `Continued<()>` alone, pinned by `interceptor_attaches_an_undeclared_header`; the encode-subset `debug_assert` in the one writer, pinned by `a_group_encoding_an_undeclared_field_is_refused` | `enforced` in debug; the assert is compiled out of release |
-| correctness | An interceptor's described response headers land on the responses its `ADDS_ON` names, including those declared after it is described | `an_interceptors_response_header_is_declared_where_a_consumer_resolves_it`, `an_interceptor_adding_on_every_response_is_declared_on_each_one` and `an_interceptor_adding_on_problems_is_declared_on_problem_responses_alone` in [`tests/description.rs`](../crates/kynos/tests/description.rs), over an operation whose 408 and 500 are declared after the interceptor | `enforced` for where the declaration is filed; `by-design` that `Every` and `Problems` are the author's claim, which the framework does not narrow to the responses that pass through the interceptor ([`middleware.md`](middleware.md#declaring-is-not-describing)) |
+| correctness | An interceptor's described response headers land on the responses its `ADDS_ON` names, including those declared after it is described, and never on the 500 of a panic recovered around it | `an_interceptors_response_header_is_declared_where_a_consumer_resolves_it`, `an_interceptor_adding_on_every_response_is_declared_on_each_one` and `an_interceptor_adding_on_problems_is_declared_on_problem_responses_alone` in [`tests/description.rs`](../crates/kynos/tests/description.rs), over an operation whose 408 and 500 are declared after the interceptor; the `a_placement_*` tests there for the router's, an endpoint's and both recoveries, an endpoint's guard a `guard_first` runs ahead, and a 500 the operation also declares | `enforced` for where the declaration is filed and for the recovered 500; `by-design` that `Every` and `Problems` are otherwise the author's claim, which the framework does not narrow to the responses that pass through the interceptor ([`middleware.md`](middleware.md#declaring-is-not-describing)) |
+| correctness | A `Stamp`'s group reaches every response beneath it, replacing a value the chain set, and is described as its value on every response a covered operation declares, a shared Kynos refusal's included, but the 500 of a panic recovered around it | `a_stamp_reaches_every_response_beneath_it`, `what_is_answered_outside_a_stamp_goes_without_it`, `a_stamped_group_is_described_on_every_response_as_its_value` and `a_refusal_shared_beyond_a_stamp_is_named_apart` in [`tests/middleware.rs`](../crates/kynos/tests/middleware.rs); `a_placement_leaves_the_500_a_recovery_around_it_answers`, `a_placement_reaches_the_500_an_endpoint_inside_it_recovers` and `a_placement_declares_a_500_a_recovery_shares_as_optional`, `an_interceptor_adding_on_every_response_or_problems_files_on_a_ref_every_referrer_shares` and `a_ref_an_uncovered_operation_shares_is_copied_where_the_header_rides` in [`tests/description.rs`](../crates/kynos/tests/description.rs) | `enforced` beneath it, on a response the application declares by `$ref` included; `by-design` that an interceptor mounted outside it answers without the group, which `Placement::Every` overstates ([`middleware.md`](middleware.md#stamped-headers)) |
+| performance | A `Stamp` encodes its group once, where it is constructed, and never per response | `a_stamp_encodes_its_group_once` in [`tests/middleware.rs`](../crates/kynos/tests/middleware.rs), counting encodes across requests; the per-request insert is the profile's `interceptors.stamp` row | `enforced` |
 | correctness | An endpoint-scoped interceptor reaching a router through an `Endpoints` collection is checked | — | `absent`, and recorded in [`middleware.md`](middleware.md#what-the-compile-time-check-still-cannot-see): a collection erases what its members carry, and a build-time backstop would need a declaration method on the public `Endpoint` trait — the `contribution` method the design refuses. Use `routes!`. |
 | correctness | Two interceptors covering one operation never write one response header when either writes it from a short circuit | — | `by-design`, and recorded in [`middleware.md`](middleware.md#what-the-framework-computes-and-what-it-does-not): a `Short` response's headers are in no `const`, so `Retry-After` written from a 429 is compared against nothing. A `HEADERS` const on `ShortCircuit` is what would close it, and on a `ShortCircuit` written by hand beside its own `IntoResponse` it would be a declaration beside the behaviour — the `contribution` method the design refuses. Unreachable with what Kynos ships: only one short circuit answers a request |
 | correctness | Contribution composition is order-sensitive and deterministic | Permuted stacks produce differing, stable documents | `planned` for the *document*; the composition **check** is no longer order-sensitive, which is the order-insensitivity row above |
@@ -603,6 +626,7 @@ resolves.
 | correctness | A 304 is minted only from a 200, never from another 2xx | [`tests/cache.rs`](../crates/kynos/tests/cache.rs) over a 204 carrying a matching validator | `enforced` |
 | correctness | An `If-None-Match` on an unsafe method answers 412 rather than being ignored | — | `absent`, and recorded in [`middleware.md`](middleware.md): 412 is a status `NotModified` does not declare, and widening `Short` would add it to every covered operation |
 | correctness | A non-error response to an unsafe method drops what was stored for that target | [`tests/cache.rs`](../crates/kynos/tests/cache.rs) over a live store-then-write-then-read sequence, with a control asserting a refused write drops nothing, plus a unit case over the status classes section 4.4 defines | `enforced` |
+| security | A rate limit keyed on the caller is built only inside the guard it reads, or with a named key for the requests no guard admitted, and an admitted caller never shares a bucket with them | [`tests/rate_limit.rs`](../crates/kynos/tests/rate_limit.rs)'s `a_principal_keyed_limit_no_guard_runs_ahead_of_is_refused` over a missing and a late `guard_first`, another guard and none, `an_endpoints_own_principal_keyed_limit_needs_a_scope_running_the_guard_first`, and the controls in `a_principal_keyed_limit_builds_inside_its_guard_or_with_otherwise`; [`rate_limit/tests.rs`](../crates/kynos/src/middleware/rate_limit/tests.rs)'s `no_closure_or_header_names_another_keys_bucket` | `enforced` |
 | security | A forwarding field is believed only where the application named the hop that wrote it | [`http/forwarded/tests.rs`](../crates/kynos/src/http/forwarded/tests.rs) over the hop, address and network policies including a forged chain, plus [`tests/rate_limit.rs`](../crates/kynos/tests/rate_limit.rs) asserting an unconfigured service ignores a claimed address | `enforced` |
 | security | An unsafe request a browser says came from another site is refused | [`csrf/tests.rs`](../crates/kynos/src/middleware/csrf/tests.rs) over every rule in order, including a trusted `Origin` admitted over `Sec-Fetch-Site: cross-site`, plus a live exchange in [`tests/matrix.rs`](../crates/kynos/tests/matrix.rs) | `enforced` |
 | correctness | Content-coding negotiation follows section 12.5.3, including the wildcard form of an identity refusal | [`middleware/compression/`](../crates/kynos/src/middleware/compression/) over a table of every rule the section states | `enforced` |
@@ -697,7 +721,8 @@ which [`tests/panics.rs`](../crates/kynos/tests/panics.rs) holds.
 | reliability | A peer that vanishes without a FIN or RST releases its connection permit and buffers within a bounded time, by default | [`server/tests.rs`](../crates/kynos/src/server/tests.rs) over real sockets: an HTTP/2 peer that never acknowledges a PING is pinged and then disconnected, and a socket the server accepted carries the configured TCP keepalive and `TCP_USER_TIMEOUT` as the kernel reads them back. The defaults — a PING after 30 s of silence with 20 s to answer, TCP probes after 60 s idle every 15 s, and a 195 s user timeout — release an HTTP/2 connection within 50 s, any connection with nothing in flight within 195 s at Linux's nine probes, and one whose sent data the peer stopped acknowledging within 195 s | `enforced` for HTTP/2 and for an idle connection; `enforced` for an HTTP/1 peer lost mid-response on Linux, Android, Fuchsia and Cygwin; `absent` for that peer elsewhere, where no `TCP_USER_TIMEOUT` exists and only retransmission timeouts bound it, because the kernel sends no probe while data is unacknowledged |
 | security | Under `Server::proxy_protocol`, a PROXY protocol header names the client only on a connection from a peer its `TrustedProxies` believes, is required on every such connection, and is read before TLS within the first-head deadline; a missing or malformed one closes the connection unanswered | [`server/tests.rs`](../crates/kynos/src/server/tests.rs) over real sockets: a version 1 and a version 2 header name the peer a handler reads, also ahead of a TLS handshake; `LOCAL` and `UNKNOWN` leave the socket's peer; a trusted peer sending no header or a malformed one is closed unanswered, and a silent one at the first-head deadline; an untrusted peer is served without one, its header answered 400. The reader's admissions and refusals are tabled there against the specification, and the `proxy_protocol` fuzz target holds it to deciding at a header's last byte whatever the read boundaries ([`testing.md`](testing.md#fuzzing)) | `enforced`; `absent` on a Unix domain socket listener and `serve_io`, which read no header |
 | performance | A returning TLS client resumes its session rather than paying a full handshake, by default, whatever the number of other clients | [`server/tests.rs`](../crates/kynos/src/server/tests.rs) over real sockets, with `HandshakeKind` read from the client: resumption over TLS 1.3 and 1.2 under the default stateless tickets, a ticketed session still resumed after three hundred other clients (rustls's own 256-entry cache evicted it), the bounded cache evicting past its capacity, `Disabled` paying a full handshake every time, and a resumed mutual-TLS session keeping its client certificate. Across replicas, under `SharedTickets`: two listeners given one ticket secret each resuming a session the other issued, client certificate included, and a third given another secret paying a full handshake | `enforced`; the CPU a resumption saves, and the resumption rate across a fleet, are `kynos-bench` |
-| reliability | A request body that stalls is bounded by default, and answered with the 408 its operation declares, carrying what the interceptors add | [`tests/connection_adversarial.rs`](../crates/kynos/tests/connection_adversarial.rs) over a real HTTP/1 socket, through a router whose `RequestId` adds a header and whose document is read for the 408; [`server/tests.rs`](../crates/kynos/src/server/tests.rs) over real sockets, HTTP/1 and HTTP/2, answering a stall through the extractors' mapping on a bare service; [`tests/conformance.rs`](../crates/kynos/tests/conformance.rs) exercising the 408 through `TestClient` | `enforced`; HTTP/2 through a router is unpinned; the 408 stays declared with the timer turned off |
+| reliability | A request body that stalls is bounded by default, and answered with the 408 its operation declares, carrying what the interceptors add | [`tests/connection_adversarial.rs`](../crates/kynos/tests/connection_adversarial.rs) over a real HTTP/1 socket, through a router whose `RequestId` adds a header and whose document is read for the 408; [`server/tests.rs`](../crates/kynos/src/server/tests.rs) over real sockets, HTTP/1 and HTTP/2, answering a stall through the extractors' mapping on a bare service; [`tests/conformance.rs`](../crates/kynos/tests/conformance.rs) exercising the 408 through `TestClient` | `enforced`; HTTP/2 through a router is unpinned |
+| correctness | The stall's 408 is declared exactly where the server's timer can send it, and never rewrites a 408 the operation declares itself | `a_timer_disagreeing_with_the_declared_stall_is_refused` and `a_server_with_no_timer_refuses_a_service_declaring_the_stall` in [`server/tests.rs`](../crates/kynos/src/server/tests.rs), through `prepare` and `serve_io`; `a_408_the_operation_declares_keeps_its_description_and_place_beside_the_stall`, `a_router_declaring_no_stall_leaves_every_408_to_the_application`, `an_optional_body_declares_the_stall_as_the_router_says` and `a_hand_written_extractor_declares_the_stall_through_read_request_body` in [`tests/description.rs`](../crates/kynos/tests/description.rs) | `enforced` for a server; `absent` for `TestClient`, whose timer is checked against no declaration, since a test may hold the stall to a timer its server does not run |
 | reliability | On Unix, a soft open-file limit below what the connection cap needs is raised at startup as far as the hard limit, to the cap plus one per listener and 128 to spare, and a limit still short is warned of, naming the limit and what the cap needs | [`server/tests.rs`](../crates/kynos/src/server/tests.rs): the raise decided over soft and hard limits, unlimited ones included; `prepare` under a lowered soft limit raising it to exactly what the cap needs and warning of nothing; and under a lowered hard limit raising the soft limit to it and warning with both numbers | `enforced` on Linux; macOS, whose `setrlimit` refuses a soft limit past `OPEN_MAX` even under an unlimited hard one, warns rather than raising for a cap past about 10,100 |
 | reliability | HTTP/2 request-body flow control is released as the body is read, not as frames arrive, so a reader that stops reading closes the peer's window | An HTTP/2 exchange in [`server/tests.rs`](../crates/kynos/src/server/tests.rs) sending a body past the stream window to a handler that stops reading, asserting the client's send capacity falls to zero and stays there | `planned`; hyper 1.12 releases a DATA frame's capacity in the `Incoming::poll_frame` that yields it, and the server's body-gap wrapper polls only when read |
 | reliability | A streamed request body is decoded as it arrives rather than after it has been collected | [`extract/body/json_lines/tests.rs`](../crates/kynos/src/extract/body/json_lines/tests.rs) reading a body delivered one frame per byte, and every frame boundary of a fixed body | `enforced` for a body declaring a `Content-Length`; `by-design` under `BodySize` for a chunked one |
@@ -705,7 +730,7 @@ which [`tests/panics.rs`](../crates/kynos/tests/panics.rs) holds.
 | performance | Idle memory per connection ≤ TBD at 100k connections | Nightly load test measuring RSS delta | `kynos-bench` |
 | performance | The per-connection state Kynos itself holds inline stays within its recorded ceilings | [`extract/connection/tests.rs`](../crates/kynos/src/extract/connection/tests.rs), asserting `Connection` one pointer wide, narrower than `Inner`, and shared rather than copied on clone, `Inner` ≤ 192 from a measured 176 and `TlsIdentity` ≤ 128 from a measured 72; and [`server/tests.rs`](../crates/kynos/src/server/tests.rs), asserting the configuration cloned per accepted socket — `Http1Config` ≤ 64 from 40, `Http2Config` ≤ 128 from 96, `TransportConfig` ≤ 256 from 200. Every reading is a `size_of`, so what a certificate chain or a server name points at is counted by none of them | `enforced` for the ceilings; the relation to the smallest transport buffer is prose in the same doc comments, since it cannot fail while a ceiling holds |
 | compatibility | The I/O bound on `Server::serve_io` is the only public item naming a tokio type; a pre-bound listener is taken as the standard library's | `mise run api:check`, refusing a `tokio` path in any listed item but the one the `tokio` bullet of [`architecture.md`](architecture.md#what-an-upstream-fix-may-change)'s Public dependencies list names | `enforced` |
-| compatibility | Every `tokio` mention in a published crate outside `crates/kynos/src/server/` appears in the allowance table in [`architecture.md`](architecture.md#runtime-policy), and the table has exactly six rows | `mise run containment:check`, which reads the table rather than restating it, over source stripped of comments, string literals and `#[cfg(test)]` modules | `enforced` |
+| compatibility | Every `tokio` mention in a published crate outside `crates/kynos/src/server/` appears in the allowance table in [`architecture.md`](architecture.md#runtime-policy), and the table has exactly seven rows | `mise run containment:check`, which reads the table rather than restating it, over source stripped of comments, string literals and `#[cfg(test)]` modules | `enforced` |
 
 The last two rows are the enforcement of the tokio-only policy in
 [`architecture.md`](architecture.md#runtime-policy). There is no runtime
@@ -725,7 +750,7 @@ shape, which owes a size guard here and sends resident memory at scale to
 The containment row is written against the enumerated table in
 [`architecture.md`](architecture.md#runtime-policy) rather than against
 `server/` alone, which is checkable in this repository's exhaustiveness idiom:
-a seventh site fails the build. A count asserted only in prose is a count
+an eighth site fails the build. A count asserted only in prose is a count
 nobody is holding.
 
 The HTTP/2 flow-control row was once `blocked-on-dependency`, on the reading
@@ -897,19 +922,19 @@ The budget is the honest record of what stayed. A path leaves it when its module
 is split, and one joins it only with the argument for why that module needs the
 room, in the same commit.
 
-Sixteen of them crossed the line after v0.1.0, and each was argued for as it did.
+Seventeen of them crossed the line after v0.1.0, and each was argued for as it did.
 `response/status.rs` is the shape above rather than a new argument. It declares
-seven public types — `Location`, `InvalidLocation`, `NoContent`, `Created`,
-`Accepted`, `Redirect` and `ValidRedirectCode` — so splitting it would turn
-`response::status::Created` into `response::status::created::Created` and do
-the same to the other six. What
+eight public types — `Location`, `InvalidLocation`, `NoContent`, `Created`,
+`Accepted`, `AcceptedLocation`, `Redirect` and `ValidRedirectCode` — so
+splitting it would turn `response::status::Created` into
+`response::status::created::Created` and do the same to the other seven. What
 pushed it over was the third case in the rule that decides a wrapper's declared
 response: a body may describe no 200, or one, or the wrapper's own status, and
 the last of those is the one whose absence let a `Created<T>` overwrite a
 representation the body had already declared. The case is four lines; the
 account of why the body's half wins is the rest, and it is the half a later
 reader needs. It stays over because `Location` is a field value by
-construction: the check and its refusal belong to the type the two wrappers
+construction: the check and its refusal belong to the type the three wrappers
 declare required, not to a module of their own.
 
 `error/problem.rs` is a different argument: splitting it would cost no public
@@ -931,7 +956,8 @@ it over was reading both sides of a split `rename`, so a member now has the name
 serde writes and the one it reads. One concern, so one file.
 
 `schema/constraints.rs` is `status.rs`'s shape. It declares `Constraints`, the
-`Pointer` and `Violations` a check reports through, and the four kind traits —
+`Pointer` and `Violations` a check reports through, the `ConstraintProblem` and
+`ConstraintDetail` a broken bound answers with, and the four kind traits —
 `Numeric`, `Textual`, `Items`, `UniqueItems` — a bound reaches a value by, so a
 split would turn `constraints::Numeric` into `constraints::kinds::Numeric` and
 likewise for the rest. What pushed it over was enforcing the bounds it used to
@@ -1006,8 +1032,8 @@ now tells the two apart. That helper and the combinators are one concern —
 how a requirement is checked — and a new combinator changes both.
 
 `security/mod.rs` is `status.rs`'s shape. It declares `Guard`,
-`SecurityScheme`, `Scope`, `Unscoped`, `Authenticator`, `Authorizer` and
-`Authenticates`, so a split would turn `security::SecurityScheme`, the path
+`SecurityScheme`, `Scope`, `Unscoped`, `Head`, `Authenticator`, `Authorizer`
+and `Authenticates`, so a split would turn `security::SecurityScheme`, the path
 every derived and
 hand-written scheme names, into a longer one. What pushed it over was
 `SecurityScheme::FORBIDS`, whose documentation says what the type system cannot
@@ -1059,7 +1085,8 @@ reason of its own.
 span, whose callsite is built at run time because its fields are the
 application's. The span is `Trace`'s configuration read the other way round,
 through the same header and identifier readers, so the two are one concern:
-how a request is logged. A private module for the callsite alone would cost no
+how a request is logged. Issue #1373's `parent_from` and `on_open` are that
+span's configuration too, and stay beside it. A private module for the callsite alone would cost no
 path, but would be a second site under `middleware/` naming `tracing`, which
 the dependency rows below allow nowhere under `middleware/` but this file.
 
@@ -1073,7 +1100,7 @@ parser, each file would hold one forwarding function, a module per target that
 the targets already are.
 
 `router/operation.rs` is `status.rs`'s shape. It declares `Route`,
-`OperationCx`, `Tag` and `DeclaredTag`, so a split would turn
+`OperationCx`, `Tag`, `DeclaredTag` and `OperationIdCase`, so a split would turn
 `operation::DeclaredTag`, the type every `add_tag` call names, into a longer
 path. What pushed it over was issue #1271's `ADDS_ON` placements: a header an
 interceptor adds on every response, or on problems alone, is filed by
@@ -1100,6 +1127,76 @@ the check reads to skip two interceptors that cover no operation in common. A
 stack element and the check that reads it are one concern: which interceptors
 a type says cover an operation, and whether two of them collide.
 
+`middleware/csrf.rs` is `status.rs`'s shape. It declares `Csrf`, `CsrfWhen`,
+`CrossSite` and `CrossSiteReason`, so a split would turn
+`csrf::CrossSiteReason`, the type an authenticator matches a refusal on, into a
+longer path. What pushed it over was issue #1370's `Csrf::check`, which names
+the rule that refused so an application refusing inside its authenticator can
+label a metric by it. The reason is the decision's own output, so the two are
+one concern: whether a request came from another site, and why not.
+
+`middleware/trusted_hosts.rs` is the same shape for the same issue. It
+declares `TrustedHosts`, `TrustedHostsWhen`, `UntrustedHost` and
+`UntrustedHostReason`, so a split would turn `trusted_hosts::UntrustedHostReason`
+into a longer path. What pushed it over was `check`, `when` and
+`admit_no_authority`, which give the host check `Csrf`'s surface. The private
+host canonicalisation beside them could move for free, and does not: it is what
+an allowed host and a requested one are both read through, and the one
+decision `check` and the interceptor share. One concern, so one file.
+
+`middleware/request_id.rs` is `status.rs`'s shape. It declares `RequestId`,
+`RequestIdSource`, `Counter`, `Random`, `CorrelationHeaders`, `XRequestId` and
+`AssignedId`, so a split would turn `request_id::Random`, the source an
+application mounts, into a longer path. What pushed it over was issue #1374's
+`AssignedId`, which hands the identifier on without naming its header. It is
+set by `intercept` from the same value the group's fields carry and nowhere
+else, so the two are one concern: which identifier a request is correlated by.
+
+`error/members.rs` is `status.rs`'s shape. It declares `ProblemPolicy`,
+`ProblemIdentity`, `ProblemCx` and `ProblemOrigin`, so a split would turn
+`members::ProblemPolicy`, the trait an application implements, into a longer
+path. What pushed it over was issue #1422's identity, which made the policy
+name a problem's type and title beside its members. Rendering a problem under
+the policy and declaring what it renders read the same two function pointers,
+and a file separating them would put the half that keeps the wire and the
+description agreeing one file away from the other. One concern, so one file.
+
+`middleware/security_headers.rs` is `status.rs`'s shape. It declares
+`SecurityHeaders`, `StrictTransportSecurity`, `SecurityFields`, the
+`HstsSetting` and `FramingSetting` traits and the four markers implementing
+them, so a split would turn `security_headers::DenyFraming`, the type a
+function returning the interceptor names, into a longer path. What pushed it
+over was issue #1435's markers, which replaced the two `bool` parameters. A
+marker is the opt-in its builder method records and the declared name its
+group reads, so the three are one concern: which fields the interceptor sends
+and declares.
+
+`__private/problem.rs` is doc-hidden macro support, so a split would cost no
+path an application names, but it would lengthen paths a user reads: the
+`on_unimplemented` notes and bound notes `rustc` prints for a misused
+`#[problem(...)]` attribute name `__private::problem::RetryAfterField`,
+`HeldError`, `headers` and the member functions, and the `ui/macros/`
+snapshots record them. It is one concern: the runtime half of the
+`ApiError` derive's expansion, every item a function or bound that
+expansion names. What pushed it over was issue #1477's slug check, and
+that is the one piece that left: `problem/slug.rs` serves `problem_type!`
+rather than the derive, and changes when the derive's slug rule does. Split
+by attribute instead, a `#[problem(retry_after)]` field's writer, its
+declaration and its clash check would each still sit beside the one
+expansion that calls them, so the split would only move the file boundary.
+One concern, so one file.
+
+`middleware/rate_limit/key.rs` is `status.rs`'s shape. It declares
+`RateLimitKey` and the keys implementing it — `ByPeerAddress`,
+`ByClientAddress`, `ByHeader`, `ByPrincipal`, `Unadmitted`, `ByHandler`,
+`ByRoute`, `Shared` and `And` — so a split would turn `key::ByPrincipal`, the
+type an application's limiter names, into a longer path. What pushed it over
+was issue #1490's refusal: the hidden item a key answers with the guard it
+reads, which `ByPrincipal` answers only while its fallback is `Unadmitted`.
+Every key is one answer to the same question, which bucket a request counts
+against, and the partition prefixes that keep their buckets apart are only
+checkable side by side. One concern, so one file.
+
 The budget, which may only shrink:
 
 - `crates/kynos-macros/src/derive/schema/attributes.rs`
@@ -1112,6 +1209,8 @@ The budget, which may only shrink:
 - `crates/kynos-openapi/src/validate/violation.rs`
 - `crates/kynos-profile/src/lib.rs`
 - `crates/kynos/src/__private/fuzz.rs`
+- `crates/kynos/src/__private/problem.rs`
+- `crates/kynos/src/error/members.rs`
 - `crates/kynos/src/error/problem.rs`
 - `crates/kynos/src/error/rejection.rs`
 - `crates/kynos/src/extract/body/multipart.rs`
@@ -1120,11 +1219,16 @@ The budget, which may only shrink:
 - `crates/kynos/src/middleware/cache/mod.rs`
 - `crates/kynos/src/middleware/compression/mod.rs`
 - `crates/kynos/src/middleware/cors/mod.rs`
+- `crates/kynos/src/middleware/csrf.rs`
 - `crates/kynos/src/middleware/decompression/mod.rs`
 - `crates/kynos/src/middleware/limits/body_size.rs`
 - `crates/kynos/src/middleware/mod.rs`
+- `crates/kynos/src/middleware/rate_limit/key.rs`
+- `crates/kynos/src/middleware/request_id.rs`
+- `crates/kynos/src/middleware/security_headers.rs`
 - `crates/kynos/src/middleware/stack.rs`
 - `crates/kynos/src/middleware/trace.rs`
+- `crates/kynos/src/middleware/trusted_hosts.rs`
 - `crates/kynos/src/response/range/served.rs`
 - `crates/kynos/src/response/status.rs`
 - `crates/kynos/src/response/stream/sse.rs`
@@ -1212,13 +1316,17 @@ over `tracing` and the subscriber stays the application's.
 | operability | Spans conform to OpenTelemetry HTTP semantic conventions | Integration test asserting attribute names against a pinned semconv version | `by-design`, below |
 | operability | Metric cardinality is bounded by operation count | Test asserting series count is invariant under 10k distinct request paths | `by-design`, below |
 | operability | A response the client did not receive is distinguishable from one it did | [`tests/sse.rs`](../crates/kynos/tests/sse.rs) dropping a live event stream's reader and asserting `on_disconnect` fires exactly once, with a control that reads a finite response to its end; [`tests/middleware.rs`](../crates/kynos/tests/middleware.rs) asserting a compressed stream reaches `on_complete` with the encoded octets read and a failed one reaches only `on_disconnect` | `enforced` |
+| operability | Every request an observer is told of ends in exactly one of a response and an abandonment | [`tests/dispatch.rs`](../crates/kynos/tests/dispatch.rs) dropping a request while its handler is pending, and one never polled, matched and not, and asserting each reaches `on_abandoned` and never `on_response`, against the exact event lists every answered request produces; [`tests/panics.rs`](../crates/kynos/tests/panics.rs) asserting a panic nothing recovers is reported abandoned | `enforced` |
 
 Both `by-design` rows rest on the same refusal — Kynos ships no OpenTelemetry
 module, for the reasons closing this section. What did land is the
 seam they need: `Observer` receives the matched
 [`Route`](../crates/kynos/src/router/operation.rs), so a label can be keyed by
 operation rather than by request path, which is the property the second row
-measures.
+measures; `on_response`'s `Exchange` and `on_abandoned`'s `Abandonment` carry
+the method the request arrived with, so a request no operation matched is
+still labelled by method; and every hook receives the application context, so
+the registry those labels feed is the one the context owns.
 
 The third row is the one that was not simply missing but wrong. `on_response`
 fires when the response head is ready, which for a stream or a download is
@@ -1228,9 +1336,24 @@ rather than sending one. `on_disconnect` reports the body dropped before its
 last frame, which is the difference, and `on_complete` the body read to its
 end, with the latency to its last frame and the octets it carried after
 content coding; exactly one of the two follows each `on_response`, and both
-ride on the body watch only a mounted observer adds. Neither reports a client that leaves
-while the handler is still working: there is no body to drop until the handler
-has produced one.
+ride on the body watch only a mounted observer adds.
+
+Neither reports a client that leaves while the handler is still working, since
+there is no body to drop until the handler has produced one. Nothing else did
+either, once, so an in-flight gauge raised in `on_request` and lowered in
+`on_response` only climbed. The fourth row closes that: the request's future
+owns a drop guard from routing to its response head, and dropped before that
+head, polled or not, it reports `on_abandoned` instead, a panic nothing
+recovers included. The guard widens no request's boxed dispatch future above:
+the method it keeps sits in a byte of what routing already recorded, where the
+`HEAD` flag was, and only a token no description can declare, always refused
+501, is boxed. Every request pays to build and drop the guard, observed or
+not, and no block; only where an observer is mounted is the guard's report
+owed, and naming a standard method to it never allocates. Every row of
+[`requests.tsv`](../crates/kynos-profile/requests.tsv) prices the first; the
+`scope.observer_noop`, `scope.trace_nosub` and `scope.trace_sub` rows price
+the observed side with the rest of observing.
+
 The module is not merely unwritten, though. Shipping one would put this
 framework's release schedule in front of the OpenTelemetry project's, and would
 fix by fiat what a span is called, which attributes it carries, which
@@ -1240,7 +1363,10 @@ untrusted caller is allowed to do — each an operator's decision.
 answer instead: an interceptor whose `Reads` group is both the declaration and
 the W3C propagation carrier, entered across `next.run` so the span covers the
 handler. It carries no dependency into the library, and both rows above are
-the application's to assert against its own instrumentation.
+the application's to assert against its own instrumentation. An application
+content with Kynos's own `request` span joins the caller's trace through
+`TraceSpan::parent_from` instead, which holds the guard the application's
+propagator returns while the span is created and names no foreign type.
 
 ## Workspace
 
@@ -1266,6 +1392,7 @@ the application's to assert against its own instrumentation.
 | dx | A worktree's `target/` stays near the 17 GiB [PR #126](https://github.com/getkono/kynos/pull/126) measured, against the 44 GiB before it | `mise run tooling:check`, holding [`.cargo/config.toml`](../.cargo/config.toml) to declaring `profile.dev.debug` and `profile.dev.package."*".debug`, and to carrying no top-level table but `profile` | `partial`: it holds the cause and not the size. No job takes a `du -sh target` reading, so a build that grows for some other reason passes; the two keys' *values* are unchecked, and so are the two `CARGO_INCREMENTAL = "0"` task envs #126 added beside them. What it closes is the half nobody can review — below |
 | reliability | Panic recovery refuses to compile under `panic = "abort"` | `mise run panic:check` | `enforced` |
 | reliability | Commits follow Conventional Commits, merge commits exempt | `convco`, twice over: the `conventional-commit` `commit-msg` step runs `mise run commits:message` over the one message being written, exempting a merge on the presence of the `MERGE_HEAD` *file*; `mise run commits:check` and the `commits` CI job run `convco check` over a range, where the exemption is convco's own parent-count filter. `mise run commits:test` runs *both* halves over the same commits, since a divergence between them fails neither | `enforced`, with one case out of reach: amending an *existing* merge commit runs the hook with `MERGE_HEAD` already gone over a commit that still has two parents, so the hook rejects what the range form exempts, and `--no-verify` is the escape. `commits:test` pins that residual in both directions, so closing or widening it fails this row |
+| reliability | Each commit a series lands passes `lint`, `docs:check`, `api:check` and `msrv:check`, not only its tip | `mise run commits:gates` ([`commit_gates.py`](../scripts/commit_gates.py)), each non-merge commit checked out on its own: the `pre-push` hook `mise run hooks:install` writes, over the refs a push names, and the `Per-commit gates` CI job over a pull request's commits and a master push's, a forced push's included. `mise run commits:gates:test` drives it, the job's range in a clone of a remote, and real `git push`es of the current branch, another branch and a delete, over stub gates | `partial`: advisory, since `Per-commit gates` is not a required check until a maintainer makes it one, so a red run marks a pull request without stopping its merge. Where a forced push leaves the commit it replaced unfetchable, only the pushed tip is checked. Three cases are out of reach besides: a gate is skipped on a commit that changes none of its inputs, which holds only while the input lists in the script are complete; a merge commit is left to the tip jobs; and `test` is no gate, since a red-test commit fails it by design. The hook is the developer's to skip with `--no-verify`, which CI then reports |
 | compatibility | Every hand-rolled `Stream` implementation is private, except the one row in [`architecture.md`](architecture.md#public-api-surface), and there are exactly four of them | `mise run containment:check`, counting `Stream for` against the table and the three private sites its prose names | `enforced` |
 | compatibility | No parent re-exports a submodule, so every public item has exactly one path | `mise run containment:check`, refusing a `pub use` that names `crate`, `self`, `super` or a module the same file declares, outside the `lib.rs` that carries the crate root and the prelude | `enforced` |
 | dx | No item stands in for its implementation with a `todo!()` or `unimplemented!()` body | `mise run containment:check`, which sees code only after doc comments are stripped, so the `todo!()` elisions inside doc examples are not candidates | `enforced`, now that the API-skeleton exception has lapsed |

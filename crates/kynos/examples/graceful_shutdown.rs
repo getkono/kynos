@@ -12,7 +12,7 @@
 //! finishes, and the process exits after it. Interrupt a second time and the
 //! drain stops where it stands.
 //!
-//! Five things are worth noticing:
+//! Six things are worth noticing:
 //!
 //! * **A trigger is a value, not a callback.** `Shutdown` is constructed and
 //!   handed over, so which one a process uses is a deployment decision made in
@@ -23,28 +23,32 @@
 //!   `ctrl_c` keep listening through the drain, so a second signal abandons it
 //!   immediately. `Shutdown::on` has no such escalation — the deadline is its
 //!   only bound, which is the reason a custom trigger deserves a shorter one.
+//! * **A clone is the same trigger.** The background worker below holds a
+//!   clone and stops at the very signal that begins the server's drain, so
+//!   nothing in the process installs a second set of signal handlers. Another
+//!   server given a clone would drain, and be forced, alongside this one.
 //! * **The deadline is bounded by default, and the default is chosen.** 25
 //!   seconds sits under the 30-second termination window orchestrators
 //!   conventionally allow. Raising it past that window buys nothing: the process
 //!   is killed at the shorter of the two, and the drain never reaches its own
-//!   deadline to report [`ServerError::ShutdownTimeout`].
+//!   deadline to report [`Stopped::TimedOut`].
 //! * **`prepare` separates binding from serving.** Every listener is bound
 //!   before any is served, so an address already in use fails before traffic
 //!   arrives rather than after half the sockets are live. It is also the only
 //!   way to learn which port the operating system chose when you asked for zero.
-//! * **An incomplete drain is an error, but not a failure.** `serve` reports a
-//!   drain it was not allowed to complete as an `Err`, so no abandoned work
-//!   goes unnoticed;
-//!   [`ServerError::is_requested_shutdown`] is how `main` exits cleanly anyway.
+//! * **An incomplete drain is not a failure.** `serve` returns a requested
+//!   shutdown as `Ok` however its drain ended, so `?` exits cleanly; the
+//!   [`Stopped`] it carries says whether work was cut short, so none goes
+//!   unnoticed.
 //!
-//! [`ServerError::ShutdownTimeout`]: kynos::server::error::ServerError::ShutdownTimeout
-//! [`ServerError::is_requested_shutdown`]: kynos::server::error::ServerError::is_requested_shutdown
+//! [`Stopped`]: kynos::server::lifecycle::Stopped
+//! [`Stopped::TimedOut`]: kynos::server::lifecycle::Stopped::TimedOut
 
 use std::{env, net::Ipv4Addr, num::NonZeroUsize, time::Duration};
 
 use kynos::{
     prelude::*,
-    server::{Server, shutdown::Shutdown},
+    server::{Server, lifecycle::Stopped, shutdown::Shutdown},
 };
 
 /// An operation slow enough that the drain is observable rather than asserted.
@@ -87,12 +91,36 @@ fn shutdown_trigger() -> Shutdown {
 #[tokio::main]
 async fn main() -> kynos::Result<()> {
     let service = Router::<()>::new().mount(kynos::routes![slow]).build(())?;
+    let shutdown = shutdown_trigger();
+
+    // Work outside any request, which must stop taking more when shutdown
+    // begins rather than when the server's drain ends. Should the server stop
+    // for any other reason, the runtime ends this task with `main`.
+    tokio::spawn({
+        let shutdown = shutdown.clone();
+        async move {
+            let mut ticks = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tokio::select! {
+                    begun = shutdown.begun() => {
+                        // The same failure to listen also ends `serve`.
+                        if let Err(error) = begun {
+                            eprintln!("the worker cannot hear a signal: {error}");
+                        }
+                        break;
+                    }
+                    _ = ticks.tick() => {}
+                }
+            }
+            println!("the worker stopped taking work");
+        }
+    });
 
     let bound = Server::new(service)
         // Port zero would be just as valid here; `local_addrs` below is what
         // makes it usable.
         .bind((Ipv4Addr::UNSPECIFIED, 3000))
-        .graceful_shutdown(shutdown_trigger())
+        .graceful_shutdown(shutdown)
         // Ten rather than the default twenty-five, because the slowest
         // operation this service has takes five seconds. A drain deadline is
         // only useful when it is longer than the work and shorter than whatever
@@ -109,14 +137,12 @@ async fn main() -> kynos::Result<()> {
         println!("listening on http://{address}");
     }
 
-    match bound.serve().await {
-        // A drain ended by its deadline or a second signal is still the
-        // stop this process asked for. Exiting non-zero for it would have a
-        // supervisor that restarts on failure restart a service told to stop.
-        Err(kynos::Error::Server(error)) if error.is_requested_shutdown() => {
-            eprintln!("{error}");
-            Ok(())
-        }
-        outcome => outcome,
+    // `?` fails only on a real failure: a drain ended by its deadline or a
+    // second signal is still the stop this process asked for, so it exits
+    // zero, and a supervisor that restarts on failure leaves it stopped.
+    match bound.serve().await? {
+        Stopped::Drained => println!("every request finished"),
+        stopped => eprintln!("the drain was cut short: {stopped:?}"),
     }
+    Ok(())
 }

@@ -64,7 +64,7 @@ fn each_body_failure_has_its_own_status() {
             failures: [("/id".to_owned(), "expected integer".to_owned())]
                 .into_iter()
                 .collect(),
-            type_uri: None,
+            problem: None,
         },
         BodyRejection::UnsupportedMediaType {
             received: Some("text/csv".into()),
@@ -144,7 +144,7 @@ fn a_schema_failure_travels_as_one_errors_entry_per_pointer() {
         ]
         .into_iter()
         .collect(),
-        type_uri: None,
+        problem: None,
     }
     .into_problem();
 
@@ -176,7 +176,7 @@ fn a_query_schema_failure_travels_as_one_errors_entry_per_pointer() {
         ]
         .into_iter()
         .collect(),
-        type_uri: None,
+        problem: None,
     }
     .into_problem();
 
@@ -206,7 +206,7 @@ fn a_path_header_or_cookie_schema_failure_travels_as_an_errors_entry() {
             PathRejection::Schema {
                 name: "id".into(),
                 failures: failures(),
-                type_uri: None,
+                problem: None,
             }
             .into_problem(),
             "path parameter `id` does not satisfy its schema",
@@ -215,7 +215,7 @@ fn a_path_header_or_cookie_schema_failure_travels_as_an_errors_entry() {
             HeaderRejection::Schema {
                 name: "X-Page".into(),
                 failures: failures(),
-                type_uri: None,
+                problem: None,
             }
             .into_problem(),
             "header `X-Page` does not satisfy its schema",
@@ -225,7 +225,7 @@ fn a_path_header_or_cookie_schema_failure_travels_as_an_errors_entry() {
             super::CookieRejection::Schema {
                 name: "page".into(),
                 failures: failures(),
-                type_uri: None,
+                problem: None,
             }
             .into_problem(),
             "cookie `page` does not satisfy its schema",
@@ -246,38 +246,67 @@ fn a_path_header_or_cookie_schema_failure_travels_as_an_errors_entry() {
     }
 }
 
-/// A schema failure naming a problem type carries it, at its own status and
-/// under the status's reason phrase, as a body's and as a parameter's; the
-/// `errors` member is unchanged by it.
+/// The problem type the schema failures below name.
+const NAMED: &str = "https://errors.example.com/validation-failed";
+
+/// A schema failure naming a problem carries what it names and defaults the
+/// rest, as a body's and as a parameter's: the status's reason phrase as its
+/// title, the input's own status, and the rejection's sentence as its detail.
+/// The `errors` member is unchanged by it.
 #[test]
-fn a_schema_failure_carries_the_type_its_schema_names() {
-    const NAMED: &str = "https://errors.example.com/validation-failed";
-    let failures = || [("/limit".to_owned(), "must be at most 100".to_owned())].into();
-    let problems = [
+fn a_schema_failure_carries_the_problem_its_schema_names() {
+    use crate::schema::constraints::{ConstraintDetail, ConstraintProblem};
+
+    let failures = || {
+        [
+            ("/limit".to_owned(), "must be at most 100".to_owned()),
+            ("/from".to_owned(), "must be at least 1".to_owned()),
+        ]
+        .into()
+    };
+    let plain = ConstraintProblem::of_type(NAMED);
+    let whole = plain
+        .titled("The request is invalid")
+        .unprocessable()
+        .with_detail(ConstraintDetail::FirstFailure);
+    let body = |problem| BodyRejection::Schema {
+        failures: failures(),
+        problem: Some(problem),
+    };
+    let query = |problem| QueryRejection::Schema {
+        name: "querystring".into(),
+        failures: failures(),
+        problem: Some(problem),
+    };
+
+    let cases = [
         (
-            BodyRejection::Schema {
-                failures: failures(),
-                type_uri: Some(NAMED),
-            }
-            .into_problem(),
+            body(plain).into_problem(),
             "Unprocessable Entity",
             422,
             "the request body does not satisfy its schema",
         ),
         (
-            QueryRejection::Schema {
-                name: "querystring".into(),
-                failures: failures(),
-                type_uri: Some(NAMED),
-            }
-            .into_problem(),
+            query(plain).into_problem(),
             "Bad Request",
             400,
             "query parameter `querystring` does not satisfy its schema",
         ),
+        (
+            body(whole).into_problem(),
+            "The request is invalid",
+            422,
+            "the request body at `/from` must be at least 1 (and 1 more failure)",
+        ),
+        (
+            query(whole).into_problem(),
+            "The request is invalid",
+            422,
+            "query parameter `querystring` at `/from` must be at least 1 (and 1 more failure)",
+        ),
     ];
 
-    for (problem, title, status, detail) in problems {
+    for (problem, title, status, detail) in cases {
         assert_eq!(
             serde_json::to_value(problem).expect("a problem serializes"),
             serde_json::json!({
@@ -285,50 +314,128 @@ fn a_schema_failure_carries_the_type_its_schema_names() {
                 "title": title,
                 "status": status,
                 "detail": detail,
-                "errors": [{ "pointer": "/limit", "detail": "must be at most 100" }],
+                "errors": [
+                    { "pointer": "/from", "detail": "must be at least 1" },
+                    { "pointer": "/limit", "detail": "must be at most 100" },
+                ],
             })
         );
     }
+
+    // `status()` agrees with the problem, and `statuses()` names it.
+    let rejection = query(whole);
+    assert_eq!(rejection.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    declares(&[rejection.status()], QueryRejection::statuses());
 }
 
-/// What an extractor adds for the types its schemas name: nothing where none
-/// is named, and otherwise one branch per distinct type at the status asked
-/// for, each requiring the `errors` member every such failure sends.
+/// A first-failure detail names the parameter alone where the failure is at
+/// its value's root, and counts every other location that broke a bound.
 #[test]
-fn a_named_constraint_type_declares_a_branch_of_its_own() {
-    use crate::schema::registry::Registry;
+fn a_first_failure_detail_locates_the_first_and_counts_the_rest() {
+    use crate::schema::constraints::{ConstraintDetail, ConstraintProblem};
+
+    let problem =
+        Some(ConstraintProblem::of_type(NAMED).with_detail(ConstraintDetail::FirstFailure));
+    let detail = |rejection: PathRejection| rejection.into_problem().detail;
+
+    assert_eq!(
+        detail(PathRejection::Schema {
+            name: "id".into(),
+            failures: [(String::new(), "must be at least 1".to_owned())].into(),
+            problem,
+        })
+        .as_deref(),
+        Some("path parameter `id` must be at least 1")
+    );
+    assert_eq!(
+        detail(PathRejection::Schema {
+            name: "ids".into(),
+            failures: ["/0", "/1", "/2"]
+                .map(|at| (at.to_owned(), "must be at least 1".to_owned()))
+                .into(),
+            problem,
+        })
+        .as_deref(),
+        Some("path parameter `ids` at `/0` must be at least 1 (and 2 more failures)")
+    );
+}
+
+/// What an extractor adds for the problems its schemas name: nothing where
+/// none is named, and otherwise one branch per distinct type at the status
+/// each answers with from that input, under its title, each requiring the
+/// `errors` member every such failure sends.
+#[test]
+fn a_named_constraint_problem_declares_a_branch_of_its_own() {
+    use super::Input;
+    use crate::schema::{constraints::ConstraintProblem, registry::Registry};
 
     let registry = &mut Registry::new();
     assert!(
-        super::constraint_responses(registry, StatusCode::BAD_REQUEST, &[], true)
+        super::constraint_responses(registry, Input::Parameter, &[], true)
             .responses
             .is_empty()
     );
 
-    let first = "https://errors.example.com/out-of-range";
-    let second = "https://errors.example.com/validation-failed";
-    let responses = serde_json::to_value(super::constraint_responses(
-        registry,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        &[first, second, first],
-        true,
-    ))
-    .expect("responses serialize");
+    let first = ConstraintProblem::of_type("https://errors.example.com/out-of-range");
+    let second = ConstraintProblem::of_type(NAMED)
+        .titled("The request is invalid")
+        .unprocessable();
+    let named = [first, second, first];
+    let mut declared = |input| {
+        serde_json::to_value(super::constraint_responses(registry, input, &named, true))
+            .expect("responses serialize")
+    };
+    let published = |schema: &Value| -> Vec<(Value, Value, Value)> {
+        let branches = schema["oneOf"]
+            .as_array()
+            .cloned()
+            .unwrap_or_else(|| vec![schema.clone()]);
+        branches
+            .iter()
+            .map(|branch| {
+                (
+                    branch["allOf"][1]["properties"]["type"]["const"].clone(),
+                    branch["title"].clone(),
+                    branch["allOf"][1]["required"].clone(),
+                )
+            })
+            .collect()
+    };
+    let errors = serde_json::json!(["errors"]);
+    let schema = |responses: &Value, status: &str| {
+        responses[status]["content"]["application/problem+json"]["schema"].clone()
+    };
 
-    let schema = &responses["422"]["content"]["application/problem+json"]["schema"];
-    let branches = schema["oneOf"].as_array().expect("one branch per type");
-    let named: Vec<&Value> = branches
-        .iter()
-        .map(|branch| &branch["allOf"][1]["properties"]["type"]["const"])
-        .collect();
-    assert_eq!(named, [first, second]);
-    for branch in branches {
-        assert_eq!(
-            branch["allOf"][1]["required"],
-            serde_json::json!(["errors"]),
-            "{branch}"
-        );
-    }
+    // Content: both at 422, the first once.
+    let content = declared(Input::Content);
+    assert!(content.get("400").is_none(), "{content}");
+    assert_eq!(
+        published(&schema(&content, "422")),
+        [
+            (first.type_uri.into(), Value::Null, errors.clone()),
+            (
+                NAMED.into(),
+                "The request is invalid".into(),
+                errors.clone()
+            ),
+        ]
+    );
+
+    // A parameter: each at the status it asks for, a lone branch untitled
+    // since the description already carries its title.
+    let parameter = declared(Input::Parameter);
+    assert_eq!(
+        published(&schema(&parameter, "400")),
+        [(first.type_uri.into(), Value::Null, errors.clone())]
+    );
+    assert_eq!(
+        published(&schema(&parameter, "422")),
+        [(NAMED.into(), Value::Null, errors)]
+    );
+    assert_eq!(
+        parameter["422"]["description"], "The request is invalid",
+        "{parameter}"
+    );
 }
 
 /// The `errors` member a schema failure sends is declared under the status it
@@ -566,15 +673,27 @@ fn authentication_and_authorization_are_different_statuses() {
 }
 
 /// The whole point of the split: no parameter extractor may reach a status that
-/// belongs to authentication or to the body.
+/// belongs to authentication or to the body's framing. Its 422 is a broken
+/// bound's alone, where the problem asks for it, so its own `Responses`
+/// declares the 400 alone and the extractor naming the problem the 422.
 #[test]
 fn a_parameter_rejection_declares_nothing_but_a_bad_request() {
-    for declared in [
-        PathRejection::statuses(),
-        QueryRejection::statuses(),
-        HeaderRejection::statuses(),
+    use crate::{response::Responses, schema::registry::Registry};
+
+    for (statuses, responses) in [
+        (
+            PathRejection::statuses(),
+            PathRejection::responses as fn(&mut Registry) -> kynos_openapi::Responses,
+        ),
+        (QueryRejection::statuses(), QueryRejection::responses),
+        (HeaderRejection::statuses(), HeaderRejection::responses),
     ] {
-        assert_eq!(declared, [StatusCode::BAD_REQUEST]);
+        assert_eq!(
+            statuses,
+            [StatusCode::BAD_REQUEST, StatusCode::UNPROCESSABLE_ENTITY]
+        );
+        let declared = responses(&mut Registry::new());
+        assert_eq!(declared.responses.keys().collect::<Vec<_>>(), ["400"]);
     }
 }
 
@@ -606,7 +725,7 @@ fn a_cookie_rejection_is_a_bad_request() {
     };
 
     assert_eq!(rejection.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(CookieRejection::statuses(), [StatusCode::BAD_REQUEST]);
+    declares(&[rejection.status()], CookieRejection::statuses());
 }
 
 /// A 403 an authorizer named carries that type on the wire; an unnamed one is
@@ -678,56 +797,110 @@ fn a_named_403_survives_the_challenge_pass_and_still_sends_none() {
     assert_eq!(unauthenticated.type_uri, "about:blank");
 }
 
-/// A scope refusal's challenge is the 403's own: set on a 403 it is reported
-/// and sent, with the named type kept; it never reaches a 401, and replacing
-/// it with `None` sends none.
+/// A guard's challenges are written by status: the 401's on a 401, the scope
+/// refusal's on a 403 with the named type kept, and neither anywhere else.
+/// Each replaces whatever the error sent, so a 403 owing none sends none.
 #[test]
-fn a_scope_challenge_is_set_on_a_403_alone() {
-    use crate::{http::header, response::IntoResponse};
+fn a_guard_writes_the_challenge_its_status_owes() {
+    use std::time::Duration;
+
+    use crate::{
+        error::rejection::GuardRejection,
+        http::{HeaderValue, Response, body::Body, header},
+        response::IntoResponse,
+    };
 
     const BANNED: &str = "https://example.test/problems/account-banned";
     const INSUFFICIENT: &str = "Bearer error=\"insufficient_scope\"";
 
-    let refused = AuthRejection::forbidden_as(BANNED).with_scope_challenge(Some(INSUFFICIENT));
-    assert_eq!(refused.challenge(), Some(INSUFFICIENT));
+    /// An error that appends two challenges to its 401.
+    struct TwoChallenges;
 
-    let response = refused.into_response();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert_eq!(response.headers()[header::WWW_AUTHENTICATE], INSUFFICIENT);
+    impl IntoResponse for TwoChallenges {
+        fn into_response(self) -> Response {
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = StatusCode::UNAUTHORIZED;
+            let headers = response.headers_mut();
+            headers.append(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic"));
+            headers.append(header::WWW_AUTHENTICATE, HeaderValue::from_static("Digest"));
+            response
+        }
+    }
 
-    let named = AuthRejection::forbidden_as(BANNED)
-        .with_scope_challenge(Some(INSUFFICIENT))
-        .into_problem();
-    assert_eq!(named.type_uri, BANNED);
-
-    // Replaced, not kept: a guard's 403 carries exactly what it declares.
-    let cleared = AuthRejection::forbidden()
-        .with_scope_challenge(Some(INSUFFICIENT))
-        .with_scope_challenge(None);
-    assert_eq!(cleared.challenge(), None);
-    assert!(
-        !cleared
-            .into_response()
+    let sent = |rejection: GuardRejection| {
+        let response = rejection.into_response();
+        let challenge = response
             .headers()
-            .contains_key(header::WWW_AUTHENTICATE)
+            .get(header::WWW_AUTHENTICATE)
+            .map(|value| value.to_str().expect("a visible challenge").to_owned());
+        (response.status(), challenge)
+    };
+    let owing = |error: AuthRejection| {
+        GuardRejection::new(error)
+            .with_challenge(Some("Bearer"))
+            .with_scope_challenge(Some(INSUFFICIENT))
+    };
+
+    assert_eq!(
+        sent(owing(AuthRejection::unauthenticated())),
+        (StatusCode::UNAUTHORIZED, Some("Bearer".to_owned()))
+    );
+    assert_eq!(
+        sent(owing(AuthRejection::forbidden_as(BANNED))),
+        (StatusCode::FORBIDDEN, Some(INSUFFICIENT.to_owned()))
+    );
+    assert_eq!(
+        owing(AuthRejection::forbidden_as(BANNED))
+            .into_inner()
+            .into_problem()
+            .type_uri,
+        BANNED
     );
 
-    let unauthenticated = AuthRejection::unauthenticated()
+    // An outage asks nothing of the credential, and keeps its `Retry-After`.
+    let down = owing(
+        AuthRejection::Unavailable { retry_after: None }.with_retry_after(Duration::from_secs(5)),
+    )
+    .into_response();
+    assert_eq!(down.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!down.headers().contains_key(header::WWW_AUTHENTICATE));
+    assert_eq!(down.headers()[header::RETRY_AFTER], "5");
+
+    // Replaced, not kept: a 403 a credential was declined with sends none,
+    // even where the error set one, and a 401 sends the guard's.
+    let declined = GuardRejection::new(AuthRejection::Forbidden {
+        type_uri: None,
+        challenge: Some(INSUFFICIENT),
+    });
+    assert_eq!(sent(declined), (StatusCode::FORBIDDEN, None));
+    let replaced =
+        GuardRejection::new(AuthRejection::unauthenticated().with_challenge(Some("Basic")))
+            .with_challenge(Some("Bearer"));
+    assert_eq!(
+        sent(replaced),
+        (StatusCode::UNAUTHORIZED, Some("Bearer".to_owned()))
+    );
+
+    // Every value the error appended is replaced, not only the first.
+    let response = GuardRejection::new(TwoChallenges)
         .with_challenge(Some("Bearer"))
-        .with_scope_challenge(Some(INSUFFICIENT));
-    assert_eq!(unauthenticated.challenge(), Some("Bearer"));
+        .into_response();
+    let challenges: Vec<_> = response
+        .headers()
+        .get_all(header::WWW_AUTHENTICATE)
+        .iter()
+        .collect();
+    assert_eq!(challenges, [HeaderValue::from_static("Bearer")]);
 }
 
 /// An unreachable store's 503 is the `about:blank` problem with the reason
-/// phrase as its title, and neither challenge pass gives it a
-/// `WWW-Authenticate`: an outage asks nothing of the credential.
+/// phrase as its title, and no challenge reaches it: an outage asks nothing of
+/// the credential.
 #[test]
 fn an_unavailable_store_is_a_503_no_challenge_reaches() {
     use crate::{http::header, response::IntoResponse};
 
-    let down = AuthRejection::Unavailable { retry_after: None }
-        .with_challenge(Some("Bearer"))
-        .with_scope_challenge(Some("Bearer error=\"insufficient_scope\""));
+    let down = AuthRejection::Unavailable { retry_after: None }.with_challenge(Some("Bearer"));
     assert_eq!(down.challenge(), None);
     assert_eq!(down.retry_after(), None);
 
@@ -848,11 +1021,10 @@ fn the_403_is_left_out_only_where_no_scheme_forbids() {
 /// only exists in that build.
 ///
 /// It counts the `pub enum`s, which is what a *failure* is here: a variant, a
-/// status and a sentence. `ScopedRejection<R>` is a struct wrapping one of
+/// status and a sentence. `GuardRejection<E>` is a struct wrapping one of
 /// them and declares no variant, no status and no sentence of its own, so it
 /// has nothing this sweep or the ledger below could hold it to — what it adds
-/// is a description, and
-/// `a_scope_set_that_names_its_refusal_narrows_the_403_to_a_choice` is where
+/// is a challenge, and `a_guard_writes_the_challenge_its_status_owes` is where
 /// that is held.
 #[cfg(feature = "cookie")]
 #[test]
@@ -1013,8 +1185,53 @@ fn auth(expected: StatusCode, rejection: &AuthRejection) -> Row {
 /// produce.
 fn ledger() -> Vec<Row> {
     let mut rows = parameter_ledger();
+    rows.extend(unprocessable_ledger());
     rows.extend(content_ledger());
     rows
+}
+
+/// Each parameter location's `Schema` again, under a problem asking for 422.
+fn unprocessable_ledger() -> Vec<Row> {
+    let problem =
+        Some(crate::schema::constraints::ConstraintProblem::of_type(NAMED).unprocessable());
+    let failures = || [(String::new(), "must be at least 1".to_owned())].into();
+
+    [
+        path(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &PathRejection::Schema {
+                name: "id".to_owned(),
+                failures: failures(),
+                problem,
+            },
+        ),
+        query(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &QueryRejection::Schema {
+                name: "limit".to_owned(),
+                failures: failures(),
+                problem,
+            },
+        ),
+        header(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &HeaderRejection::Schema {
+                name: "x-page".to_owned(),
+                failures: failures(),
+                problem,
+            },
+        ),
+        #[cfg(feature = "cookie")]
+        cookie(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &super::CookieRejection::Schema {
+                name: "page".to_owned(),
+                failures: failures(),
+                problem,
+            },
+        ),
+    ]
+    .into()
 }
 
 /// The rows of the four parameter locations' rejections.
@@ -1036,7 +1253,7 @@ fn parameter_ledger() -> Vec<Row> {
                 failures: [(String::new(), text("must be at least 1"))]
                     .into_iter()
                     .collect(),
-                type_uri: None,
+                problem: None,
             },
         ),
         query(
@@ -1053,7 +1270,7 @@ fn parameter_ledger() -> Vec<Row> {
                 failures: [(text("/limit"), text("must be at most 100"))]
                     .into_iter()
                     .collect(),
-                type_uri: None,
+                problem: None,
             },
         ),
         header(
@@ -1070,7 +1287,7 @@ fn parameter_ledger() -> Vec<Row> {
                 failures: [(String::new(), text("must be at most 64 characters long"))]
                     .into_iter()
                     .collect(),
-                type_uri: None,
+                problem: None,
             },
         ),
         #[cfg(feature = "cookie")]
@@ -1089,7 +1306,7 @@ fn parameter_ledger() -> Vec<Row> {
                 failures: [(String::new(), text("must be at least 16 characters long"))]
                     .into_iter()
                     .collect(),
-                type_uri: None,
+                problem: None,
             },
         ),
     ]
@@ -1113,7 +1330,7 @@ fn content_ledger() -> Vec<Row> {
                 failures: [(text("/name"), text("expected a string"))]
                     .into_iter()
                     .collect(),
-                type_uri: None,
+                problem: None,
             },
         ),
         body(
@@ -1188,6 +1405,12 @@ fn every_variant_produces_a_status_its_type_declares() {
         "HeaderRejection::Schema",
         #[cfg(feature = "cookie")]
         "CookieRejection::Invalid",
+        #[cfg(feature = "cookie")]
+        "CookieRejection::Schema",
+        // Again, under a problem asking for 422.
+        "PathRejection::Schema",
+        "QueryRejection::Schema",
+        "HeaderRejection::Schema",
         #[cfg(feature = "cookie")]
         "CookieRejection::Schema",
         "BodyRejection::Syntax",
@@ -1272,8 +1495,10 @@ fn every_variant_renders_a_sentence() {
 /// where it narrows nothing and refers to the shared component alone.
 ///
 /// Keyed by status and driven from `statuses()`, so a status added to a
-/// rejection is described here rather than silently skipped.
-fn declared_types<T>() -> std::collections::BTreeMap<u16, Option<String>>
+/// rejection is described here rather than silently skipped. `elsewhere` are
+/// the statuses only the extractor naming a problem declares, and asserts
+/// absent.
+fn declared_types<T>(elsewhere: &[StatusCode]) -> std::collections::BTreeMap<u16, Option<String>>
 where
     T: IntoProblem + crate::response::Responses,
 {
@@ -1281,8 +1506,16 @@ where
     let responses =
         serde_json::to_value(T::responses(&mut registry)).expect("a set of responses serializes");
 
+    for status in elsewhere {
+        assert!(
+            responses.get(status.as_u16().to_string()).is_none(),
+            "{status} is the extractor's to declare: {responses}"
+        );
+    }
+
     T::statuses()
         .iter()
+        .filter(|status| !elsewhere.contains(status))
         .map(|status| {
             let schema = &responses[status.as_u16().to_string()]["content"]
                 ["application/problem+json"]["schema"];
@@ -1308,24 +1541,34 @@ where
 /// `Problem::new`'s and each type reaches it separately.
 #[test]
 fn every_rejection_declares_the_type_its_problems_carry() {
+    // A parameter's 422 is sent only under a problem its type names, which
+    // `constraint_responses` declares for the extractor.
+    let named = &[StatusCode::UNPROCESSABLE_ENTITY];
     let declared = [
-        ("PathRejection", declared_types::<PathRejection>()),
-        ("QueryRejection", declared_types::<QueryRejection>()),
-        ("HeaderRejection", declared_types::<HeaderRejection>()),
-        ("BodyRejection", declared_types::<BodyRejection>()),
+        ("PathRejection", declared_types::<PathRejection>(named)),
+        ("QueryRejection", declared_types::<QueryRejection>(named)),
+        ("HeaderRejection", declared_types::<HeaderRejection>(named)),
+        // The stall's 408 is the router's to declare, checked below.
+        (
+            "BodyRejection",
+            declared_types::<BodyRejection>(&[
+                #[cfg(feature = "server")]
+                StatusCode::REQUEST_TIMEOUT,
+            ]),
+        ),
         (
             "NegotiationRejection",
-            declared_types::<NegotiationRejection>(),
+            declared_types::<NegotiationRejection>(&[]),
         ),
-        ("RangeRejection", declared_types::<RangeRejection>()),
+        ("RangeRejection", declared_types::<RangeRejection>(&[])),
         (
             "ConnectInfoRejection",
-            declared_types::<ConnectInfoRejection>(),
+            declared_types::<ConnectInfoRejection>(&[]),
         ),
         #[cfg(feature = "cookie")]
         (
             "CookieRejection",
-            declared_types::<super::CookieRejection>(),
+            declared_types::<super::CookieRejection>(named),
         ),
     ];
 
@@ -1340,6 +1583,19 @@ fn every_rejection_declares_the_type_its_problems_carry() {
             );
         }
     }
+
+    #[cfg(feature = "server")]
+    {
+        let mut registry = crate::schema::registry::Registry::new();
+        let stalled = serde_json::to_value(BodyRejection::stalled_responses(&mut registry))
+            .expect("a set of responses serializes");
+        assert_eq!(
+            stalled["408"]["content"]["application/problem+json"]["schema"]["allOf"][1]["properties"]
+                ["type"]["const"],
+            "about:blank",
+            "the stall's 408 does not declare the type it sends: {stalled}"
+        );
+    }
 }
 
 /// The exception, and the reason it is one.
@@ -1351,11 +1607,11 @@ fn every_rejection_declares_the_type_its_problems_carry() {
 /// such field and narrows like the rest.
 ///
 /// This is the rejection *type* speaking for itself, which is all it can do: it
-/// carries no scope set, so it has no URI to name. `ScopedRejection<R>` below
-/// is the one that does, and it narrows.
+/// carries no scope set, so it has no URI to name. A guard demanding a scope
+/// set is the one that does, and it narrows, below.
 #[test]
 fn the_403_an_authorizer_may_name_is_the_one_status_left_wide() {
-    let declared = declared_types::<AuthRejection>();
+    let declared = declared_types::<AuthRejection>(&[]);
 
     assert_eq!(
         declared[&StatusCode::UNAUTHORIZED.as_u16()].as_deref(),
@@ -1380,13 +1636,13 @@ fn the_403_an_authorizer_may_name_is_the_one_status_left_wide() {
 
 /// And the scope set that closes it, at the one seam a type can reach.
 ///
-/// `ScopedRejection<R>` is the same two failures read against `R`, so the 403 a
-/// scope set named narrows to a choice between that URI and `about:blank` while
-/// the 401 beside it is untouched. Asserted here rather than only over an
-/// emitted document because this is the contributor that *decides* the status:
-/// a `Responses` returning the wide entry wins the union outright, so a
-/// regression here would silently un-narrow every scoped operation while every
-/// document still validated.
+/// A guard demanding scope set `R` declares the same two failures read against
+/// `R`, so the 403 a scope set named narrows to a choice between that URI and
+/// `about:blank` while the 401 beside it is untouched. Asserted here rather
+/// than only over an emitted document because this is the contributor that
+/// *decides* the status: one returning the wide entry wins the union outright,
+/// so a regression here would silently un-narrow every scoped operation while
+/// every document still validated.
 #[test]
 fn a_scope_set_that_names_its_refusal_narrows_the_403_to_a_choice() {
     /// Names one.
@@ -1407,10 +1663,16 @@ fn a_scope_set_that_names_its_refusal_narrows_the_403_to_a_choice() {
         const REQUIRED: &'static [Self::Scope] = &[];
     }
 
+    use crate::security::auth::Scopes;
+
     let mut registry = crate::schema::registry::Registry::new();
-    let named = serde_json::to_value(
-        <super::ScopedRejection<Named> as crate::response::Responses>::responses(&mut registry),
-    )
+    let named = serde_json::to_value(super::auth_responses(
+        &mut registry,
+        Named::FORBIDDEN_TYPE,
+        true,
+        false,
+        false,
+    ))
     .expect("a set of responses serializes");
 
     let published: Vec<&str> =
@@ -1441,9 +1703,13 @@ fn a_scope_set_that_names_its_refusal_narrows_the_403_to_a_choice() {
 
     // Naming none declares what `AuthRejection` declares, which is what every
     // guard declared before a scope set could name anything.
-    let unnamed = serde_json::to_value(
-        <super::ScopedRejection<Unnamed> as crate::response::Responses>::responses(&mut registry),
-    )
+    let unnamed = serde_json::to_value(super::auth_responses(
+        &mut registry,
+        Unnamed::FORBIDDEN_TYPE,
+        true,
+        false,
+        false,
+    ))
     .expect("a set of responses serializes");
 
     assert_eq!(

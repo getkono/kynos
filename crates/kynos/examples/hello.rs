@@ -40,7 +40,7 @@ struct UserPath {
 
 /// How a listing is paged.
 #[allow(dead_code)]
-#[derive(Schema, QueryParams)]
+#[derive(QueryParams)]
 struct Page {
     /// Which page to return, counting from one.
     page: u32,
@@ -104,5 +104,6 @@ async fn main() -> kynos::Result<()> {
     Server::new(router.build(())?)
         .bind((Ipv4Addr::UNSPECIFIED, 3000))
         .serve()
-        .await
+        .await?;
+    Ok(())
 }
