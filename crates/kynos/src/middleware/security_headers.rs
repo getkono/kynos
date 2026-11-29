@@ -41,8 +41,8 @@ const DENY: &str = "DENY";
 /// that wants to be stored by its clients does not belong under it.
 ///
 /// The two type parameters record the opt-ins, since each adds a declared
-/// field. Anything else adding one of the interceptor's fields on an operation
-/// it covers is refused, as [`stack`](crate::middleware::stack) says. Each
+/// field. Any other interceptor adding one of this one's fields on an operation
+/// both cover is refused, as [`stack`](crate::middleware::stack) says. Each
 /// parameter is a marker named for what it records, [`Hsts`] or [`NoHsts`]
 /// first and [`DenyFraming`] or [`NoDenyFraming`] second, so a function
 /// returning one names it as it reads:
