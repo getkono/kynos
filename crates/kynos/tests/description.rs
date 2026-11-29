@@ -3713,6 +3713,85 @@ fn an_sse_operation_raises_the_description_to_3_2() {
     assert_eq!(claimed_version(&router), "3.2.0");
 }
 
+/// A `Cache-Control` group, in another case than the stream declares it.
+#[cfg(feature = "openapi32")]
+#[derive(kynos::HeaderParams)]
+struct StoredEvents {
+    /// The application's own caching policy.
+    #[header(rename = "cache-control")]
+    cache_control: String,
+}
+
+#[cfg(feature = "openapi32")]
+#[kynos::get("/stored-events")]
+async fn stored_events()
+-> kynos::response::headers::WithHeaders<kynos::response::stream::sse::Sse<NoEvents>, StoredEvents>
+{
+    kynos::response::headers::WithHeaders::new(
+        kynos::response::stream::sse::Sse::new(NoEvents),
+        StoredEvents {
+            cache_control: "no-store".to_owned(),
+        },
+    )
+}
+
+/// The declared `header` of an operation's 200, as the document spells it.
+#[cfg(feature = "openapi32")]
+fn declared_header(operation: &kynos::openapi::Operation, header: &str) -> serde_json::Value {
+    let response = serde_json::to_value(&operation.responses.responses["200"])
+        .expect("a serializable response");
+    response["headers"][header].clone()
+}
+
+/// An event stream's 200 declares the two fields it is always sent with, each
+/// required, and a group naming one replaces it rather than standing beside it.
+#[cfg(feature = "openapi32")]
+#[test]
+fn an_event_stream_declares_the_fields_it_is_sent_with() {
+    let document = Router::<()>::new()
+        .mount(kynos::routes![events, stored_events])
+        .openapi()
+        .expect("a describable router");
+
+    let events = operation(&document, "/events");
+    assert_eq!(
+        declared_headers(&events, "200"),
+        Some(vec![
+            "Cache-Control".to_owned(),
+            "X-Accel-Buffering".to_owned()
+        ])
+    );
+    for name in ["Cache-Control", "X-Accel-Buffering"] {
+        assert_eq!(declared_header(&events, name)["required"], true, "{name}");
+    }
+
+    assert_eq!(
+        declared_headers(&operation(&document, "/stored-events"), "200"),
+        Some(vec![
+            "cache-control".to_owned(),
+            "X-Accel-Buffering".to_owned()
+        ])
+    );
+}
+
+/// `SecurityHeaders` sends `no-store` over the stream's `no-cache`, so the one
+/// entry the 200 keeps must admit the value that is sent.
+#[cfg(feature = "openapi32")]
+#[test]
+fn an_event_stream_under_security_headers_fixes_no_value_that_is_not_sent() {
+    let document = Router::<()>::new()
+        .mount(kynos::routes![events])
+        .intercept(kynos::middleware::security_headers::SecurityHeaders::new())
+        .openapi()
+        .expect("a describable router");
+
+    let events = operation(&document, "/events");
+    assert_eq!(
+        declared_header(&events, "Cache-Control")["content"]["text/plain"]["schema"],
+        serde_json::json!({ "type": "string" })
+    );
+}
+
 #[cfg(feature = "openapi32")]
 #[test]
 fn a_query_operation_raises_the_description_to_3_2() {

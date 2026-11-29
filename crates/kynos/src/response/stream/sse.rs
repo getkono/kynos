@@ -17,12 +17,14 @@ use kynos_openapi::{
 use crate::server::lifecycle::Draining;
 use crate::{
     http::{
-        HeaderValue, Response,
+        HeaderName, HeaderValue, Response,
         body::{Body, BoxError},
+        header,
     },
     response::{
         IntoResponse, Responses,
         codec::{ok, with_content_type},
+        headers::text_header,
         stream::records::RecordBuffer,
     },
     schema::{Schema, SerdeTagged, registry::Registry},
@@ -107,6 +109,24 @@ use crate::{
 /// [`tests/sse.rs`](https://github.com/getkono/kynos/blob/master/crates/kynos/tests/sse.rs)
 /// asserts the disconnect over a real socket; backpressure has no test of its
 /// own.
+///
+/// # Caches and proxies
+///
+/// Every event stream is sent, and its 200 described, with two fields beside
+/// its `Content-Type`:
+///
+/// - `Cache-Control: no-cache` (RFC 9111 section 5.2.2.4), so no cache answers
+///   a reconnecting client with a replay of events it stored.
+/// - `X-Accel-Buffering: no`, so an nginx in front of the server passes each
+///   event on as it is written rather than in bursts. A proxy that does not
+///   know the field ignores it.
+///
+/// Neither has a switch. A
+/// [`WithHeaders`](crate::response::headers::WithHeaders) group naming either
+/// replaces it, on the wire and in the description. An interceptor sending one,
+/// as [`SecurityHeaders`](crate::middleware::security_headers::SecurityHeaders)
+/// sends `Cache-Control: no-store`, replaces it on the wire, so the
+/// description declares that each field is sent and fixes no value for it.
 #[derive(Debug)]
 pub struct Sse<S> {
     /// The stream of events.
@@ -117,7 +137,8 @@ pub struct Sse<S> {
 }
 
 impl<S> Sse<S> {
-    /// Creates an event stream without keep-alive messages.
+    /// Creates an event stream without keep-alive messages, sent with
+    /// `Cache-Control: no-cache` and `X-Accel-Buffering: no`.
     #[must_use]
     pub fn new(events: S) -> Self {
         Self {
@@ -719,11 +740,44 @@ where
             ended: false,
         };
 
-        with_content_type(
+        let mut response = with_content_type(
             Body::from_stream(records),
             HeaderValue::from_static(mime_names::TEXT_EVENT_STREAM),
-        )
+        );
+        let fields = response.headers_mut();
+        fields.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        fields.insert(X_ACCEL_BUFFERING, HeaderValue::from_static("no"));
+        response
     }
+}
+
+/// nginx's field for whether it buffers a proxied response.
+const X_ACCEL_BUFFERING: HeaderName = HeaderName::from_static("x-accel-buffering");
+
+/// The fields every event stream is sent with, as its 200 declares them.
+///
+/// No `const`: an interceptor may send its own value over either, and the
+/// operation's entry stands in the document when it does.
+fn sent_headers() -> impl Iterator<Item = (String, kynos_openapi::RefOr<kynos_openapi::Header>)> {
+    [
+        (
+            "Cache-Control",
+            "How a cache may reuse the stream: `no-cache`, so none replays it unrevalidated, \
+             unless a policy over the operation sends its own",
+        ),
+        (
+            "X-Accel-Buffering",
+            "Whether an nginx may buffer the stream: `no`, so it passes each event on as it is \
+             written, unless a policy over the operation sends its own",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, description)| {
+        let header = text_header(kynos_openapi::Schema::of_type(SchemaType::String))
+            .with_description(description)
+            .required(true);
+        (name.to_owned(), kynos_openapi::RefOr::Item(header))
+    })
 }
 
 impl<S> Responses for Sse<S>
@@ -788,10 +842,14 @@ where
         .into_iter()
         .collect();
 
-        ok(
+        let mut responses = ok(
             mime_names::TEXT_EVENT_STREAM,
             kynos_openapi::MediaType::sequential(kynos_openapi::Schema::Object(Box::new(event))),
-        )
+        );
+        if let Some(kynos_openapi::RefOr::Item(ok)) = responses.responses.get_mut("200") {
+            ok.headers.extend(sent_headers());
+        }
+        responses
     }
 }
 
