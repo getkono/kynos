@@ -1,9 +1,21 @@
 //! What it means for two declarations to disagree about one operation.
 //!
-//! Interceptors that disagree are refused at compile time by
-//! `Router::intercept`'s bound. The conflict left is two declarations claiming
-//! one security scheme name with different schemes, reported while the router
-//! is built.
+//! Two interceptors that disagree are refused at compile time wherever the
+//! types being joined hold both. Where one is an operation's own and no type
+//! holds it beside the other, the router refuses the pair as it is built, with
+//! [`RouterError::InterceptorsCollide`]: an operation's interceptor against
+//!
+//! - a [`Group::intercept`] written after the `mount` it came in through;
+//! - an interceptor of any router over the group it is mounted in; and
+//! - any scope's, where it was [pushed][push] into an `Endpoints`.
+//!
+//! [`ContributionConflict`] is neither: two declarations claiming one security
+//! scheme name with different schemes, also reported while the router is
+//! built.
+//!
+//! [push]: crate::router::endpoint::set::Endpoints::push
+//! [`Group::intercept`]: crate::router::group::Group::intercept
+//! [`RouterError::InterceptorsCollide`]: crate::router::error::RouterError::InterceptorsCollide
 
 use kynos_openapi::ComponentName;
 

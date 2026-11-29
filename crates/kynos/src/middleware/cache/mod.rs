@@ -209,7 +209,8 @@ impl<S> Cache<S, Plain> {
     /// Also derives a strong `ETag` for a stored response carrying none.
     ///
     /// Changes the type, since every covered operation then declares `ETag`;
-    /// mounting it beside anything else setting `ETag` is a compile error.
+    /// anything else adding `ETag` on one of them is refused, as
+    /// [`stack`](crate::middleware::stack) says.
     #[must_use]
     pub fn deriving_etags(self) -> Cache<S, Tagged> {
         Cache {

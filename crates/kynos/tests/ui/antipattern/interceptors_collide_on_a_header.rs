@@ -1,4 +1,4 @@
-//! Two interceptors covering one route and adding the same response header do
+//! Two interceptors on one scope that add the same response header do
 //! not compile.
 //!
 //! `RequestId` adds `x-request-id`. So does this one, and the name is compared

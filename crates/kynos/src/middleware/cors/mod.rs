@@ -21,8 +21,8 @@ use crate::{
 /// The response headers CORS adds to a real (non-preflight) response.
 ///
 /// `DESCRIBED` is what [`Cors`]'s type-state selects. Either way the names are
-/// declared, so a second interceptor touching `Access-Control-Allow-Origin`
-/// fails to compile.
+/// declared, so a second interceptor adding `Access-Control-Allow-Origin` to a
+/// covered operation is refused, as [`stack`](crate::middleware::stack) says.
 ///
 /// An empty field is a header left off, which the CORS protocol reads as a
 /// refusal.

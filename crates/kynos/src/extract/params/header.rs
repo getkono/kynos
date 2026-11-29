@@ -31,8 +31,9 @@ pub struct Headers<T>(pub T);
 pub trait HeaderParams: Sized {
     /// The header names this group declares.
     ///
-    /// Two interceptors covering one route and naming the same header here is
-    /// a compile error.
+    /// Two interceptors covering one route and naming the same header here are
+    /// refused, at compile time or as the router is built;
+    /// [`middleware::stack`](crate::middleware::stack) says which.
     const NAMES: &'static [&'static str];
 
     /// Whether these headers appear in the emitted description.

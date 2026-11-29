@@ -18,8 +18,9 @@ use crate::{
 ///
 /// The group is declared as this interceptor's
 /// [`Adds`](Interceptor::Adds), so it is described on every response each
-/// covered operation declares ([`Placement::Every`]), and mounting it beside
-/// anything else adding one of its fields is a compile error. A group of
+/// covered operation declares ([`Placement::Every`]), and anything else adding
+/// one of its fields on an operation it covers is refused, as
+/// [`stack`](crate::middleware::stack) says. A group of
 /// fixed fields, each a `()` under `#[header(value = ...)]`, is described as
 /// the one value it sends:
 ///

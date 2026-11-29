@@ -230,8 +230,9 @@ What each violation says is wrong is a `kynos::router::error::RouterError`. A
 rule the document breaks arrives as `RouterError::Spec`, wrapping the
 `SpecError` a standalone `kynos-openapi` validator would report; the other
 variants are what no document can hold — a match-table conflict, an operation
-mounted twice, a short circuit disagreeing with its responses, a policy set on
-an absorbed router, an operation without the guard the rest of its group takes
+mounted twice, a short circuit disagreeing with its responses, an operation's
+interceptor colliding with a scope's, a policy set on an absorbed router, an
+operation without the guard the rest of its group takes
 ([security.md](security.md#a-groups-operations-take-a-guard-or-declare-that-they-do-not)).
 `kynos-openapi` stays the document's vocabulary alone.
 

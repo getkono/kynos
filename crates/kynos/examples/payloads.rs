@@ -32,10 +32,10 @@
 //! * **Each operation caps its own body.** A note and a batch of images are
 //!   not the same size, so `BodySize` is mounted per operation, sized from
 //!   what that body can legitimately hold. There is no router-wide default
-//!   with an override: both limits would answer 413, and `CompatibleWith`
-//!   refuses the pair at compile time, because a client could not tell which
-//!   of them replied. Nothing is capped unless something says so, since a
-//!   default limit would add a 413 the service never promised.
+//!   with an override: both limits would answer 413, and the pair is refused,
+//!   by the compiler or as the router is built, because a client could not
+//!   tell which of them replied. Nothing is capped unless something says so,
+//!   since a default limit would add a 413 the service never promised.
 //!
 //! Kynos ships no base64 wrapper, because binary in a *text* format is a
 //! property of the field rather than of the body. `Thumbnail` says so on its
