@@ -15,7 +15,7 @@
 //! [`Numeric`], [`Textual`], [`Items`] or [`UniqueItems`] — so a bound on a type
 //! that cannot hold it is a compile error. Like the keyword, each one applies
 //! only to a value of its kind: an absent `Option` is `null` and satisfies
-//! every bound.
+//! every bound, as does a [`Nullable`] left out or sent as `null`.
 //!
 //! `content_encoding` and `content_media_type` are the two keys that are not
 //! bounds: JSON Schema makes `contentEncoding` and `contentMediaType`
@@ -41,6 +41,8 @@ use std::{
 };
 
 use kynos_openapi::Schema as OpenApiSchema;
+
+use crate::schema::Nullable;
 
 /// Constraints attached to a field by `#[derive(Schema)]`.
 ///
@@ -561,13 +563,21 @@ pub enum ConstraintDetail {
 /// JSON Schema bounds are numbers, so a value is compared as an `f64`: an
 /// `i64` or `u64` past 2^53 is compared at the nearest `f64`, which is how the
 /// bound itself is written in the description.
+///
+/// A field of a type serde writes as a number but which holds none itself is
+/// described as one with `#[schema(as = u64)]`, or another number type: its
+/// check converts the value through `From<&F>`, or the function a
+/// `via = path` beside it names, and holds the number to the bound. An impl
+/// whose `number` returns `None` for every value checks nothing.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a number, so a numeric bound cannot apply to it",
     label = "not a number",
     note = "`minimum`, `maximum`, `exclusive_minimum`, `exclusive_maximum` and `multiple_of` \
-            apply to the integer and float types, and to an `Option`, `Box` or `Arc` of one; \
-            implement `kynos::schema::constraints::Numeric` for a newtype that is a number on \
-            the wire"
+            apply to the integer and float types, and to an `Option`, `Nullable`, `Box` or `Arc` \
+            of one; implement `kynos::schema::constraints::Numeric` for a newtype that is a \
+            number on the wire",
+    note = "or, on a `Schema` field whose serde form is a number, describe it as one with \
+            `#[schema(as = u64)]`, converting through `From<&{Self}>` or `via = path`"
 )]
 pub trait Numeric {
     /// This value as a JSON number, or `None` where it is `null`.
@@ -579,12 +589,21 @@ pub trait Numeric {
 ///
 /// A length is counted in Unicode code points, as JSON Schema counts it, not
 /// in bytes.
+///
+/// A field of a type serde writes as a string but which holds none itself,
+/// such as a hash written as hex, is described as one with
+/// `#[schema(as = String)]`: its check converts the value through
+/// `From<&F>`, or the function a `via = path` beside it names, and holds the
+/// string to the bound. An impl whose `text` returns `None` for every value
+/// checks nothing, so a bound on it is described and never enforced.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a string, so a string bound cannot apply to it",
     label = "not a string",
     note = "`min_length`, `max_length`, `pattern`, `content_encoding` and `content_media_type` \
-            apply to `String`, and to an `Option`, `Box` or `Arc` of one; implement \
-            `kynos::schema::constraints::Textual` for a newtype that is a string on the wire"
+            apply to `String`, and to an `Option`, `Nullable`, `Box` or `Arc` of one; implement \
+            `kynos::schema::constraints::Textual` for a newtype that is a string on the wire",
+    note = "or, on a `Schema` field whose serde form is a string, describe it as one with \
+            `#[schema(as = String)]`, converting through `From<&{Self}>` or `via = path`"
 )]
 pub trait Textual {
     /// This value as a JSON string, or `None` where it is `null`.
@@ -592,11 +611,18 @@ pub trait Textual {
 }
 
 /// A value `min_items` and `max_items` apply to.
+///
+/// A field of a type serde writes as an array but which is no sequence itself
+/// is described as one with `#[schema(as = Vec<T>)]`: its check converts the
+/// value through `From<&F>`, or the function a `via = path` beside it names,
+/// and holds the sequence to the bound.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not an array, so an item bound cannot apply to it",
     label = "not an array",
-    note = "`min_items` and `max_items` apply to sequences and sets, and to an `Option`, `Box` \
-            or `Arc` of one"
+    note = "`min_items` and `max_items` apply to sequences and sets, and to an `Option`, \
+            `Nullable`, `Box` or `Arc` of one",
+    note = "or, on a `Schema` field whose serde form is an array, describe it as one with \
+            `#[schema(as = Vec<T>)]`, converting through `From<&{Self}>` or `via = path`"
 )]
 pub trait Items {
     /// How many items this array holds, or `None` where it is `null`.
@@ -644,6 +670,31 @@ macro_rules! numeric {
 }
 
 numeric!(i8, i16, i32, i64, u8, u16, u32, u64, f32, f64);
+
+/// Emits [`Numeric`] for each `NonZero` width that has a schema, as the
+/// integer it holds.
+macro_rules! numeric_nonzero {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl Numeric for $ty {
+                fn number(&self) -> Option<f64> {
+                    self.get().number()
+                }
+            }
+        )+
+    };
+}
+
+numeric_nonzero!(
+    std::num::NonZeroI8,
+    std::num::NonZeroI16,
+    std::num::NonZeroI32,
+    std::num::NonZeroI64,
+    std::num::NonZeroU8,
+    std::num::NonZeroU16,
+    std::num::NonZeroU32,
+    std::num::NonZeroU64,
+);
 
 impl Textual for String {
     fn text(&self) -> Option<&str> {
@@ -723,14 +774,20 @@ impl<T> UniqueItems for BTreeSet<T> {
     }
 }
 
-/// Emits each keyword trait for `Option`, which is `null` when absent, and
-/// for the wrappers with no wire form of their own.
+/// Emits each keyword trait for `Option` and `Nullable`, which hold no value
+/// when absent or `null`, and for the wrappers with no wire form of their own.
 macro_rules! through {
     ($($trait:ident :: $method:ident -> $output:ty),+ $(,)?) => {
         $(
             impl<T: $trait> $trait for Option<T> {
                 fn $method(&self) -> Option<$output> {
                     self.as_ref().and_then(T::$method)
+                }
+            }
+
+            impl<T: $trait> $trait for Nullable<T> {
+                fn $method(&self) -> Option<$output> {
+                    self.as_value().and_then(T::$method)
                 }
             }
 
@@ -758,6 +815,12 @@ through!(
 impl<T: Textual> Textual for Option<T> {
     fn text(&self) -> Option<&str> {
         self.as_ref().and_then(T::text)
+    }
+}
+
+impl<T: Textual> Textual for Nullable<T> {
+    fn text(&self) -> Option<&str> {
+        self.as_value().and_then(T::text)
     }
 }
 

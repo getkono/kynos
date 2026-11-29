@@ -32,9 +32,9 @@ use kynos::{
     prelude::*,
     response::{headers::WithHeaders, status::NoContent},
     security::{
-        Authenticates, Authenticator,
+        Authenticates, Authenticator, Head,
         auth::{Auth, MaybeAuth},
-        carrier::ApiKey,
+        carrier::{ApiKey, presented::Presented},
     },
 };
 use serde::{Deserialize, Serialize};
@@ -53,13 +53,15 @@ type Fields = Vec<(kynos::http::HeaderName, kynos::http::HeaderValue)>;
 struct Stored(Arc<Mutex<HashMap<PrimaryKey<'static>, Vec<StoredResponse>>>>);
 
 impl<C: Sync> CacheStore<C> for Stored {
-    async fn get(&self, key: &PrimaryKey<'_>, _: &C) -> Vec<StoredResponse> {
-        self.0
-            .lock()
-            .expect("no test panics while holding this")
-            .get(key)
-            .cloned()
-            .unwrap_or_default()
+    fn get(&self, key: &PrimaryKey<'_>, _: &C) -> impl Future<Output = Vec<StoredResponse>> {
+        std::future::ready(
+            self.0
+                .lock()
+                .expect("no test panics while holding this")
+                .get(key)
+                .cloned()
+                .unwrap_or_default(),
+        )
     }
 
     /// Replaces the variant `response` supersedes, and appends otherwise.
@@ -956,8 +958,19 @@ struct ReportKey;
 struct Keys;
 
 impl<C: Sync> Authenticator<ReportKey, C> for Keys {
-    async fn authenticate(&self, presented: ApiKey, _: &C) -> Result<Holder, AuthRejection> {
-        if presented.as_str() == "k_ok" {
+    type Error = AuthRejection;
+
+    #[allow(
+        clippy::unused_async_trait_impl,
+        reason = "`?` refuses early, which `async fn` states plainly"
+    )]
+    async fn authenticate(
+        &self,
+        presented: Presented<ApiKey>,
+        _: Head<'_>,
+        _: &C,
+    ) -> Result<Holder, AuthRejection> {
+        if presented.require()?.as_str() == "k_ok" {
             Ok(Holder)
         } else {
             Err(AuthRejection::unauthenticated())
@@ -1289,16 +1302,20 @@ mod failing {
     impl ByteSource for Flaky {
         type Error = io::Error;
 
-        async fn complete_length(&self) -> Result<u64, Self::Error> {
-            Ok(LENGTH)
+        fn complete_length(&self) -> impl Future<Output = Result<u64, Self::Error>> {
+            std::future::ready(Ok(LENGTH))
         }
 
-        async fn read_span(&self, first: u64, last: u64) -> Result<Bytes, Self::Error> {
+        fn read_span(
+            &self,
+            first: u64,
+            last: u64,
+        ) -> impl Future<Output = Result<Bytes, Self::Error>> {
             if first > 0 {
-                return Err(io::Error::other("object store went away"));
+                return std::future::ready(Err(io::Error::other("object store went away")));
             }
             let length = usize::try_from(last - first + 1).expect("a span fits in memory");
-            Ok(Bytes::from(vec![b'a'; length]))
+            std::future::ready(Ok(Bytes::from(vec![b'a'; length])))
         }
     }
 
@@ -1359,8 +1376,8 @@ mod failing {
     impl ByteSource for Stalled {
         type Error = io::Error;
 
-        async fn complete_length(&self) -> Result<u64, Self::Error> {
-            Ok(LENGTH)
+        fn complete_length(&self) -> impl Future<Output = Result<u64, Self::Error>> {
+            std::future::ready(Ok(LENGTH))
         }
 
         async fn read_span(&self, first: u64, last: u64) -> Result<Bytes, Self::Error> {

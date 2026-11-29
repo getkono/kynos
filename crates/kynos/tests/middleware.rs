@@ -12,6 +12,7 @@ use kynos::{
     middleware::rate_limit::{
         RateLimit,
         decision::{Decision, QuotaPolicy, QuotaUnit, RateLimitPolicy, ServiceLimit},
+        key::AdmittedReads,
     },
     router::operation::Route,
 };
@@ -19,6 +20,10 @@ use kynos::{
 #[path = "support/mod.rs"]
 mod support;
 
+#[path = "support/inline.rs"]
+mod inline;
+
+use inline::inlined;
 use support::{App, get, send};
 
 /// The one policy both fixtures advertise.
@@ -46,13 +51,17 @@ impl RateLimitPolicy<App> for AlwaysAllows {
         &self.0
     }
 
-    async fn check(&self, _: &Request, _: Route<'_>, _: &App) -> Decision {
-        Decision::allow(ServiceLimit::new(
+    fn reads_admitted(&self) -> AdmittedReads {
+        AdmittedReads::none()
+    }
+
+    fn check(&self, _: &Request, _: Route<'_>, _: &App) -> impl Future<Output = Decision> {
+        std::future::ready(Decision::allow(ServiceLimit::new(
             "default",
             100,
             97,
             std::time::Duration::from_secs(42),
-        ))
+        )))
     }
 }
 
@@ -72,11 +81,15 @@ impl RateLimitPolicy<App> for AlwaysDenies {
         &self.0
     }
 
-    async fn check(&self, _: &Request, _: Route<'_>, _: &App) -> Decision {
-        Decision::deny(
+    fn reads_admitted(&self) -> AdmittedReads {
+        AdmittedReads::none()
+    }
+
+    fn check(&self, _: &Request, _: Route<'_>, _: &App) -> impl Future<Output = Decision> {
+        std::future::ready(Decision::deny(
             std::time::Duration::from_secs(30),
             ServiceLimit::new("default", 100, 0, std::time::Duration::from_secs(45)),
-        )
+        ))
     }
 }
 
@@ -297,12 +310,12 @@ async fn a_named_refusal_type_reaches_the_wire_and_the_document_it_declares() {
     assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(reply.json()["type"], URI);
 
-    let declared = serde_json::to_value(
+    let declared = serde_json::to_value(inlined(
         support::router()
             .intercept(RateLimit::new(AlwaysDenies::new()).problem_type::<Throttled>())
             .openapi()
             .expect("a describable router"),
-    )
+    ))
     .expect("a serializable document");
 
     assert_eq!(
@@ -313,12 +326,12 @@ async fn a_named_refusal_type_reaches_the_wire_and_the_document_it_declares() {
 
     // And the untyped limiter narrows to the URI *it* sends, so a service that
     // names nothing still declares what it really carries.
-    let untyped = serde_json::to_value(
+    let untyped = serde_json::to_value(inlined(
         support::router()
             .intercept(RateLimit::new(AlwaysDenies::new()))
             .openapi()
             .expect("a describable router"),
-    )
+    ))
     .expect("a serializable document");
 
     assert_eq!(
@@ -379,7 +392,7 @@ async fn a_named_refusal_type_survives_taking_the_standard_fields() {
     );
     assert!(reply.field("x-ratelimit-limit").is_none());
 
-    let declared = serde_json::to_value(
+    let declared = serde_json::to_value(inlined(
         support::router()
             .intercept(
                 RateLimit::new(AlwaysDenies::new())
@@ -388,7 +401,7 @@ async fn a_named_refusal_type_survives_taking_the_standard_fields() {
             )
             .openapi()
             .expect("a describable router"),
-    )
+    ))
     .expect("a serializable document");
 
     let operation = &declared["paths"]["/users/{id}"]["get"];
@@ -436,7 +449,8 @@ async fn a_named_cross_site_refusal_publishes_one_type_on_both_halves() {
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
     assert_eq!(reply.json()["type"], URI);
 
-    let declared = serde_json::to_value(service.openapi()).expect("a serializable document");
+    let declared =
+        serde_json::to_value(inlined(service.openapi().clone())).expect("a serializable document");
     let schema = &declared["paths"]["/users"]["post"]["responses"]["403"]["content"]["application/problem+json"]
         ["schema"];
 
@@ -462,7 +476,8 @@ async fn an_unnamed_cross_site_refusal_publishes_about_blank_on_both_halves() {
 
     assert_eq!(reply.json()["type"], "about:blank");
 
-    let declared = serde_json::to_value(service.openapi()).expect("a serializable document");
+    let declared =
+        serde_json::to_value(inlined(service.openapi().clone())).expect("a serializable document");
     let schema = &declared["paths"]["/users"]["post"]["responses"]["403"]["content"]["application/problem+json"]
         ["schema"];
 
@@ -470,6 +485,304 @@ async fn an_unnamed_cross_site_refusal_publishes_about_blank_on_both_halves() {
         schema["allOf"][1]["properties"]["type"]["const"],
         "about:blank"
     );
+}
+
+// --- A stamped group on every response beneath it --------------------------
+
+mod stamp {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use kynos::{
+        HeaderParams, Router,
+        extract::params::header::{EncodeHeaders, UnencodableHeader},
+        http::{HeaderName, HeaderValue, StatusCode},
+        middleware::{
+            Interceptor, MiddlewareError, Placement, limits::body_size::BodySize, stamp::Stamp,
+        },
+        openapi::{Method, PathTemplate},
+        response::{headers::WithHeaders, status::NoContent},
+        router::{endpoint::builder::EndpointBuilder, group::Group},
+    };
+
+    use super::support::{App, caught, get, post, router};
+
+    const API_VERSION: &str = "2026-11-01";
+
+    /// The group every response carries, its value named by a constant.
+    #[derive(HeaderParams)]
+    struct Versioned {
+        /// The version of the API that answered.
+        #[header(rename = "X-Api-Version", value = API_VERSION)]
+        version: (),
+    }
+
+    fn versioned() -> Stamp<Versioned> {
+        Stamp::new(Versioned { version: () }).expect("a fixed group always encodes")
+    }
+
+    /// The handler's own value for the stamped field.
+    #[derive(HeaderParams)]
+    struct OwnVersion {
+        #[header(rename = "X-Api-Version")]
+        version: String,
+    }
+
+    #[kynos::get("/own-version")]
+    async fn own_version() -> WithHeaders<NoContent, OwnVersion> {
+        WithHeaders::new(
+            NoContent,
+            OwnVersion {
+                version: "1999-01-01".to_owned(),
+            },
+        )
+    }
+
+    async fn panics() -> NoContent {
+        panic!("the handler gave up")
+    }
+
+    /// Where [`panics`] is served.
+    fn panics_at() -> PathTemplate {
+        PathTemplate::parse("/panics").expect("a valid path")
+    }
+
+    /// A body longer than the eight octets `BodySize::new(8)` admits.
+    fn long_user() -> super::support::User {
+        super::support::User {
+            id: 1,
+            name: "a name longer than the limit".to_owned(),
+        }
+    }
+
+    /// Mounted outermost, the group reaches what the handler answered, an
+    /// extractor's refusal, an inner interceptor's short circuit, a panic the
+    /// endpoint recovered and the router's own 404, and replaces a value the
+    /// handler set, so each response carries the one value the description
+    /// states.
+    #[test]
+    fn a_stamp_reaches_every_response_beneath_it() {
+        let service = router()
+            .mount(kynos::routes![own_version])
+            .mount(EndpointBuilder::new(Method::Get, panics_at(), panics).catch_panics())
+            .intercept(versioned())
+            .intercept(BodySize::new(8))
+            .build(App::new())
+            .expect("a describable router");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let replies = [
+            (get(&service, "/users/1"), StatusCode::OK),
+            (get(&service, "/users/one"), StatusCode::BAD_REQUEST),
+            (
+                post(&service, "/users").json(&long_user()),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            (get(&service, "/nowhere"), StatusCode::NOT_FOUND),
+            (get(&service, "/own-version"), StatusCode::NO_CONTENT),
+        ];
+        for (pending, status) in replies {
+            let reply = runtime.block_on(pending.call());
+            assert_eq!(reply.status, status);
+            assert_eq!(reply.fields("x-api-version"), [API_VERSION], "{status}");
+        }
+
+        let recovered = caught(&service, "/panics").expect("the endpoint recovered its panic");
+        assert_eq!(recovered.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(recovered.fields("x-api-version"), [API_VERSION]);
+    }
+
+    /// A response answered outside the stamp never passes through it, so it
+    /// goes out without the group: an outer interceptor's refusal, and a panic
+    /// the router recovers, since router- and group-scope recovery wraps
+    /// every interceptor of both scopes.
+    #[test]
+    fn what_is_answered_outside_a_stamp_goes_without_it() {
+        let service = router()
+            .mount(EndpointBuilder::new(Method::Get, panics_at(), panics))
+            .catch_panics()
+            .intercept(BodySize::new(8))
+            .intercept(versioned())
+            .build(App::new())
+            .expect("a describable router");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let refused = runtime.block_on(post(&service, "/users").json(&long_user()).call());
+        let answered = runtime.block_on(get(&service, "/users/1").call());
+        let recovered = caught(&service, "/panics").expect("the router recovered the panic");
+
+        assert_eq!(refused.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(refused.field("x-api-version"), None);
+        assert_eq!(recovered.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(recovered.field("x-api-version"), None);
+        assert_eq!(
+            answered.field("x-api-version").as_deref(),
+            Some(API_VERSION)
+        );
+    }
+
+    /// What `X-Api-Version` is described as, wherever it is.
+    fn described_version() -> serde_json::Value {
+        serde_json::json!({
+            "description": "The version of the API that answered.",
+            "required": true,
+            "schema": {"type": "string", "const": API_VERSION},
+        })
+    }
+
+    /// `response`, or the `components/responses` entry its `$ref` names.
+    fn resolved<'d>(
+        document: &'d serde_json::Value,
+        response: &'d serde_json::Value,
+    ) -> &'d serde_json::Value {
+        match response["$ref"].as_str() {
+            Some(location) => {
+                let name = location
+                    .strip_prefix("#/components/responses/")
+                    .expect("a response component");
+                &document["components"]["responses"][name]
+            }
+            None => response,
+        }
+    }
+
+    /// The stamped field is described on every response an operation
+    /// declares, as the one value it sends: a framework refusal is described
+    /// in place like any other response and only then shared under
+    /// `components/responses`, so the shared entry carries the field.
+    #[test]
+    fn a_stamped_group_is_described_on_every_response_as_its_value() {
+        let document = router()
+            .intercept(versioned())
+            .openapi()
+            .expect("a describable router");
+        let document = serde_json::to_value(&document).expect("the document serializes");
+
+        let responses = document["paths"]["/users/{id}"]["get"]["responses"]
+            .as_object()
+            .expect("the operation declares responses");
+        assert_eq!(
+            responses["400"],
+            serde_json::json!({"$ref": "#/components/responses/ProblemStatus400"})
+        );
+        let mut statuses = Vec::new();
+        for (status, response) in responses {
+            assert_eq!(
+                resolved(&document, response)["headers"]["X-Api-Version"],
+                described_version(),
+                "{status}"
+            );
+            statuses.push(status.as_str());
+        }
+        assert_eq!(statuses, ["200", "400"]);
+
+        // Every response, not only a success: `tests/description.rs` holds
+        // where each placement files a header.
+        assert_eq!(
+            <Stamp<Versioned> as Interceptor<App>>::ADDS_ON,
+            Placement::Every
+        );
+    }
+
+    /// Refuses a path as `get_user` does, outside the stamped group.
+    #[kynos::get("/plain/{id}")]
+    async fn plain_user(path: kynos::prelude::Path<super::support::UserPath>) -> NoContent {
+        let _ = path;
+        NoContent
+    }
+
+    /// A refusal the stamped operations share is a component of its own,
+    /// apart from the one the unstamped operations share, so neither claims
+    /// the field for an operation that does not send it.
+    #[test]
+    fn a_refusal_shared_beyond_a_stamp_is_named_apart() {
+        let document = Router::<App>::new()
+            .mount(kynos::routes![super::support::list_users, plain_user])
+            .group(
+                Group::<App>::new("/stamped")
+                    .intercept(versioned())
+                    .mount(kynos::routes![
+                        super::support::get_user,
+                        super::support::delete_user
+                    ]),
+            )
+            .openapi()
+            .expect("a describable router");
+        let document = serde_json::to_value(&document).expect("the document serializes");
+
+        let refusal = |path: &str, method: &str| {
+            let reference = &document["paths"][path][method]["responses"]["400"]["$ref"];
+            reference
+                .as_str()
+                .unwrap_or_else(|| panic!("{method} {path}'s 400 is shared"))
+                .to_owned()
+        };
+        let stamped = refusal("/stamped/users/{id}", "get");
+        let plain = refusal("/users", "get");
+        assert_eq!(refusal("/stamped/users/{id}", "delete"), stamped);
+        assert_eq!(refusal("/plain/{id}", "get"), plain);
+        assert_ne!(stamped, plain);
+
+        let field = |location: &str| {
+            let reference = serde_json::json!({ "$ref": location });
+            resolved(&document, &reference)["headers"]["X-Api-Version"].clone()
+        };
+        assert_eq!(field(&stamped), described_version());
+        assert_eq!(field(&plain), serde_json::Value::Null);
+    }
+
+    /// How many times `Counted` has been encoded in this process.
+    static ENCODED: AtomicUsize = AtomicUsize::new(0);
+
+    /// A group counting its encodes, holding the value it encodes as.
+    struct Counted(&'static str);
+
+    impl kynos::extract::params::header::HeaderParams for Counted {
+        const NAMES: &'static [&'static str] = &["x-counted"];
+    }
+
+    impl EncodeHeaders for Counted {
+        fn encode(&self) -> Result<Vec<(HeaderName, HeaderValue)>, UnencodableHeader> {
+            ENCODED.fetch_add(1, Ordering::Relaxed);
+            let name = HeaderName::from_static("x-counted");
+            match HeaderValue::from_str(self.0) {
+                Ok(value) => Ok(vec![(name, value)]),
+                Err(_) => Err(UnencodableHeader::new(name)),
+            }
+        }
+    }
+
+    /// The group is encoded once, when the stamp is constructed, however many
+    /// responses carry it; a group no response could carry is refused there,
+    /// before the router is built, rather than answered with a 500.
+    #[tokio::test]
+    async fn a_stamp_encodes_its_group_once() {
+        let refused = Stamp::new(Counted("a\nb")).map(drop);
+        assert!(
+            matches!(&refused, Err(MiddlewareError::UnencodableStamp(unencodable))
+                if unencodable.name() == "x-counted"),
+            "{refused:?}"
+        );
+
+        let service = Router::<App>::new()
+            .mount(kynos::routes![super::support::get_user])
+            .intercept(Stamp::new(Counted("one")).expect("a field value"))
+            .build(App::new())
+            .expect("a describable router");
+        let constructed = ENCODED.load(Ordering::Relaxed);
+
+        for _ in 0..3 {
+            let reply = get(&service, "/users/1").call().await;
+            assert_eq!(reply.field("x-counted").as_deref(), Some("one"));
+        }
+        assert_eq!(constructed, 2, "each construction encodes once");
+        assert_eq!(ENCODED.load(Ordering::Relaxed), constructed);
+    }
 }
 
 // --- HSTS over plain transport ----------------------------------------------
@@ -1574,24 +1887,16 @@ mod streamed_failure {
     struct Disconnects(Arc<AtomicUsize>, Arc<Mutex<Vec<u64>>>);
 
     impl Observer<()> for Disconnects {
-        fn on_request(&self, _: &Request, _: Option<Route<'_>>, (): &()) {}
+        fn on_response(&self, _: &kynos::middleware::Exchange<'_>, (): &()) {}
 
-        fn on_response(
-            &self,
-            _: &kynos::http::Response,
-            _: Option<Route<'_>>,
-            _: std::time::Duration,
-        ) {
-        }
-
-        fn on_complete(&self, _: Option<Route<'_>>, completion: &Completion) {
+        fn on_complete(&self, _: Option<Route<'_>>, completion: &Completion, (): &()) {
             self.1
                 .lock()
                 .expect("an unpoisoned record")
                 .push(completion.body_bytes);
         }
 
-        fn on_disconnect(&self, _: Option<Route<'_>>, _: std::time::Duration) {
+        fn on_disconnect(&self, _: Option<Route<'_>>, _: std::time::Duration, (): &()) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -1863,6 +2168,7 @@ mod decompression {
         router::service::Service,
     };
 
+    use super::inlined;
     use super::support::{App, post};
 
     /// Repetitive enough that its ratio is far past anything a real payload
@@ -1922,8 +2228,12 @@ mod decompression {
         }
     }
 
+    ///
+    /// It reads the body too, which it then ignores: `Decompression` runs only
+    /// where a body is read, so a head-only handler would see the coded form's
+    /// fields untouched.
     #[kynos::post("/fields")]
-    async fn fields(Headers(coded): Headers<CodedForm>) -> Text {
+    async fn fields(Headers(coded): Headers<CodedForm>, Text(_body): Text) -> Text {
         let shown = |field: Option<String>| field.unwrap_or_else(|| "<absent>".to_owned());
 
         Text(format!(
@@ -2253,7 +2563,8 @@ mod decompression {
         // so its 400 and 415 are the union of this interceptor's branch with
         // the extractor's `about:blank` one — which is the union rule working,
         // and would be invisible if each status published one branch.
-        let declared = serde_json::to_value(service.openapi()).expect("a serializable document");
+        let declared = serde_json::to_value(inlined(service.openapi().clone()))
+            .expect("a serializable document");
         let responses = &declared["paths"]["/echo"]["post"]["responses"];
 
         for (status, uri) in [

@@ -56,6 +56,17 @@ use crate::{
 /// [`intercept`](Group::intercept), and the routers it ends up under — when
 /// the router is built, as
 /// [`RouterError::InterceptorsCollide`].
+///
+/// # A guard is taken by all or declared absent
+///
+/// A guard is each handler's argument rather than the group's, so the
+/// operations of a group may differ in what they require. Where some take a
+/// guard, building the router refuses each one that takes none with
+/// [`RouterError::UnguardedOperation`], unless it is declared public with
+/// `#[kynos::public]` or
+/// [`EndpointBuilder::public`](crate::router::endpoint::builder::EndpointBuilder::public):
+/// a handler that forgot its guard argument compiles, and is served to
+/// anyone. A group in which no operation takes a guard is not checked.
 pub struct Group<C, P = Propagate, I = ()> {
     // `pub(super)`: the router mounting a group destructures it.
     pub(super) prefix: String,
@@ -332,7 +343,10 @@ impl<C, P: PanicPolicy, I> Group<C, P, I> {
     ///
     /// Only *when* the guard runs moves. It is declared by the handler's
     /// argument exactly as before, so the description is unchanged, and an
-    /// operation taking no guard is left as it was. A CORS preflight runs no
+    /// operation taking no guard is left as it was. One exception: under the
+    /// endpoint's own `catch_panics`, a panic in the guard is answered here,
+    /// outside every interceptor applied after this call, so a header one of
+    /// them places on the operation's 500 is declared without `required`. A CORS preflight runs no
     /// interceptor and so no guard; a `Cors` meant to cover the guard's
     /// refusal is applied before this call.
     ///
@@ -557,6 +571,30 @@ pub(super) fn scoped_away<T: Clone>(interceptors: &[(Methods, T)], method: Metho
         .filter(|(methods, _)| !methods.contains(method))
         .map(|(_, interceptor)| interceptor.clone())
         .collect()
+}
+
+/// The refusal of `mounted` where its group holds a guarded operation and it
+/// neither takes a guard nor is declared public, located at the operation.
+#[must_use]
+pub(super) fn unguarded<C: 'static>(mounted: &super::Mounted<C>) -> Option<Violation<RouterError>> {
+    let endpoint = &mounted.endpoint;
+    if !mounted.group_guarded || endpoint.guarded() || endpoint.public() {
+        return None;
+    }
+
+    let method = endpoint.method();
+    let path = mounted.path.as_str();
+    Some(install::error_at(
+        format!(
+            "{}/{}",
+            install::path_location(path),
+            method.as_wire_str().to_lowercase()
+        ),
+        RouterError::UnguardedOperation {
+            method,
+            path: path.to_owned(),
+        },
+    ))
 }
 
 /// The statuses a [`kynos_openapi::Responses`] value declares as exact codes.

@@ -15,6 +15,10 @@ use kynos::{
 #[path = "support/mod.rs"]
 mod support;
 
+#[path = "support/inline.rs"]
+mod inline;
+
+use inline::inlined;
 use support::{get, send};
 
 kynos::assets! {
@@ -114,6 +118,33 @@ async fn a_file_is_served_with_the_media_type_its_name_implies() {
         Some("text/css; charset=utf-8")
     );
     assert_eq!(reply.text(), "body { margin: 0 }\n");
+}
+
+/// An asset is served from the head alone, so a body limit over its group
+/// neither runs on it nor declares its 413 there, however long a body the
+/// request declares.
+#[tokio::test]
+async fn a_body_limit_leaves_an_asset_alone() {
+    let router = Router::<()>::new().group(
+        Group::new("/static")
+            .intercept(kynos::middleware::limits::body_size::BodySize::new(1))
+            .mount(Fixture::assets()),
+    );
+    let document = router.openapi().expect("a describable router");
+    let service = router.build(()).expect("a describable router");
+
+    let reply = send(&service, Method::GET, "/static/css/app.css")
+        .header("content-length", "4")
+        .body(&b"left"[..])
+        .call()
+        .await;
+
+    assert_eq!(reply.status, StatusCode::OK);
+    let operation = document.paths.items["/static/css/app.css"]
+        .get
+        .as_ref()
+        .expect("a described GET");
+    assert!(!operation.responses.responses.contains_key("413"));
 }
 
 /// The index is served at its own path *and* at the directory it indexes.
@@ -687,7 +718,7 @@ fn every_file_is_a_described_operation() {
 /// Each operation declares the five statuses it can produce, and no more.
 #[test]
 fn each_operation_declares_every_status_a_file_can_answer_with() {
-    let document = served().openapi().expect("a describable router");
+    let document = inlined(served().openapi().expect("a describable router"));
     let operation = document.paths.items["/static/css/app.css"]
         .get
         .as_ref()
@@ -824,6 +855,36 @@ fn every_operation_has_an_identifier_of_its_own() {
             "asset_docs_index_html",
             "asset_index",
             "asset_index_html",
+        ]
+    );
+}
+
+/// An asset's identifier is derived, so the router's case recases it as it
+/// does a handler's name.
+#[test]
+fn a_case_recases_every_asset_identifier() {
+    let document = served()
+        .operation_id_case(kynos::router::operation::OperationIdCase::LowerCamel)
+        .openapi()
+        .expect("a describable router");
+
+    let mut ids: Vec<&str> = document
+        .paths
+        .items
+        .values()
+        .filter_map(|item| item.get.as_ref())
+        .filter_map(|operation| operation.operation_id.as_deref())
+        .collect();
+    ids.sort_unstable();
+
+    assert_eq!(
+        ids,
+        [
+            "assetCssAppCss",
+            "assetDocs",
+            "assetDocsIndexHtml",
+            "assetIndex",
+            "assetIndexHtml",
         ]
     );
 }

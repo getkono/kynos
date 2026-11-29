@@ -780,6 +780,8 @@ mod arguments {
                 "catch_panics",
                 quote!(path = "/health", catch_panics, catch_panics),
             ),
+            // Bare and named are one argument.
+            ("head", quote!(path = "/health", head, head = "probe")),
         ] {
             let Err(error) = RouteArgs::parse(tokens) else {
                 panic!("a second `{argument}` must be rejected");
@@ -1166,13 +1168,40 @@ mod templates {
     /// A `%` the parser refuses.
     const MALFORMED: &str = "does not introduce a percent-encoded triple";
 
-    /// One row per `syn::Error::new` site in `emit.rs`.
-    fn emit_cases() -> Vec<(&'static str, proc_macro2::TokenStream, &'static str)> {
-        vec![(
-            "a route attribute's malformed path",
-            quote!(path = "/files/%zz"),
-            MALFORMED,
-        )]
+    /// One row per `syn::Error::new` site in `emit.rs`, with the method of
+    /// the attribute it is written on.
+    fn emit_cases() -> Vec<(
+        &'static str,
+        &'static str,
+        proc_macro2::TokenStream,
+        &'static str,
+    )> {
+        vec![
+            (
+                "a route attribute's malformed path",
+                "GET",
+                quote!(path = "/files/%zz"),
+                MALFORMED,
+            ),
+            (
+                "a bare `head` beside an explicit `operation_id`",
+                "GET",
+                quote!(path = "/files", operation_id = "listFiles", head),
+                "name the HEAD's too",
+            ),
+            (
+                "`head` on a method that answers no HEAD",
+                "POST",
+                quote!(path = "/files", head = "headFiles"),
+                "only a `GET` takes it",
+            ),
+            (
+                "`head` naming the GET's own operationId",
+                "GET",
+                quote!(path = "/files", head = "files"),
+                "names the GET's own operationId",
+            ),
+        ]
     }
 
     /// One row per `syn::Error::new` site in `path.rs`.
@@ -1192,9 +1221,9 @@ mod templates {
 
     #[test]
     fn each_case_raises_the_diagnostic_it_names() {
-        for (description, tokens, expected) in emit_cases() {
+        for (description, method, tokens, expected) in emit_cases() {
             let args = RouteArgs::parse(tokens).expect("the arguments themselves parse");
-            let Err(error) = emit("GET", &args, &handler()) else {
+            let Err(error) = emit(method, &args, &handler()) else {
                 panic!("{description} must be rejected");
             };
             let reported = error.to_string();
@@ -1362,6 +1391,324 @@ mod templates {
             sites,
             "`path.rs` raises {sites} diagnostic(s) and {} have a case",
             path_cases().len()
+        );
+    }
+}
+
+/// `#[kynos::public]`: read and removed by the route attribute it is written
+/// below, moved below the one it is written above, and refused anywhere else.
+mod public {
+    use proc_macro2::TokenStream;
+    use quote::{ToTokens, quote};
+    use syn::ItemFn;
+
+    use super::RouteArgs;
+    use crate::route::{attrs::expand_public, emit::emit};
+
+    /// One row per `syn::Error::new` site in `attrs.rs`: what follows the
+    /// attribute's name, the function it is written above, and a fragment of
+    /// the refusal.
+    fn public_cases() -> Vec<(&'static str, TokenStream, TokenStream, &'static str)> {
+        vec![
+            (
+                "an argument",
+                quote!(anonymous),
+                quote!(
+                    #[kynos::get("/x")]
+                    async fn f() {}
+                ),
+                "`#[kynos::public]` takes no arguments",
+            ),
+            (
+                "a function carrying no route attribute",
+                quote!(),
+                quote!(
+                    async fn f() {}
+                ),
+                "declares an operation public, and this function is none",
+            ),
+            (
+                "a second `#[kynos::public]`",
+                quote!(),
+                quote!(
+                    #[kynos::get("/x")]
+                    #[kynos::public]
+                    async fn f() {}
+                ),
+                "`#[kynos::public]` is already given",
+            ),
+        ]
+    }
+
+    #[test]
+    fn each_case_raises_the_diagnostic_it_names() {
+        for (description, attribute, item, expected) in public_cases() {
+            let Err(error) = expand_public(&attribute, item) else {
+                panic!("{description} must be rejected");
+            };
+            let reported = error.to_string();
+            assert!(
+                reported.contains(expected),
+                "{description}: expected a diagnostic containing {expected:?}, got {reported:?}"
+            );
+        }
+    }
+
+    /// A count, not a mapping, as for the route arguments.
+    #[test]
+    fn every_public_diagnostic_has_a_case() {
+        const SOURCE: &str = include_str!("attrs.rs");
+
+        let sites =
+            SOURCE.matches("syn::Error::new(").count() + SOURCE.matches("meta.error(").count();
+        assert_eq!(
+            public_cases().len(),
+            sites,
+            "`attrs.rs` raises {sites} diagnostic(s) and {} have a case",
+            public_cases().len()
+        );
+    }
+
+    /// A `POST` route attribute's expansion over `function`.
+    fn expanded(function: &ItemFn) -> syn::File {
+        let args = RouteArgs::parse(quote!(path = "/sessions")).expect("the arguments parse");
+        syn::parse2(emit("POST", &args, function).expect("the route expands"))
+            .expect("the expansion parses as items")
+    }
+
+    /// `PUBLIC`'s value in an expansion, and whether its handler kept any
+    /// attribute naming `public`, which would expand again on its own.
+    fn read(file: &syn::File) -> (String, bool) {
+        let mut public = None;
+        let mut kept = false;
+        for item in &file.items {
+            match item {
+                syn::Item::Fn(function) => {
+                    kept = function.attrs.iter().any(|attribute| {
+                        attribute
+                            .path()
+                            .segments
+                            .last()
+                            .is_some_and(|segment| segment.ident == "public")
+                    });
+                }
+                syn::Item::Impl(block) => {
+                    for member in &block.items {
+                        if let syn::ImplItem::Const(constant) = member {
+                            if constant.ident == "PUBLIC" {
+                                public = Some(constant.expr.to_token_stream().to_string());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (public.expect("the expansion declares `PUBLIC`"), kept)
+    }
+
+    /// Under each spelling a `use` may leave it.
+    #[test]
+    fn below_a_route_attribute_it_is_read_and_removed() {
+        for spelling in [
+            quote!(#[kynos::public]),
+            quote!(#[::kynos::public]),
+            quote!(#[public]),
+        ] {
+            let function: ItemFn =
+                syn::parse2(quote!(#spelling async fn f() {})).expect("a function");
+            assert_eq!(
+                read(&expanded(&function)),
+                ("true".to_owned(), false),
+                "{spelling}"
+            );
+        }
+    }
+
+    /// The control: without it, `PUBLIC` is written `false`.
+    #[test]
+    fn without_it_the_operation_is_not_public() {
+        let function: ItemFn = syn::parse2(quote!(
+            #[allow(unused)]
+            async fn f() {}
+        ))
+        .expect("a function");
+        assert_eq!(read(&expanded(&function)), ("false".to_owned(), false));
+    }
+
+    /// Above one, it moves itself directly below it, where the route attribute
+    /// reads it, leaving the attributes around them in place.
+    #[test]
+    fn above_a_route_attribute_it_moves_below_it() {
+        let moved = expand_public(
+            &quote!(),
+            quote!(
+                #[doc = "Issue a session."]
+                #[kynos::post("/sessions")]
+                #[allow(unused)]
+                async fn f() {}
+            ),
+        )
+        .expect("a route handler");
+        let function: ItemFn = syn::parse2(moved).expect("a function");
+        let order: Vec<String> = function
+            .attrs
+            .iter()
+            .map(|attribute| attribute.path().to_token_stream().to_string())
+            .collect();
+        assert_eq!(
+            order,
+            ["doc", "kynos :: post", ":: kynos :: public", "allow"]
+        );
+    }
+
+    /// An argument is refused below the route attribute too, where the route
+    /// attribute reads it rather than this one.
+    #[test]
+    fn below_a_route_attribute_an_argument_is_refused() {
+        let function: ItemFn = syn::parse2(quote!(
+            #[kynos::public(anonymous)]
+            async fn f() {}
+        ))
+        .expect("a function");
+        let args = RouteArgs::parse(quote!(path = "/sessions")).expect("the arguments parse");
+        let Err(error) = emit("POST", &args, &function) else {
+            panic!("an argument must be rejected");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("`#[kynos::public]` takes no arguments")
+        );
+    }
+}
+
+/// The `operationId` a `GET`'s `head` argument gives the HEAD it describes.
+mod head {
+    use proc_macro2::TokenStream as TokenStream2;
+    use quote::{ToTokens, quote};
+    use syn::ItemFn;
+
+    use super::RouteArgs;
+    use crate::route::emit::emit;
+
+    /// The `HEAD_OPERATION_ID` the expansion of `handler` under `arguments`
+    /// sets, as tokens.
+    fn described(arguments: TokenStream2, handler: &ItemFn) -> String {
+        constant("HEAD_OPERATION_ID", arguments, handler)
+    }
+
+    /// The constant `name` the expansion of `handler` under `arguments` sets,
+    /// as tokens.
+    fn constant(name: &str, arguments: TokenStream2, handler: &ItemFn) -> String {
+        let args = RouteArgs::parse(arguments).expect("well-formed arguments");
+        let expansion = emit("GET", &args, handler).expect("an accepted route");
+        let file: syn::File = syn::parse2(expansion).expect("the expansion parses as items");
+        file.items
+            .iter()
+            .filter_map(|item| match item {
+                syn::Item::Impl(block) => Some(block),
+                _ => None,
+            })
+            .flat_map(|block| &block.items)
+            .find_map(|item| match item {
+                syn::ImplItem::Const(constant) if constant.ident == name => {
+                    Some(constant.expr.to_token_stream().to_string())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("the endpoint sets `{name}`"))
+    }
+
+    /// Only an identifier the attribute chose is marked defaulted, so only it
+    /// is one a router's case policy recases: the handler's name and a bare
+    /// `head`'s derivation are, an `operation_id` and a named `head` are not.
+    #[test]
+    fn only_a_chosen_operation_id_is_defaulted() {
+        let handler: ItemFn = syn::parse_quote!(
+            async fn get_file() {}
+        );
+        let cases = [
+            (quote!(path = "/file"), "true", "false"),
+            (quote!(path = "/file", head), "true", "true"),
+            (quote!(path = "/file", head = "probeFile"), "true", "false"),
+            (
+                quote!(path = "/file", operation_id = "getFile", head = "probeFile"),
+                "false",
+                "false",
+            ),
+        ];
+        for (arguments, get, head) in cases {
+            let written = arguments.to_string();
+            assert_eq!(
+                constant("OPERATION_ID_DEFAULTED", arguments.clone(), &handler),
+                get,
+                "{written}"
+            );
+            assert_eq!(
+                constant("HEAD_OPERATION_ID_DEFAULTED", arguments, &handler),
+                head,
+                "{written}"
+            );
+        }
+    }
+
+    fn some(id: &str) -> String {
+        quote!(::core::option::Option::Some(#id)).to_string()
+    }
+
+    /// A bare `head` names the HEAD after the handler, the GET's own
+    /// `operationId`, with a leading `get_` read as the method it names.
+    #[test]
+    fn a_bare_head_derives_its_operation_id_from_the_handler() {
+        let cases: [(ItemFn, &str); 3] = [
+            (
+                syn::parse_quote!(
+                    async fn get_file() {}
+                ),
+                "head_file",
+            ),
+            (
+                syn::parse_quote!(
+                    async fn file() {}
+                ),
+                "head_file",
+            ),
+            (
+                syn::parse_quote!(
+                    async fn forget_file() {}
+                ),
+                "head_forget_file",
+            ),
+        ];
+        for (handler, expected) in cases {
+            assert_eq!(
+                described(quote!(path = "/file", head), &handler),
+                some(expected),
+                "{}",
+                handler.sig.ident
+            );
+        }
+    }
+
+    /// A named `head` is that name, beside an explicit `operation_id` too;
+    /// without `head` the GET describes none.
+    #[test]
+    fn a_named_head_is_its_name_and_no_head_is_none() {
+        let handler: ItemFn = syn::parse_quote!(
+            async fn get_file() {}
+        );
+
+        assert_eq!(
+            described(
+                quote!(path = "/file", operation_id = "getFile", head = "probeFile"),
+                &handler
+            ),
+            some("probeFile")
+        );
+        assert_eq!(
+            described(quote!(path = "/file"), &handler),
+            quote!(::core::option::Option::None).to_string()
         );
     }
 }

@@ -25,11 +25,18 @@ use std::{
 use kynos::{
     Router,
     di::inject::Inject,
-    http::{Request, Response},
-    middleware::Observer,
-    response::stream::sse::{Event, KeepAlive, Sse},
+    http::Request,
+    middleware::{Exchange, Observer},
+    response::{
+        headers::WithHeaders,
+        stream::sse::{Event, KeepAlive, Sse},
+    },
     router::operation::Route,
-    server::{Server, error::ServerError, lifecycle::Draining, shutdown::Shutdown},
+    server::{
+        Server,
+        lifecycle::{Draining, Stopped},
+        shutdown::Shutdown,
+    },
 };
 
 /// A stream that yields one event and then never again, so what arrives after
@@ -77,6 +84,23 @@ async fn quiet() -> Sse<OneEventThenSilence> {
     Sse::new(one_event_then_silence())
 }
 
+/// A `Cache-Control` the application sets itself.
+#[derive(kynos::HeaderParams)]
+struct Stored {
+    #[header(rename = "cache-control")]
+    cache_control: String,
+}
+
+#[kynos::get("/overridden")]
+async fn overridden() -> WithHeaders<Sse<OneEventThenSilence>, Stored> {
+    WithHeaders::new(
+        Sse::new(one_event_then_silence()),
+        Stored {
+            cache_control: "no-store".to_owned(),
+        },
+    )
+}
+
 /// Reads lines from a live event stream until `deadline`, returning what
 /// arrived.
 fn read_for(path: &str, address: std::net::SocketAddr, deadline: Duration) -> Vec<String> {
@@ -114,7 +138,7 @@ where
 
     let bound = Server::new(
         Router::<()>::new()
-            .mount(kynos::routes![events, quiet])
+            .mount(kynos::routes![events, quiet, overridden])
             .build(())
             .expect("a describable router"),
     )
@@ -184,6 +208,38 @@ async fn a_stream_configured_without_keep_alive_sends_no_comment() {
         !lines.iter().any(|line| line.starts_with(':')),
         "a stream with no keep-alive sent one anyway: {lines:?}"
     );
+}
+
+/// The values of `name` in a response head `read_for` read, in the order sent.
+fn field_values<'a>(lines: &'a [String], name: &str) -> Vec<&'a str> {
+    lines
+        .iter()
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(field, _)| field.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim())
+        .collect()
+}
+
+/// A proxy or cache in front of the server sees a live stream: one no cache
+/// may replay to a reconnecting client, and that nginx does not buffer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_stream_is_sent_uncached_and_unbuffered() {
+    let lines = serving(|address| read_for("/quiet", address, Duration::from_millis(400))).await;
+
+    assert_eq!(field_values(&lines, "cache-control"), ["no-cache"]);
+    assert_eq!(field_values(&lines, "x-accel-buffering"), ["no"]);
+}
+
+/// A `Cache-Control` the application sets is the only one sent, rather than a
+/// second value beside the default that a cache would combine with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cache_control_the_application_sets_replaces_the_default() {
+    let lines =
+        serving(|address| read_for("/overridden", address, Duration::from_millis(400))).await;
+
+    assert_eq!(field_values(&lines, "cache-control"), ["no-store"]);
+    assert_eq!(field_values(&lines, "x-accel-buffering"), ["no"]);
 }
 
 /// What a departing client leaves behind.
@@ -272,11 +328,11 @@ struct Counting(Arc<Witness>);
 impl Observer<Arc<Witness>> for Counting {
     fn on_request(&self, _: &Request, _: Option<Route<'_>>, _: &Arc<Witness>) {}
 
-    fn on_response(&self, _: &Response, _: Option<Route<'_>>, _: Duration) {
+    fn on_response(&self, _: &Exchange<'_>, _: &Arc<Witness>) {
         self.0.responses.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn on_disconnect(&self, _: Option<Route<'_>>, _: Duration) {
+    fn on_disconnect(&self, _: Option<Route<'_>>, _: Duration, _: &Arc<Witness>) {
         self.0.disconnects.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -465,7 +521,7 @@ async fn busy_until_shutdown(draining: Draining) -> Sse<Busy> {
 async fn shut_down_during(
     path: &'static str,
     shutdown_timeout: Duration,
-) -> (String, kynos::Result<()>) {
+) -> (String, kynos::Result<Stopped>) {
     let (shutdown, receiver) = tokio::sync::oneshot::channel();
     let (event_read, event_arrived) = tokio::sync::oneshot::channel();
 
@@ -540,7 +596,7 @@ async fn a_stream_ended_on_shutdown_ends_when_the_drain_begins() {
         rest, "\n\r\n0\r\n\r\n",
         "the body did not end cleanly after its event"
     );
-    served.expect("the drain completes");
+    assert_eq!(served.expect("serving stops"), Stopped::Drained);
 }
 
 /// A stream whose events never stop arriving still ends once the drain begins:
@@ -556,7 +612,7 @@ async fn a_busy_stream_ended_on_shutdown_ends_when_the_drain_begins() {
         "the body did not end on a whole record: {:?}",
         &rest[rest.len().saturating_sub(64)..]
     );
-    served.expect("the drain completes");
+    assert_eq!(served.expect("serving stops"), Stopped::Drained);
 }
 
 /// The pass control, differing only in `end_on_shutdown`: the same silent
@@ -569,11 +625,9 @@ async fn a_stream_not_ended_on_shutdown_holds_the_drain_to_its_timeout() {
         !rest.ends_with("0\r\n\r\n"),
         "the body ended though nothing ended it: {rest:?}"
     );
-    assert!(
-        matches!(
-            served.expect_err("the drain times out"),
-            kynos::Error::Server(ServerError::ShutdownTimeout { .. })
-        ),
+    assert_eq!(
+        served.expect("a timed-out drain is the stop that was asked for"),
+        Stopped::TimedOut,
         "the drain did not end on its timeout"
     );
 }

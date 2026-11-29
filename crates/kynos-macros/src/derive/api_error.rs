@@ -2,18 +2,33 @@
 //!
 //! ```text
 //! #[problem( base = <prefix> )]                    on the type, optional
+//! #[problem( describe( <code> = "<text>" [, <code> = "<text>"]* ) )]
+//!                                                  on an enum, optional
 //! #[problem( subset_of = <type> )]                 on an enum, alone, instead of
-//!                                                  every list below it
+//!                                                  every list below it; or
+//!                                                  `( <type> [, <type>]* )`, each
+//!                                                  once, answering as the first
+//! #[problem(transparent)]                          on an enum, instead of each
+//!                                                  variant's, which displays as it
 //! #[problem( <member> [, <member>]* )]             on each variant, or on a struct
-//! #[problem(transparent)]                          on a one-field variant, instead
+//! #[problem(transparent)]                          on a one-field variant, instead;
+//!                                                  implied by `#[error(transparent)]`
+//!                                                  on a variant with no `status`
+//! #[problem(from)]                                 on a transparent variant, or
+//!                                                  beside `transparent` on an enum
+//! #[problem(include)]                              on one variant, holding a shared enum
+//! #[problem( variant_of = <path>::<variant> )]     on a variant, alone, instead
 //! #[problem(extension)]                            on a named field, optional
 //! #[problem(headers)]                              on one field, optional
+//! #[problem(retry_after)]                          on one field, optional
 //!
 //! prefix := "<URI prefix>"
 //!         | <path to a `const` of type `&str`>
+//!         | default                                the crate's `kynos::problem_base!`
 //! member := status = <400..=599>                   required, exactly once
 //!         | title = "<human-readable summary>"
 //!         | type = "<absolute URI>"
+//!         | slug = "<URI path>"                    under `base`, never beside `type`
 //!         | extension( <name> = <value> [, <name> = <value>]* )
 //! value  := <string, number or boolean literal>
 //!         | <path to a `const` whose type is `Serialize`>
@@ -24,8 +39,15 @@
 //!
 //! `status` is read once into `statuses()`, the `ShortCircuit` const and the
 //! `Responses` keys, so the three agree. `base` is the prefix a variant without
-//! its own `type` hangs its slug under; a literal is joined here, a `const`
-//! in the expansion's own `const` items. `detail` comes from `Display`.
+//! its own `type` hangs its slug under, its `slug` or else its kebab-cased
+//! name; a literal is joined here, a `const` in the expansion's own `const`
+//! items. A `slug` with no `base` to hang under is refused rather than dropped:
+//! `base = default` is written out, so its absence is known here. `detail` comes from `Display`.
+//!
+//! A struct naming a type URI implements `ProblemType` with it, and an enum
+//! publishes each value's through `type_uri`, as [`type_uri`] says.
+//!
+//! `describe` writes a status's description as [`written`] says.
 //!
 //! An `extension` field is sent through `kynos::__private::problem::to_member`,
 //! its type's `Serialize`, and declared by its type's `Schema` on its failure's
@@ -47,14 +69,27 @@
 //! `EncodeHeaders`: `into_response` writes it onto that failure's problem, and
 //! `Responses` declares it under that failure's status alone.
 //!
+//! A `retry_after` field holds a delay, its type implementing
+//! `kynos::__private::problem::RetryAfterField`: a `Duration`, or an
+//! `Option<Duration>` sent only when it holds one. It is written and declared
+//! as `kynos::http::retry_after::RetryAfter`, joined to the failure's
+//! `headers` group where it has one, and a group naming `Retry-After` beside
+//! it is refused in a `const` block of that arm.
+//!
 //! A transparent variant answers as the `ApiError` it holds: its problem is
 //! that type's, and its statuses and responses join the enum's, the statuses
 //! in `const` items of the expansion's own. Its response is that type's too,
-//! so the headers the held error sends reach the wire.
+//! so the headers the held error sends reach the wire. Each is read through
+//! `kynos::__private::problem::HeldError`, so a held type that is no
+//! `ApiError` is reported as that, at the field, rather than once per trait
+//! each use needs. What makes a variant transparent, and what else the held
+//! error gives the enum, is [`transparent`]'s.
 //!
 //! A `subset_of` enum's variants are some of the derived enum `<type>` names,
 //! by name and fields; it converts into that enum and answers and is described
-//! as it, as [`subset`] says.
+//! as it, as [`subset`] says. A `variant_of` variant is one variant of such an
+//! enum, in an enum otherwise its own, and converts back, as [`variant_of`]
+//! says.
 //!
 //! `into_response` first hands a 5xx failure to
 //! `kynos::__private::problem::Failed`, which logs it under `trace`; the
@@ -63,16 +98,24 @@
 mod args;
 mod describe;
 mod emit;
+mod fields;
+mod include;
 mod outcomes;
+mod slug;
 mod subset;
+mod transparent;
+mod type_uri;
+mod variant_of;
+mod written;
 
 use proc_macro2::{Span, TokenStream as TokenStream2};
-use quote::{ToTokens, quote, quote_spanned};
-use syn::{Data, DeriveInput, ExprPath, Ident, Member, Type, ext::IdentExt, spanned::Spanned};
+use quote::quote;
+use syn::{Data, DeriveInput, Ident, Member, Type, ext::IdentExt, spanned::Spanned};
 
 use args::{Constant, Position, parse_problem};
 use describe::responses;
 use emit::{codes, distinct_statuses, into_problem, into_response};
+use fields::HeaderField;
 use outcomes::outcomes;
 
 pub(crate) fn expand_inner(input: &DeriveInput) -> syn::Result<TokenStream2> {
@@ -105,20 +148,10 @@ pub(crate) fn expand_inner(input: &DeriveInput) -> syn::Result<TokenStream2> {
         .collect();
     let statuses = distinct_statuses(&failures);
     let codes = codes(&outcomes, &statuses);
-    let name = &input.ident;
-    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-
-    // `detail` comes from `Display`; asserted here rather than bounded so the
-    // diagnostic lands on the error type, not the handler returning it.
-    let display = quote! {
-        const _: () = {
-            #[allow(dead_code)]
-            fn detail_comes_from_display #impl_generics () #where_clause {
-                fn is_display<T: ::core::fmt::Display + ?::core::marker::Sized>() {}
-                is_display::<#name #ty_generics>();
-            }
-        };
-    };
+    let described = args.described.as_ref();
+    let answered = written::answered(input, described, &statuses, &delegates, &codes)?;
+    let described = described.map_or(&[][..], |(described, _)| described);
+    let display = transparent::display(input, args.transparent.is_some(), &failures, &delegates);
 
     let problem = into_problem(&failures, &delegates);
     let response = into_response(&failures, &delegates);
@@ -133,17 +166,15 @@ pub(crate) fn expand_inner(input: &DeriveInput) -> syn::Result<TokenStream2> {
                     .variant
                     .clone()
                     .expect("an enum's failures are its variants");
-                (variant, quote!(&[#status]))
+                (variant, quote!(&[#status]), type_uri::declared(failure))
             }
-            Outcome::Transparent(delegate) => {
-                let ty = &delegate.ty;
-                (
-                    delegate.variant.clone(),
-                    quote_spanned!(ty.span()=> <#ty as ::kynos::response::ShortCircuit>::STATUSES),
-                )
-            }
+            Outcome::Transparent(delegate) => (
+                delegate.variant.clone(),
+                delegate.statuses(),
+                delegate.type_uri(),
+            ),
         });
-        let body = responses(&failures, &statuses, &delegates, true);
+        let body = responses(&failures, &statuses, &delegates, described, true);
         (
             quote!(Self::__kynos_problem_responses(
                 registry,
@@ -153,18 +184,25 @@ pub(crate) fn expand_inner(input: &DeriveInput) -> syn::Result<TokenStream2> {
         )
     } else {
         (
-            responses(&failures, &statuses, &delegates, false),
+            responses(&failures, &statuses, &delegates, described, false),
             TokenStream2::new(),
         )
     };
 
     let impls = impls(input, &problem, &response, &responses, &codes);
+    let problem_type = type_uri::problem_type(input, &failures);
+    let back = variant_of::conversions_back(input, &delegates)?;
+    let from = transparent::conversions(input, &delegates)?;
 
     // `Responses` and `into_problem` come from the same declarations.
     Ok(quote! {
         #display
+        #answered
         #impls
+        #problem_type
         #handles
+        #back
+        #from
     })
 }
 
@@ -235,15 +273,43 @@ enum Outcome {
     /// A failure its own `#[problem(...)]` declares.
     Declared(Failure),
 
-    /// The `ApiError` its one field holds.
+    /// Another `ApiError` it answers as: its one field, or a wider variant.
     Transparent(Transparent),
 }
 
-/// A `#[problem(transparent)]` variant: the field it delegates to.
+/// A variant answering as another `ApiError`: the one field a transparent
+/// variant hands over, or the wider variant `variant_of` names, built from the
+/// variant's fields.
 struct Transparent {
     variant: Ident,
-    member: Member,
+    /// The braced bindings after `Self::Variant` that `held` is built from.
+    bindings: TokenStream2,
+    /// The value handed over.
+    held: TokenStream2,
+    /// The type answering: the field's, or the wider enum.
     ty: Type,
+    /// For `variant_of`, the wider variant, whose statuses and description
+    /// are its own rather than the whole wider enum's.
+    of: Option<Ident>,
+    /// Where `from` asks for `From` the held error, its own or its enum's.
+    from: Option<Span>,
+    /// Where `include` asks for `From` what converts into the held error.
+    include: Option<Span>,
+}
+
+impl Transparent {
+    /// A transparent variant handing over the field at `member`.
+    fn field(variant: Ident, member: &Member, ty: Type) -> Self {
+        Self {
+            variant,
+            bindings: quote!({ #member: inner }),
+            held: quote!(inner),
+            ty,
+            of: None,
+            from: None,
+            include: None,
+        }
+    }
 }
 
 /// One way the type can fail: a pattern that matches it, and what it says.
@@ -264,8 +330,11 @@ struct Failure {
     /// The `#[problem(headers)]` field, if this failure sends a header group.
     headers: Option<Box<HeaderField>>,
 
+    /// The `#[problem(retry_after)]` field, if this failure sends a delay.
+    retry_after: Option<Box<HeaderField>>,
+
     status: u16,
-    type_uri: Option<TypeUri>,
+    type_uri: Option<type_uri::TypeUri>,
     title: Option<String>,
 
     /// The prose a reader already wrote, used where no `title` was given.
@@ -293,15 +362,6 @@ impl Extension {
     }
 }
 
-/// A `#[problem(headers)]` field: where the group sits, and its type.
-struct HeaderField {
-    member: Member,
-    ty: Type,
-}
-
-/// What `into_response` binds a failure's header group to.
-const HEADERS_BINDING: &str = "__kynos_problem_headers";
-
 impl Failure {
     /// Whether the failure sends any extension member, a constant or a field.
     fn sends_members(&self) -> bool {
@@ -313,55 +373,5 @@ impl Failure {
         let path = &self.path;
         let bindings = self.extensions.iter().map(|extension| &extension.name);
         quote!(#path { #(#bindings,)* .. })
-    }
-
-    /// [`pattern`](Self::pattern), binding the header group too.
-    fn response_pattern(&self) -> TokenStream2 {
-        let path = &self.path;
-        let bindings = self.extensions.iter().map(|extension| &extension.name);
-        let headers = self.headers.as_ref().map(|field| {
-            let member = &field.member;
-            let binding = Ident::new(HEADERS_BINDING, Span::call_site());
-            quote!(#member: #binding,)
-        });
-        quote!(#path { #(#bindings,)* #headers .. })
-    }
-}
-
-/// A failure's type URI, as the `&'static str` expression the expansion
-/// writes.
-enum TypeUri {
-    /// Known here, so emitted as a literal.
-    Literal(String),
-
-    /// A `const` prefix and a slug, joined at compile time by `const` items
-    /// the expansion declares, so the URI stays a borrowed `&'static str`.
-    Joined { base: ExprPath, slug: String },
-}
-
-impl ToTokens for TypeUri {
-    fn to_tokens(&self, tokens: &mut TokenStream2) {
-        match self {
-            Self::Literal(uri) => uri.to_tokens(tokens),
-            Self::Joined { base, slug } => {
-                // Spanned to the path, so a `const` that is not a `&str`
-                // is reported where `base` names it. The names are prefixed
-                // because these items shadow the module's: a user `const
-                // BASE` would otherwise be defined as itself.
-                let prefix =
-                    quote_spanned!(base.span()=> const __KYNOS_PROBLEM_BASE: &str = #base;);
-                tokens.extend(quote! {{
-                    #prefix
-                    const __KYNOS_PROBLEM_LEN: usize = __KYNOS_PROBLEM_BASE.len() + #slug.len();
-                    const __KYNOS_PROBLEM_BYTES: &[u8] = &::kynos::__private::problem::join::<
-                        __KYNOS_PROBLEM_LEN,
-                    >(__KYNOS_PROBLEM_BASE, #slug);
-                    // A `const`, so the UTF-8 check runs once, at compile time.
-                    const __KYNOS_PROBLEM_URI: &str =
-                        ::kynos::__private::problem::utf8(__KYNOS_PROBLEM_BYTES);
-                    __KYNOS_PROBLEM_URI
-                }});
-            }
-        }
     }
 }

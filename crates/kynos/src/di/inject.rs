@@ -36,6 +36,10 @@ where
 {
     type Rejection = Infallible;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn from_request_parts(parts: &mut Parts, context: &C) -> Result<Self, Self::Rejection> {
         let _ = parts;
         Ok(Self(context.provide()))

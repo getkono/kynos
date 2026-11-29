@@ -106,7 +106,7 @@ fn a_named_type_inside_another_registers_under_its_own_name() {
 
     registry.resolve::<Order>();
 
-    assert!(registry.schema_conflicts().is_empty());
+    assert_eq!(registry.schema_conflicts(), []);
     let components = registry.into_components();
     assert_eq!(
         components.schemas.get("Line"),
@@ -147,7 +147,7 @@ fn a_type_reaching_itself_through_a_wrapper_is_no_conflict() {
 
     let reference = registry.resolve::<Node>();
 
-    assert!(registry.schema_conflicts().is_empty());
+    assert_eq!(registry.schema_conflicts(), []);
     assert_eq!(reference, OpenApiSchema::component("Node"));
 
     let components = registry.into_components();
@@ -255,7 +255,7 @@ fn a_key_pattern_that_translates_is_admitted() {
 
     registry.resolve::<std::collections::BTreeMap<Sku, u32>>();
 
-    assert!(registry.key_pattern_refusals().is_empty());
+    assert_eq!(registry.key_pattern_refusals(), []);
 }
 
 /// A key pattern no check could run is refused once, however many maps key
@@ -431,8 +431,8 @@ fn a_named_instantiation_replaces_the_mangled_name_everywhere() {
         OpenApiSchema::component("LinePage")
     );
 
-    assert!(registry.instantiation_name_refusals().is_empty());
-    assert!(registry.schema_conflicts().is_empty());
+    assert_eq!(registry.instantiation_name_refusals(), []);
+    assert_eq!(registry.schema_conflicts(), []);
     let components = registry.into_components();
     assert!(!components.schemas.contains_key("Page_Line"));
     let Some(OpenApiSchema::Object(page)) = components.schemas.get("LinePage") else {
@@ -453,7 +453,7 @@ fn naming_an_instantiation_twice_alike_is_idempotent() {
         registry.resolve::<Page<Line>>(),
         OpenApiSchema::component("LinePage")
     );
-    assert!(registry.instantiation_name_refusals().is_empty());
+    assert_eq!(registry.instantiation_name_refusals(), []);
 }
 
 /// Each name the registry cannot give is recorded once, naming what it was

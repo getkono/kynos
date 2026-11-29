@@ -118,8 +118,11 @@ matches scope in the router.
 **The root router's own interceptors also cover its fallbacks.** The 404, 308,
 405 and 501 the router answers when no operation does pass through them, so a
 request id or a header every response carries reaches those too. A group's and
-a nested router's do not: they cover operations, and a fallback is none.
-`Next::route` is `None` there, an interceptor keyed by the operation (`Cache`,
+a nested router's do not: they cover operations, and a fallback is none. One
+covering `Covers::BodyReading`, as `BodySize` and `Decompression` do, covers a
+fallback only while a router interceptor beneath it may read the body
+(`READS_BODY`), since
+no handler reads that one. `Next::route` is `None` there, an interceptor keyed by the operation (`Cache`,
 `RateLimit`) hands the response on untouched, and nothing is added to the
 document — a fallback stays out of `paths`, as
 [`routing.md`](routing.md#why-fallbacks-are-not-routes) says.
@@ -169,13 +172,40 @@ author knows, so the author declares it:
 `Short` and panic recovery's 500 are declared, so a response contributed after
 the interceptor is described is still reached. `Success` is filed on the spot,
 as it always was, so a default interceptor's document is unchanged. None of the
-three mints a response or reaches into a `$ref`, and a header the response
-already declares under that name keeps its entry.
+three mints a response, and a header the response already declares under that
+name, in any case, keeps its entry. A Kynos refusal is no `$ref` here: it is described in
+place, and only the finished document shares it under `components/responses`,
+under a separate entry for operations declaring it with different headers.
 
-`Every` and `Problems` are claims, and the framework does not narrow them to
-what passes through the interceptor. They overstate by any response its
+A `$ref` the application writes itself names a component that exists only once
+its `map_openapi` edits run, after every operation is finished. `Every` and
+`Problems` therefore wait for them, and then read the component, so `Problems`
+reaches it only for a problem document. Where every reference to the component
+is covered by the header alike — the `HEAD` a covered `GET` describes is one —
+the header is filed on the component, under the application's name. Otherwise
+the component stays as written for the operations the header does not ride,
+and each covered reference is replaced by a copy carrying it, its own
+`description` kept and, on a `HEAD`, its content dropped; sharing may then name those copies again. Filing on the
+component regardless would describe the header on an operation that never
+sends it, and leaving it off would describe one that does without it. A
+reference an edit rewrote or moved is the application's account of that
+response, and is left alone, as is every `$ref` under `Success`, which is
+filed before any edit runs.
+
+The one response they leave out is the 500 of a panic recovered around the
+interceptor, which never passes through it: a router's or group's
+`catch_panics` wraps every interceptor of both scopes, and an endpoint's wraps
+its own. Under a scope's `guard_first`, an endpoint's also answers a panic in
+its guard at the guard's point, so that 500 misses every interceptor mounted
+after `guard_first()` as well. Its header is left off that 500, or declared
+without `required` where another 500 the operation answers with, its own or
+the handler's recovered one, does pass through.
+
+Beyond that 500, `Every` and `Problems` are claims, and the framework does not
+narrow them to what passes through the interceptor. They overstate by any response its
 `with_headers` never sees and it writes nothing onto itself — an outer
-interceptor's short circuit, for one — as `Success` understates by every
+interceptor's short circuit, for one, or the refusal of a guard a
+`guard_first()` before it runs ahead — as `Success` understates by every
 failure the group rides.
 
 A body is declared nowhere at all — `Continued::take_body` and
@@ -609,6 +639,15 @@ the 429 the limiter already declares rather than a 503 — a second status would
 collide with `Concurrency` on any route carrying both, and `CompatibleWith`
 would refuse to compile it.
 
+The time is a `Clock`, read once per `check`: `SystemClock` unless
+`Quotas::with_clock` names another. It returns the time since the Unix epoch
+rather than an `Instant`, because windows are indexed from the epoch so that
+processes sharing a store agree on where each one starts. The seam exists for
+the half of a limiter that regresses quietly — a spent window *refilling* —
+which a test can otherwise prove only by sleeping. It is a type parameter
+rather than a value read from the context, so a limiter's clock is fixed where
+it is built and the context type stays the application's.
+
 One thing worth knowing about the two halves. The 429's headers ride on
 `Responses`; a success's ride on `Adds`. They never co-occur on one response,
 because a short-circuit never calls `with_headers` — so the conflict check,
@@ -624,6 +663,87 @@ needs a `HEADERS` const on `ShortCircuit`, and a `ShortCircuit` may be written b
 hand beside its own `IntoResponse` — `Timeout::answer_with` takes one — where
 that const would be a declaration written beside the behaviour rather than being
 it, which is the `contribution` method this document refuses.
+
+### Keying on the caller
+
+`key::ByPrincipal` keys on what the operation's guard admitted, read from the
+request after a scope's `guard_first` ran the guard ahead of the limiter — so
+`.guard_first()` comes before `.intercept(limit)`. Spending a per-account
+limit there, rather than in the handler, refuses before the body is read, and
+the guard still checks the credential once.
+
+- **A request no guard admitted shares one bucket.** The router refuses a
+  misplaced limiter and an operation with another guard or none, below, so
+  what reaches it is what the router cannot see. Exempting it would make a
+  misconfigured limit silently absent, and keying it on the peer would make it
+  a per-IP limit nobody asked for; one `unadmitted` bucket fails closed,
+  and shows itself. No closure output names it: a caller's partition is
+  always `principal:` and what the closure returned, and a header's is
+  `header:`, the field's name and its value. `otherwise(key)` names another
+  key, in the type, for a limiter covering public operations too.
+- **The guard type is the handler's, exactly.** `ByPrincipal<Auth<Bearer>, _>`
+  reads nothing a `Scoped` or `MaybeAuth` guard admitted. A `MaybeAuth` admits
+  anonymous callers, so its closure names their bucket; `otherwise` is only for
+  requests no guard ran on.
+- **The guard is borrowed, not taken.** The handler's guard argument receives
+  it as before; the closure runs while it is held, so it should only read.
+
+Which guard covers an operation is decided when the router is built, so a
+limiter that cannot see its guard is refused there: `Router::build` reports
+`RouterError::GuardNotAhead` for each operation a `ByPrincipal` limiter with no
+`otherwise` covers where no scope's `guard_first` comes before it, or whose
+handler takes another guard or none, naming the operation, the limiter and
+both fixes. Only `otherwise` opts out, because it is the one place the type
+says where an unadmitted request goes. Interceptors declare what they read
+through a hidden `Interceptor` item that `RateLimit` forwards from its policy,
+so the check asks each interceptor rather than recognising a limiter by
+identity, as the router does `Cors`.
+
+- **A wrapper forwards what it holds.** `RateLimitPolicy::reads_admitted` and
+  `RateLimitKey::reads_admitted` return the `AdmittedReads` of every guard
+  they key on, as `Quotas` returns its key's and `And` both halves'. A policy
+  or key wrapping another returns the inner one's, so a wrapper around
+  `Quotas` or `ByPrincipal` is checked as what it wraps is.
+- **Required, not defaulted.** A provided `none()` would let a wrapper drop
+  the check by saying nothing, so every policy and key states it, and one
+  keyed on nobody writes `AdmittedReads::none()`. Only Kynos makes an
+  `AdmittedReads` naming a guard, so an implementation can forward or join
+  them and never claim one it does not read.
+
+The `unadmitted` bucket stays behind the check as defence in depth, for what
+the router cannot see: a `route_unchecked` route, which takes no guard; a
+request an interceptor handed on as a copy; and a key or policy that calls
+another's `partition` or `check` and returns `AdmittedReads::none()` rather
+than what that one reads, as a closure key calling one does, and an
+application interceptor wrapping a `RateLimit`, whose hidden item it cannot
+forward.
+
+### Spending from a handler
+
+A limit keyed on what only the decoded body says — a username in a sign-in —
+has no interceptor to run in. `RateLimit::spend(partition)` spends one
+request from the handler, on a limiter keyed `key::ByHandler`, which the
+application keeps in its context.
+
+- **One refusal, not a second 429.** `spend` returns the spelling's own
+  `Denied`, built by the code the interceptor refuses with, so its type,
+  `Retry-After` and rate-limit fields are the interceptor's. A
+  `#[problem(transparent)]` variant holding it is how the handler returns it,
+  and that variant's `Responses` declare the 429 and its headers on the
+  operation; nothing reaches the wire undeclared. Like every application
+  error, it is not rendered under `Router::problems`, which names only
+  problems Kynos renders itself; name the type with `problem_type` so both
+  limiters carry the same one.
+- **`ByHandler` is not a key.** It implements no `RateLimitKey`, so its
+  limiter cannot also be mounted, where its counters would be spent twice,
+  and `spend` exists only on it, so a mounted limiter is never spent by hand.
+- **A body field is unbounded.** Every distinct partition is counters the
+  store keeps for two windows, so a client inventing usernames grows the
+  store as fast as it is admitted. Kynos does not own the store and cannot
+  cap it; validate the field first, and put an interceptor limit keyed on the
+  client's address over the operation, which bounds how fast one client can
+  invent partitions. The partition is stored as `handler:` and the value, so a
+  value the client chose cannot name another key's bucket.
 
 ### Replacing the algorithm, and why no bucket ships
 
@@ -695,6 +815,14 @@ RateLimit::new(policy).problem_type::<Throttled>()
 `Conditional`'s `NotModified` is absent because a 304 carries no body, and
 `Infallible` because it declares no status. Those are the two of the twelve
 `ShortCircuit` implementations that have no problem document to name.
+
+**A builder overrides the router's policy.** `Router::problems` installs one
+`ProblemPolicy` whose identity for `ProblemOrigin::Refusal` types every
+refusal above that would otherwise send `about:blank`, and whose members every
+one carries; a builder here names the more specific type for its own
+interceptor, and the members are added all the same. A `Short` an application
+writes is its own to type, as
+[`errors.md`](errors.md#the-policy-over-the-problems-kynos-renders) records.
 
 **The marker goes on the refusal, not on the interceptor.** A `ProblemType`
 names one type URI, so a type answering with several statuses carries several
@@ -863,7 +991,12 @@ measures the one number an attacker chooses freely. `Decompression` takes the
 limit instead and applies it to what the handler will actually see. The two
 cannot be mounted together — both answer 413, and `CompatibleWith` refuses
 the pair — which is right rather than awkward: on a route that accepts content
-codings, `BodySize` alone is not a weaker guard but a misleading one.
+codings, `BodySize` alone is not a weaker guard but a misleading one. Being the
+route's body limit, it covers what `BodySize` covers, `Covers::BodyReading`: one
+`Decompression` over a resource's group runs on and declares its 400, 413 and
+415 on the operations reading a body, and leaves a `GET` by id or a `DELETE`,
+which ignores whatever body arrives, coded or not, declaring none of them. It
+keeps `READS_BODY` at `true`, since it buffers the body wherever it runs.
 
 **A coding nothing decoded is refused, without `Accept-Encoding`.**
 `Decompression` removes `Content-Encoding` once it decodes, and hands a body
@@ -895,8 +1028,18 @@ it carries the interceptors' headers (a request id among them); its problem is
 stream alone. A handler reading its body itself sees the `BodyStalled` and
 decides what to answer. A response the handler had already returned before its
 read stalled stands, since by then its head may be on the wire. `None` waits
-indefinitely, and leaves the 408 declared: the router cannot see the server's
-setting, and a declared status nothing sends is the lesser error.
+indefinitely.
+
+The router declares the 408 without seeing the server, so the two are held to
+agree instead: `Router::declare_body_stall`, on by default as the timer is,
+says whether each operation a body extractor reads declares it, and
+`Server::prepare` and `serve_io` refuse a timer that disagrees: `None` beside
+a router declaring the 408, or a timeout beside one built with
+`declare_body_stall(false)`. A switch the router followed silently would
+publish a 408 nothing sends, or omit one the server does. The 408 is declared
+after every other contributor to the operation, so a 408 the operation's error
+type or an interceptor declares keeps its description and its place, and gains
+only the stall's `about:blank` among the types its schema publishes.
 
 The server applies the timer rather than an extractor or an interceptor because
 only the server has a peer to wait on, and it wraps the body once, before the
@@ -1228,6 +1371,14 @@ instead of shipping unasserted.
 `SetCookies` writes cookies. It does not sign them, encrypt them, or keep a
 session, and none of the three is a gap to close later.
 
+Nor does it set the cookie a handler mints per request, such as the session a
+sign-in hands out: a `CookieSource` sees the request, not what the handler
+decided. The handler returns that cookie itself, as
+`WithHeaders<T, response::cookie::SetCookieHeaders>` built from the `Cookie`
+with `into()`. It is the group `SetCookies` adds, so it is described, written
+and refused the same way, and the description declares `Set-Cookie` on that
+operation alone.
+
 A cookie carrying a credential is a
 [`SecurityScheme`](../crates/kynos/src/security/mod.rs) rather than a parameter
 — `extract::params::cookie` has said so since it landed — and signing or
@@ -1302,6 +1453,81 @@ so a metric or a log line can be labelled by it (`CrossSiteReason::as_str` is
 the stable label); `permits` is `check(..).is_ok()`. The reason stays off the
 wire: the interceptor's 403 is one refusal whatever the rule, since telling a
 forger which rule caught it helps nobody else.
+
+## The identifier `RequestId` assigned
+
+`RequestId` writes one identifier under every name its header group declares,
+on the request and on the response, and hands the same value on as an
+`AssignedId`: in the request's extensions before the rest of the chain runs,
+and in the response's on the way out. Reading it names no header, so it is the
+same call whichever group the router was given — a handler takes
+`Option<AssignedId>`, an interceptor mounted inside reads `AssignedId::of`,
+and an observer `AssignedId::of_response`. `RequestId::of` and `of_response`
+are the same two readers.
+
+Reading the header instead is the trap this closes: `XRequestId::decode`, or a
+literal `"x-request-id"`, reads the *default* group, so a router switched to a
+group of its own with `.header::<G>()` leaves every such read silently empty. Nothing
+fails to compile, and the description is still right; only the log is wrong.
+
+It is absent where no `RequestId` reached the request — an operation outside
+the group it is mounted on, a request an earlier interceptor answered — and
+where the group refused to encode it, since that 500 carries no identifier
+either. The handler argument is therefore an `Option` that never rejects and
+describes nothing: the header is the covering `RequestId`'s to describe, and
+an argument that refused an uncovered operation would add a status for a
+mounting mistake.
+
+`Trace`'s closing event logs the `AssignedId` the response carries, not a field
+of the identifier's name, so a header some other code wrote is not logged as
+the request's identifier. Its opening event cannot: observers run before any
+interceptor, so nothing has been assigned yet, and `correlating` still supplies
+the names and the trust setting that event reads an inbound identifier by. A
+`Trace::span` mounted inside `RequestId` opens with the `AssignedId`; mounted
+outside, with what the client sent.
+
+## The level a request is logged at
+
+`Trace::level` sets one level for both events and the span. `level_for` lets
+the status choose the closing event's level instead, so a 5xx can be logged at
+`ERROR` and found by an error filter, without an observer of its own that
+logs the line again. Only the closing event reads it, since the opening
+event and the span begin before any status exists. It works the same in
+either call order: `level` never replaces the rule. A request abandoned before
+its response head closes with a `request abandoned` event at `level`, since it
+has no status for the rule to read.
+
+It takes a `fn(StatusCode) -> Level` and not a closure, so `Trace` stays one
+type that clones and prints with `Debug`. A rule fixed in the framework,
+such as "5xx at one level", could not log a 429 or a 503 at its own. The rule
+reads only the status, which is what says whether an exchange failed; a rule
+that needs the response's headers belongs in an `Observer`.
+
+## The trace a request span joins
+
+`Trace::span` creates its span under whatever span is current, and a layer
+such as `tracing-opentelemetry` takes a new span's remote parent from the
+context current *when the span is created*. `TraceSpan::parent_from` is that
+moment: its function is called with the request just before the span is
+created, and what it returns, a propagator's context guard, is held across the
+creation and dropped right after, before the chain runs. The guard type is the
+application's, so neither `tracing` nor any propagator's types reach a Kynos
+signature, and which format is read, and whether a client's `traceparent` is
+believed at all, stays the operator's decision.
+
+It is a `fn`, as `level_for` is, and it is called only when the span is
+created: a span the subscriber filters out has no parent to take. The guard is
+never held across an `.await`, so a `!Send` one fits. The span's type records
+the guard's, `TraceSpan<G>`, rather than boxing it per request; `TraceSpan`
+alone still names the span without one.
+
+`TraceSpan::on_open` is the other moment: called with the request inside the
+open span, after the guard is dropped and before anything mounted inside runs.
+It records a field the request alone determines, or sets a parent through a
+layer that accepts one after creation. It too runs only for a created span.
+Both hooks exist so that joining a trace never means re-implementing the span
+in an interceptor of one's own, losing the fields, the level and the
+`status` and `latency_ms` this one records.
 
 ## Trusted hosts
 
@@ -1520,7 +1746,7 @@ accept the form a sender must not generate.
 
 `stale-while-revalidate` and `stale-if-error` are absent, and not as an
 oversight: the revalidation is a background task — a `tokio::spawn` outside
-`server/` — which would be a seventh row in the runtime allowance table for a
+`server/` — which would be an eighth row in the runtime allowance table for a
 nicety, and a stale response is one the operation's description has no way to
 mark.
 
@@ -1557,8 +1783,11 @@ could not be named even after the check passed.
 `SecurityHeaders` sets `Cache-Control: no-store`, `Referrer-Policy: no-referrer`
 and `X-Content-Type-Options: nosniff`; `strict_transport_security` and
 `deny_framing` add `Strict-Transport-Security` and `X-Frame-Options: DENY`.
-Each opt-in is a const generic, because each adds a declared name and a name
-`CompatibleWith` compares has to be in a `const`.
+Each opt-in is a type parameter, because each adds a declared name and a name
+`CompatibleWith` compares has to be in a `const`. The parameters are named
+markers rather than `bool`s, `SecurityHeaders<Hsts, DenyFraming>`, so a
+returned interceptor's type reads as what it sends, and each position takes
+its own sealed trait, so the two cannot be given in the wrong order.
 
 **Each field replaces what the chain set.** That is what lets the document
 state every fixed field as a `const`: a handler's own `Cache-Control` surviving
@@ -1583,6 +1812,60 @@ fields too, and before `Cache`, so the cache reads the handler's own lifetime
 and stores while the client is told `no-store`. Inside a `Cache` it is not
 wrong, merely useless to the cache — every response it sees says `no-store`, and
 RFC 9111 §3 forbids storing one. `tests/cache.rs` holds both orders.
+
+## Stamped headers
+
+`Stamp<H>` sends a header group on every response, for a value the whole API
+shares, such as its version. A group of `()` fields under
+`#[header(value = API_VERSION)]` names the constant the application already
+has, so the value is written once and described as that value's `const`:
+
+```rust,ignore
+Router::new().intercept(Stamp::new(Versioned { version: () })?)
+```
+
+**It is an interceptor, not a router setting.** A `Router::response_headers`
+would be a second way to add a header beside `Adds`, and the checks every
+interceptor gets would have to be written again for it: the collision check
+against another interceptor adding the same field, a group scope and an
+endpoint scope, and the order below. As an interceptor it gets them all, and it
+is described as every interceptor is.
+
+**It is encoded once.** `Stamp::new` encodes the group and keeps the fields,
+so a response pays for inserting them and never for encoding them. That is
+also where a group that cannot be sent is refused, with
+`MiddlewareError::UnencodableStamp`, rather than on every response as a 500.
+A value that differs between requests is not a stamp's: an interceptor of its
+own computes it.
+
+**Each field replaces what the chain set**, for the reason
+[security headers](#security-headers) give: a handler's own value surviving
+beside a described `const` is a description the wire contradicts. A handler
+declaring the same name keeps its own entry in the description, since a
+placement never overwrites a header a response already declares, so that one
+response is described by the handler's schema while it carries the stamp's
+value; a handler has no reason to send a field a stamp owns.
+
+**It is declared with `Placement::Every`, and sits outermost.** It writes
+everything that passes through it, so every response beneath it carries the
+group: the handler's, an extractor's or guard's refusal, an inner
+interceptor's short circuit, the 500 of a panic an endpoint's own
+`catch_panics` recovered, and the router's own 404. What is answered outside
+it goes without: an interceptor mounted before it, a panic recovered by a
+router's or group's `catch_panics`, whose recovery wraps every interceptor of
+both scopes, and a guard that a `guard_first()` called before the stamp runs
+outside it, its refusal and its recovered panic alike. So mount it with the first `intercept` call. `tests/middleware.rs`
+holds both sides.
+
+The description says the same: the group, with each fixed field's `const`, on
+every response a covered operation declares, a Kynos refusal's included, and
+not on the 500 of a panic recovered around it. A refusal shared under
+`components/responses` carries the group where every operation sharing it is
+stamped, and an operation the stamp does not cover refers to an entry of its
+own. A response the application declares by `$ref` carries it as
+[placement](#declaring-is-not-describing) says: on the component where every
+reference to it is stamped, and on a copy in place of each stamped one
+otherwise.
 
 ## Opaque
 
@@ -1690,8 +1973,10 @@ where the second is mounted.
 
 Whole stacks meet at `group`, `nest`, `merge` and `mount`, and `CompatibleStack`
 checks that cross-product. `mount` is why `routes!` expands to a tuple rather
-than to an `Endpoints`: a collection cannot say what its members carry, so
-building one would erase the endpoint-scoped interceptors the check needs. Two
+than to an `Endpoints`: a collection filled one operation at a time cannot say
+what its members carry, so building one would erase the endpoint-scoped
+interceptors the check needs. `Endpoints::from_routes` is the exception,
+since it takes the whole tuple and keeps its stacks as a type parameter. Two
 *operations* are never checked against each other, since no request reaches
 both.
 
@@ -1745,14 +2030,17 @@ change to one operation's limit had to be copied into a return type it is no
 business of. So `Group::mount` returns `Self`: the type names what the group
 applies, and `-> Group<App>` holds whatever its operations carry.
 
-Nothing stops being checked. `mount` still compares what the operations hold
-against the group's own interceptors at compile time. The pairs the type no
-longer carries — a `Group::intercept` written after the `mount`, and every
-scope the group ends up under — are compared as the router is built, by the
-same rule, through
-[the check below](#what-the-compile-time-check-cannot-see). A group's own
-interceptors stay in `I`, so a router checks them against its own at compile
-time as before.
+Nothing stops being checked, but some pairs are checked later. `mount` still
+compares what the operations hold against the group's own interceptors at
+compile time. The pairs the type no longer carries — a `Group::intercept`
+written after the `mount`, and every scope the group ends up under — are
+compared as the router is built, by the same rule, through
+[the check below](#what-the-compile-time-check-cannot-see): a collision there
+fails `validate`, `openapi` and `build` rather than the compiler. No type can
+both leave an interceptor out and be checked against it, so that is the whole
+price of the signature. Apply a group's interceptors before its `mount` to keep
+them compared by the compiler. A group's own interceptors stay in `I`, so a
+router checks them against its own at compile time as before.
 
 The alternative was an explicit `Group::seal` dropping `S` on request, and it
 was refused: the signature churn is the default an application meets first, and
@@ -1762,10 +2050,12 @@ the churn for collisions nothing reports.
 ### What the compile-time check cannot see
 
 Wherever no type carries both halves of a pair.
-[`Endpoints`](../crates/kynos/src/router/endpoint/set.rs) declares
-`Stacks = ()` by construction, so an endpoint-scoped interceptor that reaches a
-router through a collection arrives with nothing to compare, and a `Group`
-leaves what its operations hold out of its type by design.
+An [`Endpoints`](../crates/kynos/src/router/endpoint/set.rs) filled with
+`push` declares `Stacks = ()` by construction, so an endpoint-scoped
+interceptor that reaches a router through it arrives with nothing to compare,
+and a `Group` leaves what its operations hold out of its type by design. An
+`Endpoints` built by `from_routes` does not erase: it carries its members'
+interceptors as its `S`, and is checked as the `routes!` would have been.
 
 The router compares those pairs as it is built instead, and refuses the build
 with `RouterError::InterceptorsCollide` at the operation. Each operation
@@ -1774,8 +2064,9 @@ through a hidden `Endpoint` method defaulting to nothing, beside the one that
 already reports a `Cors` it cannot honour. That is not the `contribution`
 method [this document opens by refusing](#why-the-declaration-is-the-signature):
 it is read off the same associated types `intercept` took, so it cannot
-disagree with what runs, and a third-party `Endpoint` holding no interceptor
-has nothing to declare. Each is compared against every interceptor covering the
+disagree with what runs. An `Endpoint` written by hand declares nothing, an
+interceptor of an `EndpointBuilder` it wraps included, so mount the builder
+itself. Each is compared against every interceptor covering the
 operation, and against a group's scoped away from its method, which the
 compile-time rule compares too.
 

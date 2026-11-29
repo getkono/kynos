@@ -95,6 +95,91 @@ impl Schema {
             Self::Bool(_) => None,
         }
     }
+
+    /// Returns the keyword-carrying form mutably, if this is not a boolean
+    /// schema.
+    ///
+    /// A boolean schema is left alone rather than promoted, so a caller editing
+    /// in place never changes what `true` or `false` accepts by accident.
+    #[must_use]
+    pub fn as_object_mut(&mut self) -> Option<&mut SchemaObject> {
+        match self {
+            Self::Object(object) => Some(object),
+            Self::Bool(_) => None,
+        }
+    }
+
+    /// Sets `description`.
+    ///
+    /// A boolean schema has nowhere to put one, so it is first promoted to the
+    /// object accepting the same instances: `true` to `{}` and `false` to
+    /// `{"not": true}`.
+    ///
+    /// ```
+    /// use kynos_openapi::{Schema, model::schema::types::SchemaType};
+    ///
+    /// let schema = Schema::of_type(SchemaType::Object).with_description("A report.");
+    /// let object = schema.as_object().expect("keywords");
+    /// assert_eq!(object.description.as_deref(), Some("A report."));
+    /// ```
+    #[must_use]
+    pub fn with_description(self, description: impl Into<String>) -> Self {
+        let mut object = self.into_object();
+        object.description = Some(description.into());
+        Self::Object(object)
+    }
+
+    /// This schema and every schema below it, depth first and each before
+    /// what it holds, with the JSON Pointer it sits at relative to this one:
+    /// `""` for this schema itself, then as
+    /// [`SchemaObject::subschemas`] writes them, `/properties/a/items`.
+    ///
+    /// A `$ref` is not followed, so the walk ends; follow one with
+    /// [`Document::resolve_schema`](crate::Document::resolve_schema) and walk
+    /// what it returns, keeping the names already walked where the schemas
+    /// may recurse.
+    ///
+    /// ```
+    /// use kynos_openapi::{Schema, SchemaObject, SchemaType};
+    ///
+    /// let mut tag = SchemaObject::default();
+    /// tag.properties.insert("name".to_owned(), Schema::of_type(SchemaType::String));
+    /// let mut tags = SchemaObject::default();
+    /// tags.items = Some(Box::new(Schema::Object(Box::new(tag))));
+    ///
+    /// let schema = Schema::Object(Box::new(tags));
+    /// let pointers: Vec<String> = schema.walk().map(|(pointer, _)| pointer).collect();
+    /// assert_eq!(pointers, ["", "/items", "/items/properties/name"]);
+    /// ```
+    pub fn walk(&self) -> impl Iterator<Item = (String, &Self)> {
+        let mut pending = vec![(String::new(), self)];
+        std::iter::from_fn(move || {
+            let (pointer, schema) = pending.pop()?;
+            if let Some(object) = schema.as_object() {
+                let held = pending.len();
+                pending.extend(
+                    object
+                        .subschemas()
+                        .map(|(below, subschema)| (format!("{pointer}{below}"), subschema)),
+                );
+                // Popped from the end, so reversed to come out in order.
+                pending[held..].reverse();
+            }
+            Some((pointer, schema))
+        })
+    }
+
+    /// The keyword-carrying form accepting the same instances.
+    fn into_object(self) -> Box<SchemaObject> {
+        match self {
+            Self::Object(object) => object,
+            Self::Bool(true) => Box::default(),
+            Self::Bool(false) => Box::new(SchemaObject {
+                not: Some(Box::new(Self::Bool(true))),
+                ..SchemaObject::default()
+            }),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -9,10 +9,12 @@
 //! reference-counted clone into [`Parts::extensions`](crate::http::Parts) for
 //! each request on it.
 //!
-//! A service driven directly — by [`TestClient`](crate::test), by
+//! A service driven directly — by
 //! [`Service::call`](crate::router::service::Service::call), or by a `tower`
 //! deployment — has no socket under it. The extractors report that case rather
-//! than failing, since no request a client sends can cause it.
+//! than failing, since no request a client sends can cause it. A
+//! [`TestClient`](crate::test::TestClient) inserts a loopback connection, as
+//! its `with_peer` documents, so its requests arrive as a served one does.
 
 use core::convert::Infallible;
 use std::{
@@ -575,11 +577,16 @@ fn ip(address: &TransportAddress) -> Option<SocketAddr> {
 impl<C: Sync> FromRequestParts<C> for MatchedPath {
     type Rejection = Infallible;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn from_request_parts(parts: &mut Parts, _context: &C) -> Result<Self, Self::Rejection> {
         Ok(parts
             .extensions
             .get::<crate::router::dispatch::Routed>()
-            .and_then(|routed| routed.matched.clone())
+            .and_then(|routed| routed.matched)
+            .map(|matched| matched.path.clone())
             .expect("the router records the matched path template before building an argument"))
     }
 }
@@ -599,6 +606,10 @@ impl Describe for MatchedPath {
 impl<C: Sync> FromRequestParts<C> for crate::http::forwarded::Forwarded {
     type Rejection = Infallible;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn from_request_parts(parts: &mut Parts, _context: &C) -> Result<Self, Self::Rejection> {
         Ok(parts
             .extensions
@@ -619,6 +630,10 @@ impl Describe for crate::http::forwarded::Forwarded {
 impl<C: Sync> FromRequestParts<C> for ConnectInfo {
     type Rejection = ConnectInfoRejection;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn from_request_parts(parts: &mut Parts, _context: &C) -> Result<Self, Self::Rejection> {
         Connection::of(parts)
             .peer_addr()
@@ -638,6 +653,10 @@ impl Describe for ConnectInfo {
 impl<C: Sync> FromRequestParts<C> for Connection {
     type Rejection = Infallible;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn from_request_parts(parts: &mut Parts, _context: &C) -> Result<Self, Self::Rejection> {
         Ok(Self::of(parts))
     }

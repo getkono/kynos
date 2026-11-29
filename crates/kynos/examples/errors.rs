@@ -46,9 +46,10 @@
 //! [`QueryRejection`]: kynos::error::rejection::QueryRejection
 //! [`BodyRejection`]: kynos::error::rejection::BodyRejection
 
-use std::net::Ipv4Addr;
+use std::{net::Ipv4Addr, time::Duration};
 
 use kynos::{
+    error::problem::ProblemType,
     http,
     middleware::{Continued, Interceptor, Next},
     prelude::*,
@@ -58,12 +59,17 @@ use kynos::{
 };
 use serde::{Deserialize, Serialize};
 
+// The prefix every problem type below hangs under, said once at the crate
+// root. Each derive opts in with `base = default`, and `problem_type!` joins it
+// with a slug where no derive names the type.
+kynos::problem_base!("https://errors.example.com/");
+
 /// The problem a value breaking a bound it declares answers with, in the same
 /// catalogue as `Invalid`'s but a type of its own, since a broken bound sends
 /// `errors` where `Invalid` sends `field`. Named once, whole: its title, a 422
 /// for a query parameter as for a body, and a detail naming the first failure.
 const BOUND_BROKEN: ConstraintProblem =
-    ConstraintProblem::of_type("https://errors.example.com/bound-broken")
+    ConstraintProblem::of_type(kynos::problem_type!("bound-broken"))
         .titled("Bound broken")
         .unprocessable()
         .with_detail(ConstraintDetail::FirstFailure);
@@ -98,7 +104,7 @@ struct UserPath {
 /// list. A `limit` past 100 answers as a broken bound on `User` does: the
 /// group names `BOUND_BROKEN` for every field it holds, a plain `u32` too.
 #[allow(dead_code)]
-#[derive(Schema, QueryParams)]
+#[derive(QueryParams)]
 #[schema(constraint_problem = BOUND_BROKEN)]
 struct Page {
     /// Where to resume from.
@@ -123,7 +129,7 @@ struct RowMissing(u64);
 #[derive(Debug, thiserror::Error, ApiError)]
 #[error("`{field}` is not a valid value")]
 #[problem(
-    base = "https://errors.example.com/",
+    base = default,
     status = 422,
     title = "Validation failed"
 )]
@@ -133,19 +139,12 @@ struct Invalid {
     field: String,
 }
 
-/// How long a client should wait before trying again.
-#[derive(Debug, HeaderParams)]
-struct RetryAfter {
-    /// Seconds until the store accepts writes again.
-    #[header(rename = "Retry-After")]
-    retry_after: u64,
-}
-
 /// What the API says when the store cannot do what was asked.
 ///
-/// One variant per failure a consumer should be able to tell apart. The
-/// `base` is the prefix every variant's `type` URI shares, so a client can
-/// branch on a stable identifier rather than on prose.
+/// One variant per failure a consumer should be able to tell apart.
+/// `base = default` hangs every variant's `type` URI under the crate's
+/// `problem_base!`, so a client can branch on a stable identifier rather than
+/// on prose.
 ///
 /// `OverQuota` reaches a client as this, which is the shape every error in the
 /// service takes:
@@ -164,9 +163,10 @@ struct RetryAfter {
 /// beside the registered members rather than nested under them, which is what
 /// RFC 9457 calls an extension.
 #[derive(Debug, thiserror::Error, ApiError)]
-#[problem(base = "https://errors.example.com/")]
+#[problem(base = default)]
 enum StoreError {
-    /// `#[from]` is what makes the `?` in `get_user` compile.
+    /// `#[from]` is what makes the `?` in `get_user` compile. Its message is
+    /// the row's, and its status is its own, so it is not transparent.
     #[error(transparent)]
     #[problem(status = 404, title = "User not found")]
     NotFound(#[from] RowMissing),
@@ -175,9 +175,9 @@ enum StoreError {
     #[problem(status = 409)]
     EmailTaken,
 
-    /// Answers as `Invalid` does, and its 422 joins this enum's statuses.
+    /// Answers as `Invalid` does, and its 422 joins this enum's statuses:
+    /// `#[error(transparent)]` with no status of its own is transparent.
     #[error(transparent)]
-    #[problem(transparent)]
     Invalid(#[from] Invalid),
 
     #[error("the store is over its {limit} row budget")]
@@ -192,12 +192,14 @@ enum StoreError {
     },
 
     /// Sends `Retry-After`, which the description declares on the 429 alone:
-    /// no other status sends it, so no other status says it might.
-    #[error("the store is busy; retry in {}s", retry.retry_after)]
+    /// no other status sends it, so no other status says it might. The field
+    /// is the wait itself, sent in whole seconds rounded up, as Kynos's own
+    /// `RateLimit` sends it.
+    #[error("the store is busy")]
     #[problem(status = 429, title = "Store busy")]
     Busy {
-        #[problem(headers)]
-        retry: RetryAfter,
+        #[problem(retry_after)]
+        wait: Duration,
     },
 }
 
@@ -211,7 +213,40 @@ enum StoreError {
 #[derive(Debug, ApiError)]
 #[problem(subset_of = StoreError)]
 enum ListError {
-    Busy { retry: RetryAfter },
+    Busy { wait: Duration },
+}
+
+/// What resolving a user behind the store fails with: the store's own `Busy`,
+/// and a failure no `StoreError` describes, so it is no subset.
+///
+/// `variant_of` takes that one variant by name and fields, answering and
+/// described as `StoreError` declares it, and the derive generates
+/// `TryFrom<StoreError> for ResolveError`, so a store failure moves across
+/// with `?` where it is one of the variants taken, and is handed back where
+/// it is not.
+#[allow(dead_code)]
+#[derive(Debug, thiserror::Error, ApiError)]
+enum ResolveError {
+    #[error("the store is busy")]
+    #[problem(variant_of = StoreError::Busy)]
+    Busy { wait: Duration },
+
+    #[error("that user was deleted")]
+    #[problem(status = 410)]
+    Deleted,
+}
+
+/// What deleting a user fails with: failures declared elsewhere, and none of
+/// its own.
+///
+/// `transparent` on the enum makes each variant answer, and the enum display,
+/// as the error it holds, so it needs no `thiserror`; `from` lets `?` carry
+/// each held error in.
+#[derive(Debug, ApiError)]
+#[problem(transparent, from)]
+enum DeleteError {
+    Invalid(Invalid),
+    Store(StoreError),
 }
 
 /// Refuses everything while the store is being migrated.
@@ -233,7 +268,7 @@ struct MaintenanceWindow {
 /// handler mentions still reaches a client in the shape all the others do.
 #[derive(Debug, thiserror::Error, ApiError)]
 #[error("the store is being migrated")]
-#[problem(base = "https://errors.example.com/", status = 503)]
+#[problem(base = default, status = 503)]
 struct Draining;
 
 impl<C: Sync + 'static> Interceptor<C> for MaintenanceWindow {
@@ -286,7 +321,7 @@ async fn get_user(Path(path): Path<UserPath>) -> Result<Json<User>, StoreError> 
 async fn list_users(Query(page): Query<Page>) -> Result<Json<Vec<User>>, ListError> {
     if page.limit > 50 {
         return Err(ListError::Busy {
-            retry: RetryAfter { retry_after: 1 },
+            wait: Duration::from_millis(500),
         });
     }
     Ok(Json(Vec::new()))
@@ -300,6 +335,21 @@ async fn create_user(Json(user): Json<User>) -> Result<Created<Json<User>>, Stor
         get_user::relative_uri(UserPath { id: stored.id }),
         Json(stored),
     ))
+}
+
+/// Deletes a user.
+///
+/// Documents 404, 409, 422, 429 and 507 by holding `StoreError` and
+/// `Invalid`, and says none of them itself.
+#[kynos::delete("/users/{id}")]
+async fn delete_user(Path(path): Path<UserPath>) -> Result<NoContent, DeleteError> {
+    if path.id == 0 {
+        Err(Invalid {
+            field: "id".to_owned(),
+        })?;
+    }
+    load(path.id).map_err(StoreError::from)?;
+    Ok(NoContent)
 }
 
 fn load(id: u64) -> Result<User, RowMissing> {
@@ -324,7 +374,7 @@ fn insert(user: User) -> Result<User, StoreError> {
 
     if user.id == 1 {
         return Err(StoreError::Busy {
-            retry: RetryAfter { retry_after: 5 },
+            wait: Duration::from_secs(5),
         });
     }
 
@@ -345,7 +395,12 @@ async fn main() -> kynos::Result<()> {
         // shapes the 501 for a method nothing here implements.
         .not_found(FallbackPolicy::Problem)
         .method_not_allowed(FallbackPolicy::Problem)
-        .mount(kynos::routes![get_user, list_users, create_user]);
+        .mount(kynos::routes![
+            get_user,
+            list_users,
+            create_user,
+            delete_user
+        ]);
 
     // Every status any of this can answer with is in here, and none of them was
     // written down twice: 404, 409, 422, 429 and 507 from `StoreError`, 429
@@ -355,8 +410,18 @@ async fn main() -> kynos::Result<()> {
     let document = router.openapi()?;
     println!("{}", document.to_json()?);
 
+    // The derive publishes each type URI it computed, so a test names the
+    // error rather than retyping its URI: `Draining` is the `ProblemType` of
+    // its own, and an enum answers per value.
+    eprintln!(
+        "503 while draining: {:?}; 409 on a taken email: {:?}",
+        Draining::TYPE_URI,
+        StoreError::EmailTaken.type_uri(),
+    );
+
     Server::new(router.build(())?)
         .bind((Ipv4Addr::UNSPECIFIED, 3000))
         .serve()
-        .await
+        .await?;
+    Ok(())
 }

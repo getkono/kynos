@@ -97,6 +97,28 @@ pub trait Handler<C, A>: Clone + Send + Sync + 'static {
     #[doc(hidden)]
     const __GUARDED: bool = false;
 
+    /// The guard the handler takes, which an interceptor keyed on what it
+    /// admitted must run inside.
+    ///
+    /// Not part of the stable API, as [`__GUARDED`](Handler::__GUARDED).
+    #[doc(hidden)]
+    #[must_use]
+    fn __guard_type() -> Option<crate::__private::GuardType> {
+        None
+    }
+
+    /// Whether the handler reads the request body: whether its last argument
+    /// is a [`FromRequest`](crate::extract::FromRequest) extractor, which an
+    /// interceptor covering [`Covers::BodyReading`] is run and declared on.
+    ///
+    /// Not part of the stable API: the head-only implementations answer
+    /// `false`, and any other handler is taken to read one, so nothing is left
+    /// uncovered by accident.
+    ///
+    /// [`Covers::BodyReading`]: crate::middleware::Covers::BodyReading
+    #[doc(hidden)]
+    const __READS_BODY: bool = true;
+
     /// Runs the handler's guard from the head alone, ahead of the interceptors
     /// covering it, keeping what it admits for [`call`](Handler::call); the
     /// guard's rejection where it refuses.

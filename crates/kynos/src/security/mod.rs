@@ -82,10 +82,11 @@ use std::future::Future;
 use kynos_openapi::Parameter;
 
 use crate::{
-    error::rejection::AuthRejection,
+    error::{problem::IntoProblem, rejection::AuthRejection},
     extract::describe::Describe,
     http::Parts,
     response::{IntoResponse, Responses},
+    router::operation::OperationCx,
     schema::registry::Registry,
 };
 
@@ -109,11 +110,15 @@ mod sealed {
 /// # use kynos::{
 /// #     error::rejection::AuthRejection,
 /// #     extract::params::path::Path,
-/// #     security::{Authenticates, Authenticator, auth::Auth, carrier::BearerToken, schemes::Bearer},
+/// #     security::{Authenticates, Authenticator, Head, auth::Auth, schemes::Bearer},
+/// #     security::carrier::{BearerToken, presented::Presented},
 /// # };
 /// # struct Tokens;
 /// # impl<C: Sync> Authenticator<Bearer, C> for Tokens {
-/// #     async fn authenticate(&self, _: BearerToken, _: &C) -> Result<String, AuthRejection> {
+/// #     type Error = AuthRejection;
+/// #     async fn authenticate(
+/// #         &self, _: Presented<BearerToken>, _: Head<'_>, _: &C,
+/// #     ) -> Result<String, AuthRejection> {
 /// #         Err(AuthRejection::unauthenticated())
 /// #     }
 /// # }
@@ -136,11 +141,15 @@ mod sealed {
 /// # use kynos::{
 /// #     error::rejection::AuthRejection,
 /// #     extract::params::path::Path,
-/// #     security::{Authenticates, Authenticator, auth::Auth, carrier::BearerToken, schemes::Bearer},
+/// #     security::{Authenticates, Authenticator, Head, auth::Auth, schemes::Bearer},
+/// #     security::carrier::{BearerToken, presented::Presented},
 /// # };
 /// # struct Tokens;
 /// # impl<C: Sync> Authenticator<Bearer, C> for Tokens {
-/// #     async fn authenticate(&self, _: BearerToken, _: &C) -> Result<String, AuthRejection> {
+/// #     type Error = AuthRejection;
+/// #     async fn authenticate(
+/// #         &self, _: Presented<BearerToken>, _: Head<'_>, _: &C,
+/// #     ) -> Result<String, AuthRejection> {
 /// #         Err(AuthRejection::unauthenticated())
 /// #     }
 /// # }
@@ -163,11 +172,15 @@ mod sealed {
 /// ```compile_fail
 /// # use kynos::{
 /// #     error::rejection::AuthRejection,
-/// #     security::{Authenticates, Authenticator, auth::Auth, carrier::BearerToken, schemes::Bearer},
+/// #     security::{Authenticates, Authenticator, Head, auth::Auth, schemes::Bearer},
+/// #     security::carrier::{BearerToken, presented::Presented},
 /// # };
 /// # struct Tokens;
 /// # impl<C: Sync> Authenticator<Bearer, C> for Tokens {
-/// #     async fn authenticate(&self, _: BearerToken, _: &C) -> Result<String, AuthRejection> {
+/// #     type Error = AuthRejection;
+/// #     async fn authenticate(
+/// #         &self, _: Presented<BearerToken>, _: Head<'_>, _: &C,
+/// #     ) -> Result<String, AuthRejection> {
 /// #         Err(AuthRejection::unauthenticated())
 /// #     }
 /// # }
@@ -189,6 +202,15 @@ pub trait Guard<C>: sealed::Sealed + Describe + Sized + Send + 'static {
     /// cannot leave out the 403 of one that never sets
     /// [`FORBIDS`](SecurityScheme::FORBIDS).
     type Rejection: IntoResponse + Responses;
+
+    /// Describes the guard on an operation served with context `C`: its
+    /// [`Describe`], and the responses of the error its schemes'
+    /// authenticators fail with, which only `C` names.
+    ///
+    /// Not part of the stable API: a [`Handler`](crate::handler::Handler)
+    /// describes its guard through this.
+    #[doc(hidden)]
+    fn __describe(operation: &mut OperationCx<'_>);
 
     /// Checks the request head, yielding the verified credential.
     ///
@@ -222,20 +244,36 @@ pub(crate) async fn guard_ahead<C, G: Guard<C>>(
 ) -> Option<crate::http::Response> {
     match G::guard(parts, context).await {
         Ok(guard) => {
-            parts
-                .extensions
-                .insert(Admitted(std::sync::Mutex::new(Some(guard))));
+            admit(&mut parts.extensions, guard);
             None
         }
         Err(rejection) => Some(rejection.__into_response_for(parts)),
     }
 }
 
+/// Keeps `guard` in `extensions` as what admitted the request.
+pub(crate) fn admit<G: Send + 'static>(extensions: &mut crate::http::Extensions, guard: G) {
+    extensions.insert(Admitted(std::sync::Mutex::new(Some(guard))));
+}
+
 /// The guard [`guard_ahead`] admitted this request with, taken off it.
 pub(crate) fn admitted<C, G: Guard<C>>(parts: &mut Parts) -> Option<G> {
     let Admitted(slot) = parts.extensions.remove::<Admitted<G>>()?;
-    // Nothing panics while the slot is held, so it is never poisoned.
+    // Only a `read` handed to `peek_admitted` can panic while the slot is
+    // held, and that unwinds the request before its handler takes the slot.
     slot.into_inner().ok().flatten()
+}
+
+/// What `read` makes of the guard [`guard_ahead`] admitted this request with,
+/// leaving it for the handler; `None` where no guard of type `G` ran ahead of
+/// the caller, or the request is a copy of the one it admitted.
+pub(crate) fn peek_admitted<G: Send + 'static, R>(
+    extensions: &crate::http::Extensions,
+    read: impl FnOnce(&G) -> R,
+) -> Option<R> {
+    let Admitted(slot) = extensions.get::<Admitted<G>>()?;
+    let guard = slot.lock().ok()?;
+    guard.as_ref().map(read)
 }
 
 /// Compares two secrets without returning on the first byte that differs.
@@ -412,6 +450,12 @@ pub trait SecurityScheme: Send + Sync + 'static {
 /// recognises; [`name`](Scope::name) is the one place it becomes a string,
 /// for the description and for comparing against what a token carries.
 ///
+/// `#[derive(kynos::Scope)]` writes `name` from the name serde writes each
+/// variant under, so on an enum deriving serde the scopes a configuration
+/// parses are the ones a token carries. A keyless enum whose serde is written
+/// by hand derives its variant identifiers instead, which nothing compares
+/// with its serde names; such an enum implements `Scope` by hand, as here:
+///
 /// ```
 /// use kynos::security::Scope;
 ///
@@ -457,6 +501,78 @@ impl Scope for Unscoped {
     }
 }
 
+/// The head of the request a credential arrived on, borrowed.
+///
+/// What an [`Authenticator`] reads beside the credential: the request line, the
+/// connection, the client the router resolved, a header a check over the
+/// request depends on. The credential itself arrives as
+/// [`Presented`](carrier::presented::Presented), read by the scheme's own
+/// carrier from the field its description advertises; reading it again from
+/// [`headers`](Self::headers) would be reading a field no description names.
+///
+/// `Copy`, and borrowed for as long as the authentication runs.
+#[derive(Clone, Copy, Debug)]
+pub struct Head<'a> {
+    /// The request head.
+    parts: &'a Parts,
+}
+
+impl<'a> Head<'a> {
+    /// The head of the request `parts` holds.
+    ///
+    /// The guard builds one for each authentication; this is for calling an
+    /// [`Authenticator`] directly, from a test.
+    #[must_use]
+    pub const fn new(parts: &'a Parts) -> Self {
+        Self { parts }
+    }
+
+    /// The request method.
+    #[must_use]
+    pub fn method(&self) -> &'a crate::http::Method {
+        &self.parts.method
+    }
+
+    /// The request target.
+    #[must_use]
+    pub fn uri(&self) -> &'a crate::http::Uri {
+        &self.parts.uri
+    }
+
+    /// Every request header field, the credential's own included.
+    #[must_use]
+    pub fn headers(&self) -> &'a crate::http::HeaderMap {
+        &self.parts.headers
+    }
+
+    /// The connection the request arrived on, where the server recorded one.
+    #[must_use]
+    pub fn connection(&self) -> Option<&'a crate::extract::connection::Connection> {
+        self.parts.extensions.get()
+    }
+
+    /// The client and scheme the router resolved from the forwarding fields,
+    /// under [`Router::trusted_proxies`](crate::Router::trusted_proxies).
+    ///
+    /// As [`Forwarded::of_parts`](crate::http::forwarded::Forwarded::of_parts)
+    /// answers: `None` for a request the router did not route, which a guard
+    /// the router runs never sees.
+    #[must_use]
+    pub fn forwarded(&self) -> Option<&'a crate::http::forwarded::Forwarded> {
+        crate::http::forwarded::Forwarded::of_parts(self.parts)
+    }
+
+    /// The whole request head.
+    ///
+    /// For a check that reads one, such as
+    /// [`Csrf::check`](crate::middleware::csrf::Csrf::check) or
+    /// [`TrustedHosts::check`](crate::middleware::trusted_hosts::TrustedHosts::check).
+    #[must_use]
+    pub const fn parts(&self) -> &'a Parts {
+        self.parts
+    }
+}
+
 /// Verifies a credential.
 ///
 /// The scheme says how a credential is *carried*; this says how it is
@@ -464,9 +580,101 @@ impl Scope for Unscoped {
 /// application policy.
 ///
 /// [`authenticate`](Authenticator::authenticate) receives the credential the
-/// scheme's own carrier already extracted, not a `&Parts`, so an authenticator
-/// cannot read a field the scheme did not declare.
+/// scheme's own carrier already read, as
+/// [`Presented`](carrier::presented::Presented), so it never finds the
+/// credential itself, and the request's [`Head`] beside it, for what a
+/// decision about the credential depends on.
+///
+/// ```
+/// use kynos::{
+///     error::rejection::AuthRejection,
+///     security::{Authenticator, Head, carrier::{BearerToken, presented::Presented}, schemes::Bearer},
+/// };
+///
+/// struct Tokens;
+///
+/// impl<C: Sync> Authenticator<Bearer, C> for Tokens {
+///     type Error = AuthRejection;
+///
+///     async fn authenticate(
+///         &self,
+///         presented: Presented<BearerToken>,
+///         head: Head<'_>,
+///         _: &C,
+///     ) -> Result<String, AuthRejection> {
+///         let token = match presented {
+///             Presented::Present(token) => token,
+///             // Counted, or logged with `head`, before it is refused.
+///             Presented::Malformed(malformed) => return Err(malformed.into_rejection()),
+///             // Only an optional carrier hands absence on.
+///             Presented::Absent => return Err(AuthRejection::unauthenticated()),
+///         };
+///         let _ = head.method();
+///         Ok(token.into_inner())
+///     }
+/// }
+/// ```
 pub trait Authenticator<S: carrier::Carries, C: Sync>: Send + Sync + 'static {
+    /// What [`authenticate`](Authenticator::authenticate) and
+    /// [`Authorizer::authorize`] fail with.
+    ///
+    /// [`AuthRejection`] where every failure is a 401, a 403 or the 503 of an
+    /// unreachable store. The application's own `#[derive(ApiError)]` type
+    /// where a failure is none of those — a lookup failing in a way that is no
+    /// outage, which is a 500 — or where it should answer with the
+    /// application's own problem. Such a type holds an `AuthRejection` in a
+    /// transparent variant, which is the `From<AuthRejection>` this requires,
+    /// so `?` carries [`Presented::require`](carrier::presented::Presented::require)'s
+    /// 401 into it and a guard can answer its own 401 through it.
+    ///
+    /// A guard renders it as a handler's error is rendered, writing the
+    /// scheme's challenge onto a 401 and a 403 as it does onto an
+    /// `AuthRejection`'s, and declares every response it declares beside its
+    /// own 401, 403 and 503 on each operation it guards. Every scheme one
+    /// [`AnyOf`](requirement::AnyOf) or [`AllOf`](requirement::AllOf) names
+    /// fails with the same one.
+    ///
+    /// ```
+    /// # #[cfg(feature = "macros")]
+    /// # {
+    /// use kynos::{
+    ///     ApiError,
+    ///     error::rejection::AuthRejection,
+    ///     security::{Authenticator, Head, carrier::{BearerToken, presented::Presented}, schemes::Bearer},
+    /// };
+    ///
+    /// #[derive(Debug, thiserror::Error, ApiError)]
+    /// enum SessionError {
+    ///     #[error(transparent)]
+    ///     Rejected(#[from] AuthRejection),
+    ///
+    ///     #[error("the session could not be read")]
+    ///     #[problem(status = 500)]
+    ///     Unreadable,
+    /// }
+    ///
+    /// struct Sessions;
+    ///
+    /// impl<C: Sync> Authenticator<Bearer, C> for Sessions {
+    ///     type Error = SessionError;
+    ///
+    ///     async fn authenticate(
+    ///         &self,
+    ///         presented: Presented<BearerToken>,
+    ///         _: Head<'_>,
+    ///         _: &C,
+    ///     ) -> Result<String, SessionError> {
+    ///         let token = presented.require()?;
+    ///         match token.into_inner() {
+    ///             token if token.is_ascii() => Ok(token),
+    ///             _ => Err(SessionError::Unreadable),
+    ///         }
+    ///     }
+    /// }
+    /// # }
+    /// ```
+    type Error: IntoProblem + IntoResponse + Responses + From<AuthRejection> + Send + 'static;
+
     /// Checks the credential this request presented.
     ///
     /// Return [`AuthRejection::unauthenticated`] when the credential is invalid
@@ -481,17 +689,32 @@ pub trait Authenticator<S: carrier::Carries, C: Sync>: Send + Sync + 'static {
     /// the description cannot name different ones.
     ///
     /// A store that cannot be reached is neither: [`AuthRejection::unavailable`].
+    /// A failure that is no verdict on the credential and no outage either is
+    /// the application's own [`Error`](Authenticator::Error), such as a 500.
     ///
-    /// A credential that was *absent* never reaches here — that is
-    /// [`Auth`](auth::Auth)'s 401 and [`MaybeAuth`](auth::MaybeAuth)'s
-    /// anonymity — unless the scheme was derived with `carrier = optional`.
-    /// Its `Presented` is then an `Option`, and `None` is this method's to
-    /// admit, for a deployment configured with no credentials, or to refuse.
+    /// A [`Malformed`](carrier::presented::Presented::Malformed) credential
+    /// reaches here under a guard over this scheme alone, so its refusal is
+    /// this method's to name, count and log;
+    /// [`Presented::require`](carrier::presented::Presented::require) refuses
+    /// it, and absence, with the 401 the guard would answer. A combination
+    /// asks only the schemes it gets to: an
+    /// [`AnyOf`](requirement::AnyOf) stops at the first alternative
+    /// satisfied, and an [`AllOf`](requirement::AllOf) answers a 401 before
+    /// any authenticator runs when one of its credentials is absent, and
+    /// asks no scheme after the first one refused.
+    ///
+    /// An [`Absent`](carrier::presented::Presented::Absent) credential never
+    /// reaches here — that is [`Auth`](auth::Auth)'s 401 and
+    /// [`MaybeAuth`](auth::MaybeAuth)'s anonymity — unless the scheme sets
+    /// [`Carries::OPTIONAL`](carrier::Carries::OPTIONAL), which
+    /// `carrier = optional` does. Absence is then this method's to admit, for
+    /// a deployment configured with no credentials, or to refuse.
     fn authenticate(
         &self,
-        presented: S::Presented,
+        presented: carrier::presented::Presented<S::Presented>,
+        head: Head<'_>,
         context: &C,
-    ) -> impl Future<Output = Result<S::Credential, AuthRejection>> + Send;
+    ) -> impl Future<Output = Result<S::Credential, Self::Error>> + Send;
 }
 
 /// Checks an authenticated credential's scopes.
@@ -513,7 +736,8 @@ pub trait Authenticator<S: carrier::Carries, C: Sync>: Send + Sync + 'static {
 /// ```
 /// use kynos::{
 ///     error::rejection::AuthRejection,
-///     security::{Authenticator, Authorizer, Scope, carrier::BearerToken, schemes::Bearer},
+///     security::{Authenticator, Authorizer, Head, Scope, schemes::Bearer},
+///     security::carrier::{BearerToken, presented::Presented},
 /// };
 ///
 /// #[derive(Clone, Copy)]
@@ -530,8 +754,15 @@ pub trait Authenticator<S: carrier::Carries, C: Sync>: Send + Sync + 'static {
 /// struct Tokens;
 ///
 /// impl<C: Sync> Authenticator<Bearer<String, Grant>, C> for Tokens {
-///     async fn authenticate(&self, token: BearerToken, _: &C) -> Result<String, AuthRejection> {
-///         Ok(token.as_str().to_owned())
+///     type Error = AuthRejection;
+///
+///     async fn authenticate(
+///         &self,
+///         presented: Presented<BearerToken>,
+///         _: Head<'_>,
+///         _: &C,
+///     ) -> Result<String, AuthRejection> {
+///         Ok(presented.require()?.into_inner())
 ///     }
 /// }
 ///
@@ -551,14 +782,22 @@ pub trait Authenticator<S: carrier::Carries, C: Sync>: Send + Sync + 'static {
 /// ```compile_fail
 /// use kynos::{
 ///     error::rejection::AuthRejection,
-///     security::{Authenticator, Authorizer, Unscoped, carrier::BearerToken, schemes::Bearer},
+///     security::{Authenticator, Authorizer, Head, Unscoped, schemes::Bearer},
+///     security::carrier::{BearerToken, presented::Presented},
 /// };
 ///
 /// struct Tokens;
 ///
 /// impl<C: Sync> Authenticator<Bearer, C> for Tokens {
-///     async fn authenticate(&self, token: BearerToken, _: &C) -> Result<String, AuthRejection> {
-///         Ok(token.as_str().to_owned())
+///     type Error = AuthRejection;
+///
+///     async fn authenticate(
+///         &self,
+///         presented: Presented<BearerToken>,
+///         _: Head<'_>,
+///         _: &C,
+///     ) -> Result<String, AuthRejection> {
+///         Ok(presented.require()?.into_inner())
 ///     }
 /// }
 ///
@@ -586,14 +825,15 @@ where
     ///
     /// A refusal is [`AuthRejection::forbidden`], or
     /// [`AuthRejection::forbidden_as`] where the application has a problem type
-    /// for the rule that refused, and [`AuthRejection::unavailable`] as in
-    /// [`authenticate`](Authenticator::authenticate).
+    /// for the rule that refused, and [`AuthRejection::unavailable`] or the
+    /// application's own [`Error`](Authenticator::Error) as in
+    /// [`authenticate`](Authenticator::authenticate), whose error this shares.
     fn authorize(
         &self,
         credential: &S::Credential,
         scopes: &[P],
         context: &C,
-    ) -> impl Future<Output = Result<(), AuthRejection>> + Send;
+    ) -> impl Future<Output = Result<(), <Self as Authenticator<S, C>>::Error>> + Send;
 }
 
 impl<S, C, A> Authorizer<S, C, Unscoped> for A
@@ -608,7 +848,7 @@ where
         _: &S::Credential,
         _: &[Unscoped],
         _: &C,
-    ) -> impl Future<Output = Result<(), AuthRejection>> + Send {
+    ) -> impl Future<Output = Result<(), A::Error>> + Send {
         std::future::ready(Ok(()))
     }
 }
@@ -619,6 +859,10 @@ where
 /// prove it can authenticate `S`, and, for a scheme with scopes, authorize
 /// them: the authenticator is an [`Authorizer`], which every authenticator of
 /// an [`Unscoped`] scheme already is.
+///
+/// A context holding its authenticator as a field need not write this:
+/// `#[provide(authenticates = S)]` on that field of a `#[derive(Provider)]`
+/// context emits it.
 pub trait Authenticates<S: carrier::Carries>: Sync + Sized {
     /// The concrete authenticator owned by this context.
     type Authenticator: Authorizer<S, Self, S::Scope>;

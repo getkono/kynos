@@ -16,7 +16,7 @@ use hyper_util::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::watch,
+    sync::{Notify, watch},
     time::Instant,
 };
 
@@ -173,27 +173,53 @@ where
         .map_err(std::io::Error::other)
 }
 
-/// The client half of [`TestClient::through_server`](crate::test::TestClient::through_server),
-/// here because hyper and the runtime are named nowhere else.
+/// The client half of [`TestClient::through_server`](crate::test::TestClient::through_server)
+/// and [`TestClient::connect`](crate::test::TestClient::connect), here because
+/// hyper and the runtime are named nowhere else.
 #[cfg(feature = "test-util")]
-pub(in crate::server) mod test_client {
-    use std::{future::Future, pin::Pin};
+pub(crate) mod test_client {
+    use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc};
 
     #[cfg(not(feature = "http1"))]
     use hyper_util::rt::TokioExecutor;
     use hyper_util::rt::TokioIo;
+    use tokio::io::{AsyncRead, AsyncWrite};
+    #[cfg(feature = "http1")]
+    use {bytes::Bytes, tokio::time::Instant};
 
+    #[cfg(feature = "http1")]
+    use crate::test::TestClosed;
     use crate::{
         extract::connection::Connection,
         http::{Request, Response, body::Body},
         router::service::Service,
-        server::Server,
+        server::{Running, Server},
     };
+
+    /// Room for a head and a few frames each way, as a socket buffer has.
+    const DUPLEX_CAPACITY: usize = 64 * 1024;
 
     impl<C> Server<C> {
         /// The service every connection shares, for its description.
         pub(crate) fn served(&self) -> &Service<C> {
             &self.service
+        }
+    }
+
+    impl<C> Running<C> {
+        /// The service every connection shares, for a client to hold past
+        /// the handle's borrow.
+        pub(crate) fn shared_service(&self) -> Arc<Service<C>> {
+            Arc::clone(&self.service)
+        }
+
+        /// Whether its TCP listeners speak TLS, which a plaintext client
+        /// cannot.
+        pub(crate) fn serves_tls(&self) -> bool {
+            #[cfg(feature = "tls")]
+            return self.tls;
+            #[cfg(not(feature = "tls"))]
+            false
         }
     }
 
@@ -204,45 +230,19 @@ pub(in crate::server) mod test_client {
         }
 
         /// Sends `request` over a duplex [`serve_io`](Server::serve_io) serves
-        /// as `connection`: HTTP/1.1 where it is compiled, prior-knowledge
-        /// HTTP/2 otherwise. The response body is read off the same
-        /// connection, which closes once that body ends.
+        /// as `connection`, as [`send_on`] writes it. The response body is
+        /// read off the same connection, which closes once that body ends.
         pub(crate) fn exchange(
             &self,
             request: Request,
             connection: Connection,
         ) -> Pin<Box<dyn Future<Output = std::io::Result<Response>> + Send>> {
-            /// Room for a head and a few frames each way, as a socket buffer has.
-            const DUPLEX_CAPACITY: usize = 64 * 1024;
-
             let (client, io) = tokio::io::duplex(DUPLEX_CAPACITY);
             let serving = self.serve_io(io, connection);
             Box::pin(async move {
                 let driver = tokio::spawn(serving.map_err(std::io::Error::other)?);
-                let client = TokioIo::new(client);
-
-                #[cfg(feature = "http1")]
-                let sent = {
-                    let (mut sender, connection) = hyper::client::conn::http1::handshake(client)
-                        .await
-                        .map_err(std::io::Error::other)?;
-                    tokio::spawn(connection);
-                    sender.send_request(request).await
-                };
-                #[cfg(not(feature = "http1"))]
-                let sent = {
-                    let mut request = request;
-                    *request.uri_mut() = http2_target(&request)?;
-                    let (mut sender, connection) =
-                        hyper::client::conn::http2::handshake(TokioExecutor::new(), client)
-                            .await
-                            .map_err(std::io::Error::other)?;
-                    tokio::spawn(connection);
-                    sender.send_request(request).await
-                };
-
-                match sent {
-                    Ok(response) => Ok(response.map(Body::from_incoming)),
+                match send_on(client, request).await? {
+                    Ok(response) => Ok(response),
                     // Why the server ended the connection, where it already has.
                     Err(error) if driver.is_finished() => {
                         Err(std::io::Error::other(match driver.await {
@@ -257,6 +257,124 @@ pub(in crate::server) mod test_client {
                 }
             })
         }
+
+        /// Writes `head` over a duplex [`serve_io`](Server::serve_io) serves
+        /// as `connection`, as [`stall_on`] does.
+        #[cfg(feature = "http1")]
+        pub(crate) fn stall(&self, head: Bytes, connection: Connection) -> Stalled {
+            let started = Instant::now();
+            let (client, io) = tokio::io::duplex(DUPLEX_CAPACITY);
+            let serving = self.serve_io(io, connection);
+            Box::pin(async move {
+                // Detached: once the client half reads the close, the server
+                // half has ended.
+                tokio::spawn(serving.map_err(std::io::Error::other)?);
+                stall_on(client, &head, started).await
+            })
+        }
+    }
+
+    /// What a stalled head resolves to: how the server closed the
+    /// connection.
+    #[cfg(feature = "http1")]
+    pub(crate) type Stalled = Pin<Box<dyn Future<Output = std::io::Result<TestClosed>> + Send>>;
+
+    /// Writes `head` over a fresh TCP connection to `address`, as
+    /// [`stall_on`] does.
+    #[cfg(feature = "http1")]
+    pub(crate) async fn stall_at(address: SocketAddr, head: Bytes) -> std::io::Result<TestClosed> {
+        let started = Instant::now();
+        let stream = tokio::net::TcpStream::connect(address).await?;
+        // The head leaves in one segment rather than waiting on an
+        // acknowledgement that a quiet server delays.
+        stream.set_nodelay(true)?;
+        stall_on(stream, &head, started).await
+    }
+
+    /// Writes `head` on `io` and nothing after it, then reads what the server
+    /// writes until it closes the connection, timed from `started`.
+    ///
+    /// A reset or a refused write is a close too, and one marked as
+    /// [`reset`](TestClosed::is_reset): a server that answers an oversized
+    /// head and hangs up may do either before the client is done.
+    #[cfg(feature = "http1")]
+    async fn stall_on<I>(mut io: I, head: &[u8], started: Instant) -> std::io::Result<TestClosed>
+    where
+        I: AsyncRead + AsyncWrite + Unpin,
+    {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let closing = |error: &std::io::Error| {
+            matches!(
+                error.kind(),
+                BrokenPipe | ConnectionAborted | ConnectionReset
+            )
+        };
+        let mut reset = match io.write_all(head).await {
+            Ok(()) => false,
+            Err(error) if closing(&error) => true,
+            Err(error) => return Err(error),
+        };
+        let mut received = Vec::new();
+        match io.read_to_end(&mut received).await {
+            Ok(_) => {}
+            Err(error) if closing(&error) => reset = true,
+            Err(error) => return Err(error),
+        }
+        Ok(TestClosed {
+            after: started.elapsed(),
+            received: Bytes::from(received),
+            reset,
+        })
+    }
+
+    /// Sends `request` over a fresh TCP connection to `address`, as
+    /// [`send_on`] writes it. The response body is read off the same
+    /// connection, which closes once that body ends.
+    pub(crate) async fn exchange_at(
+        address: SocketAddr,
+        request: Request,
+    ) -> std::io::Result<Response> {
+        let stream = tokio::net::TcpStream::connect(address).await?;
+        // As a client writing its head and then its body does, so neither
+        // write waits on the other's acknowledgement.
+        stream.set_nodelay(true)?;
+        send_on(stream, request)
+            .await?
+            .map_err(std::io::Error::other)
+    }
+
+    /// Sends `request` on `io`: HTTP/1.1 where it is compiled, prior-knowledge
+    /// HTTP/2 otherwise. A failed handshake is the outer error; the inner one
+    /// is a connection that ended without a response.
+    async fn send_on<I>(io: I, request: Request) -> std::io::Result<Result<Response, hyper::Error>>
+    where
+        I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let io = TokioIo::new(io);
+
+        #[cfg(feature = "http1")]
+        let sent = {
+            let (mut sender, connection) = hyper::client::conn::http1::handshake(io)
+                .await
+                .map_err(std::io::Error::other)?;
+            tokio::spawn(connection);
+            sender.send_request(request).await
+        };
+        #[cfg(not(feature = "http1"))]
+        let sent = {
+            let mut request = request;
+            *request.uri_mut() = http2_target(&request)?;
+            let (mut sender, connection) =
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
+                    .await
+                    .map_err(std::io::Error::other)?;
+            tokio::spawn(connection);
+            sender.send_request(request).await
+        };
+
+        Ok(sent.map(|response| response.map(Body::from_incoming)))
     }
 
     /// The absolute target a prior-knowledge HTTP/2 request is sent with,
@@ -307,14 +425,49 @@ fn first_head_deadline_from_now(config: &TransportConfig) -> Option<Instant> {
     first_head_deadline(config, Instant::now())
 }
 
-/// Resolves once `deadline` passes unless `head_seen` says a request head
-/// arrived, and never otherwise: past its first head, a connection is
-/// governed by hyper's own timers.
-async fn unheard(deadline: Option<Instant>, head_seen: Option<&AtomicBool>) {
+/// Whether a connection's first request head has arrived, and the wake-up
+/// [`unheard`] races its deadline against.
+#[derive(Default)]
+struct HeadSeen {
+    seen: AtomicBool,
+    arrived: Notify,
+}
+
+impl HeadSeen {
+    /// Records a request head. Loaded before stored, so a busy connection
+    /// does not write a shared line on every request; only the first head
+    /// notifies.
+    fn record(&self) {
+        if !self.seen.load(Ordering::Relaxed) {
+            self.seen.store(true, Ordering::Relaxed);
+            // A permit, so a head recorded before `arrived` is polled is
+            // still seen.
+            self.arrived.notify_one();
+        }
+    }
+
+    /// Resolves once [`record`](Self::record) has run.
+    async fn arrived(&self) {
+        self.arrived.notified().await;
+    }
+}
+
+/// Resolves once `deadline` passes unless `head` says a request head arrived
+/// first, and never otherwise: past its first head, a connection is governed
+/// by hyper's own timers. The deadline's timer is dropped as the head
+/// arrives, so it is not left registered for a paused clock to advance to.
+async fn unheard(deadline: Option<Instant>, head: Option<&HeadSeen>) {
     if let Some(deadline) = deadline {
-        tokio::time::sleep_until(deadline).await;
-        if !head_seen.is_some_and(|head_seen| head_seen.load(Ordering::Relaxed)) {
-            return;
+        let arrived = async {
+            match head {
+                Some(head) => head.arrived().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            () = arrived => {}
+            () = tokio::time::sleep_until(deadline) => return,
         }
     }
     std::future::pending::<()>().await;
@@ -404,20 +557,16 @@ where
         _ => None,
     };
 
-    // Set by the first request head; loaded before stored, so a busy
-    // connection does not write a shared line on every request.
-    let head_seen = deadline.map(|_| Arc::new(AtomicBool::new(false)));
+    // Recorded by the first request head.
+    let head_seen = deadline.map(|_| Arc::new(HeadSeen::default()));
     let handler_head_seen = head_seen.clone();
     #[cfg(feature = "http2")]
     let streams = Arc::new(Streams::default());
     #[cfg(feature = "http2")]
     let handler_streams = Arc::clone(&streams);
     let handler = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
-        if let Some(head_seen) = handler_head_seen
-            .as_ref()
-            .filter(|head_seen| !head_seen.load(Ordering::Relaxed))
-        {
-            head_seen.store(true, Ordering::Relaxed);
+        if let Some(head_seen) = &handler_head_seen {
+            head_seen.record();
         }
         // Taken before the handler runs and released with the response body,
         // so a stream is in flight for as long as hyper serves it.

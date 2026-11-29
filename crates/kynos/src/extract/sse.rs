@@ -62,6 +62,10 @@ impl LastEventId {
 impl<C: Sync> FromRequestParts<C> for LastEventId {
     type Rejection = Infallible;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn from_request_parts(parts: &mut Parts, _context: &C) -> Result<Self, Self::Rejection> {
         Ok(Self(
             parts

@@ -20,6 +20,10 @@ use crate::{
 /// `Retry-After` on a 429, belongs on that failure's field as
 /// `#[problem(headers)]`, which `#[derive(ApiError)]` declares under that
 /// failure's status alone.
+///
+/// A cookie this response sets is the group
+/// [`SetCookieHeaders`](crate::response::cookie::SetCookieHeaders), built from
+/// a [`Cookie`](crate::response::cookie::Cookie) with `into()`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WithHeaders<T, H> {
     /// The response body.
@@ -77,8 +81,8 @@ where
 }
 
 /// Declares `declared` on every response `responses` describes, the default
-/// included; a name a response already declares is replaced only where
-/// `overwrite`.
+/// included; a name a response already declares, in any case (RFC 9110
+/// section 5.1), is replaced only where `overwrite`.
 pub(crate) fn declare_on_each(
     responses: &mut kynos_openapi::Responses,
     declared: &Map<RefOr<Header>>,
@@ -94,17 +98,35 @@ pub(crate) fn declare_on_each(
         // declaring a field on it would declare it on every other use.
         if let RefOr::Item(response) = response {
             for (name, header) in declared {
-                if overwrite {
-                    response.headers.insert(name.clone(), header.clone());
-                } else {
-                    response
-                        .headers
-                        .entry(name.clone())
-                        .or_insert_with(|| header.clone());
+                let held = response
+                    .headers
+                    .keys()
+                    .position(|held| held.eq_ignore_ascii_case(name));
+                match held {
+                    Some(_) if !overwrite => {}
+                    Some(index) => {
+                        // Under the declared spelling, at the held position.
+                        response.headers.shift_remove_index(index);
+                        response
+                            .headers
+                            .shift_insert(index, name.clone(), header.clone());
+                    }
+                    None => {
+                        response.headers.insert(name.clone(), header.clone());
+                    }
                 }
             }
         }
     }
+}
+
+/// Whether `response` declares a header under `name`, in any case (RFC 9110
+/// section 5.1).
+pub(crate) fn declares(response: &kynos_openapi::Response, name: &str) -> bool {
+    response
+        .headers
+        .keys()
+        .any(|held| held.eq_ignore_ascii_case(name))
 }
 
 /// A header whose value is described as `text/plain` constrained by
@@ -139,10 +161,11 @@ pub(crate) fn write<G: EncodeHeaders>(
 }
 
 /// Writes what group `G` already [`encode`](EncodeHeaders::encode)d onto
-/// `fields`, as [`write`] does, for a writer that encoded it once to use twice.
+/// `fields`, as [`write`] does, for a writer that encoded it once to use twice,
+/// or once for every response.
 pub(crate) fn write_encoded<G: EncodeHeaders>(
     fields: &mut HeaderMap,
-    encoded: Vec<(HeaderName, HeaderValue)>,
+    encoded: impl IntoIterator<Item = (HeaderName, HeaderValue)>,
 ) {
     for (name, value) in encoded {
         // Encoded fields must be a subset of `NAMES`, which the conflict check

@@ -12,7 +12,10 @@
 
 #![cfg(all(feature = "macros", feature = "json"))]
 
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex},
+};
 
 use kynos::{
     Router,
@@ -20,15 +23,20 @@ use kynos::{
         body::text::Text,
         params::header::{EncodeHeaders, HeaderParams, Headers, UnencodableHeader},
     },
-    http::{HeaderName, HeaderValue, Method, StatusCode},
+    http::{HeaderName, HeaderValue, Method, Request, StatusCode},
     middleware::{
+        Continued, Covers, Interceptor, Next, Observer,
         catch_panic::Propagate,
         cors::Cors,
-        limits::body_size::BodySize,
-        request_id::{CorrelationHeaders, RequestId, RequestIdSource, XRequestId},
+        limits::body_size::{BodySize, BodySizeExceeded},
+        request_id::{AssignedId, CorrelationHeaders, RequestId, RequestIdSource, XRequestId},
     },
     openapi::Method as OperationMethod,
-    router::group::{Group, MethodSet, Methods, SafeMethods, UnsafeMethods},
+    response::status::NoContent,
+    router::{
+        group::{Group, MethodSet, Methods, SafeMethods, UnsafeMethods},
+        operation::Route,
+    },
 };
 
 #[path = "support/mod.rs"]
@@ -258,6 +266,92 @@ async fn a_group_naming_two_headers_sets_both_to_one_identifier() {
     assert_eq!(trusted.fields("x-correlation-id"), ["first-name"]);
 }
 
+/// A group carrying the identifier under a name other than the default's.
+struct Renamed(HeaderValue);
+
+impl HeaderParams for Renamed {
+    const NAMES: &'static [&'static str] = &["x-correlation-id"];
+}
+
+impl EncodeHeaders for Renamed {
+    fn encode(&self) -> Result<Vec<(HeaderName, HeaderValue)>, UnencodableHeader> {
+        Ok(vec![(
+            HeaderName::from_static("x-correlation-id"),
+            self.0.clone(),
+        )])
+    }
+}
+
+impl CorrelationHeaders for Renamed {
+    fn from_id(id: HeaderValue) -> Self {
+        Self(id)
+    }
+}
+
+/// Answers with the identifier `RequestId` assigned, or `none`.
+#[kynos::get("/assigned")]
+async fn assigned(id: Option<AssignedId>) -> Text {
+    Text(
+        id.as_ref()
+            .map_or("none", |id| id.as_str().expect("a printable identifier"))
+            .to_owned(),
+    )
+}
+
+/// What an observer read off each response it saw.
+#[derive(Clone, Default)]
+struct Departures(Arc<Mutex<Vec<Option<AssignedId>>>>);
+
+impl Observer<App> for Departures {
+    fn on_request(&self, _: &kynos::http::Request, _: Option<Route<'_>>, _: &App) {}
+
+    fn on_response(&self, exchange: &kynos::middleware::Exchange<'_>, _: &App) {
+        self.0
+            .lock()
+            .expect("an unpoisoned record")
+            .push(AssignedId::of_response(exchange.response).cloned());
+    }
+}
+
+/// A handler and an observer read the identifier the response carries, under
+/// whichever name the router's `RequestId` writes it, without naming it.
+#[tokio::test]
+async fn the_assigned_identifier_reaches_a_handler_and_an_observer_unnamed() {
+    let departures = Departures::default();
+    let service = Router::<App>::new()
+        .mount(kynos::routes![assigned])
+        .intercept(RequestId::new().header::<Renamed>())
+        .observe(departures.clone())
+        .build(App::new())
+        .expect("a describable router");
+
+    let reply = get(&service, "/assigned").call().await;
+    let carried = reply
+        .field("x-correlation-id")
+        .expect("the response carries an identifier");
+    assert_eq!(reply.text(), carried);
+
+    let seen = departures.0.lock().expect("an unpoisoned record").clone();
+    let [Some(seen)] = <[_; 1]>::try_from(seen).expect("one response observed") else {
+        panic!("the observer saw no identifier");
+    };
+    assert_eq!(seen.as_str(), Some(carried.as_str()));
+}
+
+/// Without a `RequestId`, the handler reads `None` rather than being refused.
+#[tokio::test]
+async fn an_operation_no_request_id_covers_reads_no_identifier() {
+    let service = Router::<App>::new()
+        .mount(kynos::routes![assigned])
+        .build(App::new())
+        .expect("a describable router");
+
+    let reply = get(&service, "/assigned").call().await;
+
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.text(), "none");
+}
+
 /// A correlation group that refuses every identifier it is given.
 struct Unencodable;
 
@@ -383,7 +477,10 @@ async fn security_headers_add_only_the_names_they_declare() {
 
     use kynos::{
         http::forwarded::{ProxyHeader, TrustedProxies},
-        middleware::security_headers::{SecurityFields, SecurityHeaders, StrictTransportSecurity},
+        middleware::security_headers::{
+            DenyFraming, Hsts, NoDenyFraming, NoHsts, SecurityFields, SecurityHeaders,
+            StrictTransportSecurity,
+        },
     };
 
     let hsts = || StrictTransportSecurity::max_age(Duration::from_secs(600));
@@ -396,21 +493,21 @@ async fn security_headers_add_only_the_names_they_declare() {
                 .intercept(SecurityHeaders::new())
                 .build(App::new())
                 .expect(built),
-            declared::<SecurityFields<false, false>>(),
+            declared::<SecurityFields<NoHsts, NoDenyFraming>>(),
         ),
         (
             behind_proxy()
                 .intercept(SecurityHeaders::new().deny_framing())
                 .build(App::new())
                 .expect(built),
-            declared::<SecurityFields<false, true>>(),
+            declared::<SecurityFields<NoHsts, DenyFraming>>(),
         ),
         (
             behind_proxy()
                 .intercept(SecurityHeaders::new().strict_transport_security(hsts()))
                 .build(App::new())
                 .expect(built),
-            declared::<SecurityFields<true, false>>(),
+            declared::<SecurityFields<Hsts, NoDenyFraming>>(),
         ),
         (
             behind_proxy()
@@ -421,7 +518,7 @@ async fn security_headers_add_only_the_names_they_declare() {
                 )
                 .build(App::new())
                 .expect(built),
-            declared::<SecurityFields<true, true>>(),
+            declared::<SecurityFields<Hsts, DenyFraming>>(),
         ),
     ];
     let baseline = baseline().await;
@@ -549,7 +646,8 @@ async fn interceptors_scoped_to_disjoint_methods_never_meet_on_an_operation() {
 }
 
 /// What a scoped interceptor declares lands on the operations it covers and on
-/// no other: the `413` its `Short` answers, and the header it `Adds`.
+/// no other: the `413` its `Short` answers, where its `Covers` reaches the
+/// operation too, and the header it `Adds`.
 #[test]
 fn a_method_scoped_interceptor_is_declared_only_on_the_methods_it_names() {
     let document = serde_json::to_value(
@@ -559,11 +657,13 @@ fn a_method_scoped_interceptor_is_declared_only_on_the_methods_it_names() {
     )
     .expect("a serializable document");
 
-    for (path, method, covered) in [
-        ("/users/{id}", "get", false),
-        ("/users", "get", false),
-        ("/users", "post", true),
-        ("/users/{id}", "delete", true),
+    // `BodySize` covers only an operation reading a body, which the `DELETE`
+    // is not.
+    for (path, method, covered, reads_a_body) in [
+        ("/users/{id}", "get", false, false),
+        ("/users", "get", false, false),
+        ("/users", "post", true, true),
+        ("/users/{id}", "delete", true, false),
     ] {
         let responses = &document["paths"][path][method]["responses"];
         let declares_413 = responses.get("413").is_some();
@@ -573,67 +673,766 @@ fn a_method_scoped_interceptor_is_declared_only_on_the_methods_it_names() {
             .values()
             .any(|response| response["headers"].get("X-Request-Id").is_some());
 
-        assert_eq!(declares_413, covered, "{method} {path}: the 413");
+        assert_eq!(
+            declares_413,
+            covered && reads_a_body,
+            "{method} {path}: the 413"
+        );
         assert_eq!(declares_header, covered, "{method} {path}: X-Request-Id");
     }
 }
 
+// --- An interceptor covering only the operations that read a body ----------
+
+/// Refuses every request it covers with a 413, and covers only the operations
+/// that read a body.
+struct Bodies;
+
+impl<C: Sync + 'static> Interceptor<C> for Bodies {
+    type Reads = ();
+    type Adds = ();
+    type Short = BodySizeExceeded;
+
+    const COVERS: Covers = Covers::BodyReading;
+
+    fn intercept(
+        &self,
+        _: Request,
+        (): (),
+        _: &C,
+        _: Next<'_, C>,
+    ) -> impl Future<Output = Result<Continued, BodySizeExceeded>> {
+        std::future::ready(Err(BodySizeExceeded::new(0)))
+    }
+}
+
+/// Takes nothing at all, so it reads no body.
+#[kynos::get("/ping")]
+async fn ping() -> NoContent {
+    NoContent
+}
+
+/// The support operations and `ping` under a `RequestId`, with [`Bodies`]
+/// mounted at `scope`: a body read by `create_user` alone, and each other one
+/// reading the head through a different handler shape.
+macro_rules! bodies_at {
+    (router) => {
+        Router::<App>::new()
+            .mount(kynos::routes![
+                support::get_user,
+                support::list_users,
+                support::create_user,
+                support::delete_user,
+                ping,
+            ])
+            .intercept(RequestId::new())
+            .intercept(Bodies)
+    };
+    (group) => {
+        Router::<App>::new()
+            .group(Group::new("/").intercept(Bodies).mount(kynos::routes![
+                support::get_user,
+                support::list_users,
+                support::create_user,
+                support::delete_user,
+                ping,
+            ]))
+            .intercept(RequestId::new())
+    };
+    // `merge` and `nest` absorb a router through one path, at a prefix or none.
+    (merged) => {
+        Router::<App>::new()
+            .merge(
+                Router::<App>::new()
+                    .mount(kynos::routes![
+                        support::get_user,
+                        support::list_users,
+                        support::create_user,
+                        support::delete_user,
+                        ping,
+                    ])
+                    .intercept(Bodies),
+            )
+            .intercept(RequestId::new())
+    };
+    (endpoint) => {
+        Router::<App>::new()
+            .mount(kynos::routes![
+                support::get_user.intercept(Bodies),
+                support::list_users.intercept(Bodies),
+                support::create_user.intercept(Bodies),
+                support::delete_user.intercept(Bodies),
+                ping.intercept(Bodies),
+            ])
+            .intercept(RequestId::new())
+    };
+}
+
+/// [`bodies_at!`] at each scope, under the scope's name.
+fn bodies_at_every_scope() -> [(&'static str, kynos::Result<kynos::openapi::Document>); 4] {
+    [
+        ("router", bodies_at!(router).openapi()),
+        ("group", bodies_at!(group).openapi()),
+        ("merged", bodies_at!(merged).openapi()),
+        ("endpoint", bodies_at!(endpoint).openapi()),
+    ]
+}
+
+/// At every scope, the interceptor is declared on the one operation reading a
+/// body and on none reading the head alone, whatever its handler's shape.
+#[test]
+fn an_interceptor_covering_bodies_is_declared_only_where_a_body_is_read() {
+    for (scope, document) in bodies_at_every_scope() {
+        let document = document.expect("a describable router");
+
+        let mut operations = 0;
+        for (path, item) in &document.paths.items {
+            for (method, operation) in item.operations() {
+                operations += 1;
+                assert_eq!(
+                    operation.responses.responses.contains_key("413"),
+                    operation.request_body.is_some(),
+                    "{scope}: {method:?} {path}"
+                );
+            }
+        }
+        assert_eq!(operations, 5, "{scope}");
+    }
+}
+
+/// At every scope, the interceptor runs on the operation reading a body and
+/// on none reading the head alone, while the interceptors beside it still run
+/// on each.
+#[tokio::test]
+async fn an_interceptor_covering_bodies_runs_only_where_a_body_is_read() {
+    for (scope, service) in [
+        ("router", bodies_at!(router).build(App::new())),
+        ("group", bodies_at!(group).build(App::new())),
+        ("merged", bodies_at!(merged).build(App::new())),
+        ("endpoint", bodies_at!(endpoint).build(App::new())),
+    ] {
+        let service = service.expect("a describable router");
+
+        let created = post(&service, "/users")
+            .header("content-type", "application/json")
+            .body(r#"{"id":2,"name":"a"}"#)
+            .call()
+            .await;
+        assert_eq!(created.status, StatusCode::PAYLOAD_TOO_LARGE, "{scope}");
+
+        for (method, target, status) in [
+            (Method::GET, "/users/1", StatusCode::OK),
+            (Method::GET, "/users", StatusCode::OK),
+            (Method::DELETE, "/users/1", StatusCode::NO_CONTENT),
+            (Method::GET, "/ping", StatusCode::NO_CONTENT),
+        ] {
+            let reply = support::send(&service, method.clone(), target)
+                .header("content-length", "4")
+                .body(&b"left"[..])
+                .call()
+                .await;
+            assert_eq!(reply.status, status, "{scope}: {method} {target}");
+            assert!(
+                reply.field("x-request-id").is_some(),
+                "{scope}: {method} {target}"
+            );
+        }
+    }
+}
+
+/// A router's own interceptor covering bodies leaves its fallbacks alone, as
+/// it leaves an operation reading no body: no operation reads that one.
+#[tokio::test]
+async fn a_router_interceptor_covering_bodies_leaves_its_fallbacks_alone() {
+    let service = bodies_at!(router)
+        .build(App::new())
+        .expect("a describable router");
+
+    let unmatched = post(&service, "/nothing-here")
+        .header("content-type", "application/json")
+        .body(r#"{"id":2,"name":"a"}"#)
+        .call()
+        .await;
+
+    assert_eq!(unmatched.status, StatusCode::NOT_FOUND);
+    assert!(unmatched.field("x-request-id").is_some());
+}
+
+/// Reads every body to the end and hands the same bytes on, as a request
+/// printer does, leaving its `READS_BODY` at the default.
+struct Buffers;
+
+impl<C: Sync + 'static> Interceptor<C> for Buffers {
+    type Reads = ();
+    type Adds = ();
+    type Short = std::convert::Infallible;
+
+    async fn intercept(
+        &self,
+        request: Request,
+        (): (),
+        _: &C,
+        next: Next<'_, C>,
+    ) -> Result<Continued, std::convert::Infallible> {
+        let (parts, body) = request.into_parts();
+        let bytes = http_body_util::BodyExt::collect(body)
+            .await
+            .map(http_body_util::Collected::to_bytes)
+            .unwrap_or_default();
+        Ok(next
+            .run(Request::from_parts(
+                parts,
+                kynos::http::body::Body::from_bytes(bytes),
+            ))
+            .await)
+    }
+}
+
+/// Touches the head alone, and says so.
+struct Heads;
+
+impl<C: Sync + 'static> Interceptor<C> for Heads {
+    type Reads = ();
+    type Adds = ();
+    type Short = std::convert::Infallible;
+
+    const READS_BODY: bool = false;
+
+    async fn intercept(
+        &self,
+        request: Request,
+        (): (),
+        _: &C,
+        next: Next<'_, C>,
+    ) -> Result<Continued, std::convert::Infallible> {
+        Ok(next.run(request).await)
+    }
+}
+
+/// The support operations with `$outer` mounted above `$inner` at `scope`.
+macro_rules! over {
+    (router, $outer:expr, $inner:expr) => {
+        support::router().intercept($outer).intercept($inner)
+    };
+    (group, $outer:expr, $inner:expr) => {
+        Router::<App>::new().group(Group::new("/").intercept($outer).intercept($inner).mount(
+            kynos::routes![
+                support::get_user,
+                support::list_users,
+                support::create_user,
+                support::delete_user,
+            ],
+        ))
+    };
+    (merged, $outer:expr, $inner:expr) => {
+        Router::<App>::new().merge(support::router().intercept($outer).intercept($inner))
+    };
+    (endpoint, $outer:expr, $inner:expr) => {
+        Router::<App>::new().mount(kynos::routes![
+            support::get_user.intercept($outer).intercept($inner),
+            support::list_users.intercept($outer).intercept($inner),
+            support::create_user.intercept($outer).intercept($inner),
+            support::delete_user.intercept($outer).intercept($inner),
+        ])
+    };
+}
+
+/// [`over!`] at each scope, under the scope's name, described and built.
+macro_rules! over_every_scope {
+    ($outer:expr, $inner:expr) => {
+        vec![
+            (
+                "router",
+                over!(router, $outer, $inner).openapi(),
+                over!(router, $outer, $inner).build(App::new()),
+            ),
+            (
+                "group",
+                over!(group, $outer, $inner).openapi(),
+                over!(group, $outer, $inner).build(App::new()),
+            ),
+            (
+                "merged",
+                over!(merged, $outer, $inner).openapi(),
+                over!(merged, $outer, $inner).build(App::new()),
+            ),
+            (
+                "endpoint",
+                over!(endpoint, $outer, $inner).openapi(),
+                over!(endpoint, $outer, $inner).build(App::new()),
+            ),
+        ]
+    };
+}
+
+/// One scope's router, under the scope's name, described and built.
+type Scoped = (
+    &'static str,
+    kynos::Result<kynos::openapi::Document>,
+    kynos::Result<kynos::router::service::Service<App>>,
+);
+
+/// Holds each operation to covering exactly where `covers_head_only` says an
+/// operation reading the head alone is covered, in its description and in what
+/// it answers a request carrying a body.
+async fn assert_bodies_cover(cases: Vec<Scoped>, covers_head_only: bool) {
+    for (scope, document, service) in cases {
+        let document = document.expect("a describable router");
+        let service = service.expect("a describable router");
+
+        for (path, item) in &document.paths.items {
+            for (method, operation) in item.operations() {
+                assert_eq!(
+                    operation.responses.responses.contains_key("413"),
+                    covers_head_only || operation.request_body.is_some(),
+                    "{scope}: {method:?} {path}"
+                );
+            }
+        }
+
+        let listed = support::send(&service, Method::GET, "/users")
+            .header("content-length", "4")
+            .body(&b"left"[..])
+            .call()
+            .await;
+        let expected = if covers_head_only {
+            StatusCode::PAYLOAD_TOO_LARGE
+        } else {
+            StatusCode::OK
+        };
+        assert_eq!(listed.status, expected, "{scope}");
+    }
+}
+
+/// An interceptor beneath one covering bodies that may read the body keeps
+/// every operation it runs on covered, since the body it reads is a body read
+/// whether or not the handler reads one: so a limit above a request printer
+/// still bounds what the printer buffers.
+#[tokio::test]
+async fn a_body_an_interceptor_beneath_may_read_keeps_its_operation_covered() {
+    assert_bodies_cover(over_every_scope!(Bodies, Buffers), true).await;
+}
+
+/// The control: one that touches the head alone, and says so, leaves an
+/// operation reading no body uncovered.
+#[tokio::test]
+async fn a_head_only_interceptor_beneath_leaves_its_operation_uncovered() {
+    assert_bodies_cover(over_every_scope!(Bodies, Heads), false).await;
+}
+
+/// Only what runs beneath counts: an interceptor above one covering bodies
+/// reads the body before it is reached, so it covers nothing more.
+#[tokio::test]
+async fn a_body_read_above_an_interceptor_covering_bodies_widens_nothing() {
+    assert_bodies_cover(over_every_scope!(Buffers, Bodies), false).await;
+}
+
+/// A router's interceptor covering bodies covers its fallbacks while a router
+/// interceptor beneath it may read the body, and leaves them alone otherwise.
+#[tokio::test]
+async fn a_router_interceptor_covering_bodies_covers_a_fallback_whose_body_is_read() {
+    for (beneath, service, status) in [
+        (
+            "Buffers",
+            over!(router, Bodies, Buffers).build(App::new()),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        (
+            "Heads",
+            over!(router, Bodies, Heads).build(App::new()),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let service = service.expect("a describable router");
+
+        let unmatched = post(&service, "/nothing-here")
+            .header("content-type", "application/json")
+            .body(r#"{"id":2,"name":"a"}"#)
+            .call()
+            .await;
+
+        assert_eq!(unmatched.status, status, "{beneath}");
+    }
+}
+
+/// Buffers the body, but only where something beneath it reads one, so
+/// mounted with nothing beneath that reads it runs on no fallback.
+struct BodyBuffers;
+
+impl<C: Sync + 'static> Interceptor<C> for BodyBuffers {
+    type Reads = ();
+    type Adds = ();
+    type Short = std::convert::Infallible;
+
+    const COVERS: Covers = Covers::BodyReading;
+
+    async fn intercept(
+        &self,
+        request: Request,
+        (): (),
+        context: &C,
+        next: Next<'_, C>,
+    ) -> Result<Continued, std::convert::Infallible> {
+        Buffers.intercept(request, (), context, next).await
+    }
+}
+
+/// Only an interceptor a fallback runs counts as reading its body: one that
+/// may read it but is itself left off the fallback widens nothing above it.
+#[tokio::test]
+async fn a_router_interceptor_left_off_a_fallback_widens_nothing_above_it() {
+    let service = over!(router, Bodies, BodyBuffers)
+        .build(App::new())
+        .expect("a describable router");
+
+    let unmatched = post(&service, "/nothing-here")
+        .header("content-type", "application/json")
+        .body(r#"{"id":2,"name":"a"}"#)
+        .call()
+        .await;
+
+    assert_eq!(unmatched.status, StatusCode::NOT_FOUND);
+}
+
+// --- Which interceptors Kynos ships read the body -------------------------
+
+/// Holds [`Bodies`] to covering `ping`, which reads no body, exactly where
+/// `covered` says, in its description and in what it answers a request
+/// carrying a body.
+async fn assert_ping_covered(
+    name: &str,
+    document: kynos::Result<kynos::openapi::Document>,
+    service: kynos::Result<kynos::router::service::Service<App>>,
+    covered: bool,
+) {
+    let document = document.unwrap_or_else(|error| panic!("{name}: {error}"));
+    let service = service.unwrap_or_else(|error| panic!("{name}: {error}"));
+
+    let (_, operation) = document.paths.items["/ping"]
+        .operations()
+        .next()
+        .expect("one operation");
+    assert_eq!(
+        operation.responses.responses.contains_key("413"),
+        covered,
+        "{name}: the 413 declared"
+    );
+
+    let reply = get(&service, "/ping")
+        .header("content-length", "4")
+        .body(&b"left"[..])
+        .call()
+        .await;
+    assert_eq!(
+        reply.status == StatusCode::PAYLOAD_TOO_LARGE,
+        covered,
+        "{name}: answered {}",
+        reply.status
+    );
+}
+
+/// `ping` with `$interceptor` mounted beneath [`Bodies`] at the router, held
+/// to leaving `ping` uncovered: what runs beneath touched the head alone.
+macro_rules! assert_head_only {
+    ($name:expr, $interceptor:expr) => {{
+        let router = || {
+            Router::<App>::new()
+                .mount(kynos::routes![ping])
+                .intercept(Bodies)
+                .intercept($interceptor)
+        };
+        assert_ping_covered($name, router().openapi(), router().build(App::new()), false).await;
+    }};
+}
+
+/// Declares one `#[tokio::test]` per group, each holding every interceptor it
+/// names to [`assert_head_only!`], and `head_only_witnessed`, the name of
+/// every interceptor any group names.
+///
+/// Each name is the type its value builds, as the sweep below reads it off
+/// the impl head, and a failure names it. Every name is listed whatever this
+/// build enabled, since the sweep reads the source rather than the build;
+/// only the test is gated.
+macro_rules! head_only {
+    ($(
+        $(#[$attribute:meta])*
+        fn $test:ident { $($name:ident => $interceptor:expr;)* }
+    )*) => {
+        $(
+            $(#[$attribute])*
+            #[tokio::test]
+            async fn $test() {
+                $(assert_head_only!(stringify!($name), $interceptor);)*
+            }
+        )*
+
+        /// Every interceptor a group names.
+        fn head_only_witnessed() -> BTreeSet<String> {
+            [$($(stringify!($name),)*)*].into_iter().map(str::to_owned).collect()
+        }
+    };
+}
+
+/// Allows every request, advertising no quota.
+struct Unlimited;
+
+impl kynos::middleware::rate_limit::decision::RateLimitPolicy<App> for Unlimited {
+    fn reads_admitted(&self) -> kynos::middleware::rate_limit::key::AdmittedReads {
+        kynos::middleware::rate_limit::key::AdmittedReads::none()
+    }
+
+    fn check(
+        &self,
+        _: &Request,
+        _: Route<'_>,
+        _: &App,
+    ) -> impl Future<Output = kynos::middleware::rate_limit::decision::Decision> {
+        std::future::ready(kynos::middleware::rate_limit::decision::Decision::allow(
+            kynos::middleware::rate_limit::decision::ServiceLimit::new(
+                "unlimited",
+                1,
+                1,
+                std::time::Duration::from_secs(60),
+            ),
+        ))
+    }
+}
+
+/// Stores nothing, so every request is a miss the handler answers.
+#[cfg(feature = "cache")]
+struct Forgets;
+
+#[cfg(feature = "cache")]
+impl kynos::middleware::cache::store::CacheStore<App> for Forgets {
+    fn get(
+        &self,
+        _: &kynos::middleware::cache::store::PrimaryKey<'_>,
+        _: &App,
+    ) -> impl Future<Output = Vec<kynos::middleware::cache::store::StoredResponse>> {
+        std::future::ready(Vec::new())
+    }
+
+    async fn put(
+        &self,
+        _: kynos::middleware::cache::store::PrimaryKey<'static>,
+        _: kynos::middleware::cache::store::StoredResponse,
+        _: &App,
+    ) {
+    }
+
+    async fn invalidate(&self, _: &kynos::middleware::cache::store::PrimaryKey<'static>, _: &App) {}
+}
+
+head_only! {
+    /// Each limit on time or load bounds the exchange, never the body's size:
+    /// `BodyTimeout` wraps the body for whatever beneath reads it.
+    fn a_limit_on_time_or_load_reads_no_body {
+        BodyTimeout => kynos::middleware::limits::body_timeout::BodyTimeout::idle(
+            std::time::Duration::from_secs(60),
+        );
+        Concurrency => kynos::middleware::limits::concurrency::Concurrency::new(
+            std::num::NonZeroUsize::MIN,
+        );
+        RateLimit => kynos::middleware::rate_limit::RateLimit::new(Unlimited);
+        Timeout => kynos::middleware::limits::timeout::Timeout::new(
+            std::time::Duration::from_secs(60),
+        );
+    }
+
+    /// Each that reads or writes header fields alone.
+    fn a_header_interceptor_reads_no_body {
+        Cors => Cors::new();
+        Csrf => kynos::middleware::csrf::Csrf::new();
+        CsrfWhen => kynos::middleware::csrf::Csrf::new().when(|_: &App| true);
+        RequestId => RequestId::new();
+        SecurityHeaders => kynos::middleware::security_headers::SecurityHeaders::new();
+        Stamp => kynos::middleware::stamp::Stamp::new(Correlation(HeaderValue::from_static("1")))
+            .expect("a field value");
+        TrustedHosts => kynos::middleware::trusted_hosts::TrustedHosts::new();
+        TrustedHostsWhen => kynos::middleware::trusted_hosts::TrustedHosts::new()
+            .when(|_: &App| true);
+    }
+
+    /// A cache reads the response's body, never the request's.
+    #[cfg(feature = "cache")]
+    fn caching_reads_no_body {
+        Cache => kynos::middleware::cache::Cache::new(Forgets);
+        Conditional => kynos::middleware::conditional::Conditional::new();
+    }
+
+    /// Compression encodes the response's body, never the request's.
+    #[cfg(feature = "compression")]
+    fn compression_reads_no_body {
+        Compression => kynos::middleware::compression::Compression::new();
+    }
+
+    #[cfg(feature = "cookie")]
+    fn setting_cookies_reads_no_body {
+        SetCookies => kynos::middleware::cookies::SetCookies::new(Vec::new());
+    }
+
+    #[cfg(feature = "trace")]
+    fn a_trace_span_reads_no_body {
+        TraceSpan => kynos::middleware::trace::Trace::new().span(&[]);
+    }
+}
+
+/// `ping` in a group mounting `$inner` for safe methods beneath [`Bodies`].
+macro_rules! scoped_beneath_bodies {
+    ($inner:expr) => {
+        Router::<App>::new().group(
+            Group::new("/")
+                .intercept(Bodies)
+                .intercept_when(SafeMethods, $inner)
+                .mount(kynos::routes![ping]),
+        )
+    };
+}
+
+/// A method-scoped interceptor may read the body exactly where the one it
+/// scopes may: one that buffers it keeps `ping` covered, one touching the
+/// head alone leaves it uncovered.
+///
+/// The group runs the scoped interceptor itself, so nothing on either path
+/// reads `When`'s own `READS_BODY`; only the `const` assertion holds it to
+/// forwarding the scoped one's, for whatever comes to read the stack's type,
+/// and a value that does not forward fails to compile this file.
+#[tokio::test]
+async fn a_method_scoped_interceptor_reads_the_body_its_interceptor_reads() {
+    const {
+        assert!(
+            <kynos::middleware::stack::When<SafeMethods, Buffers> as Interceptor<App>>::READS_BODY
+        );
+        assert!(
+            !<kynos::middleware::stack::When<SafeMethods, Heads> as Interceptor<App>>::READS_BODY
+        );
+    }
+
+    assert_ping_covered(
+        "When<_, Buffers>",
+        scoped_beneath_bodies!(Buffers).openapi(),
+        scoped_beneath_bodies!(Buffers).build(App::new()),
+        true,
+    )
+    .await;
+    assert_ping_covered(
+        "When<_, Heads>",
+        scoped_beneath_bodies!(Heads).openapi(),
+        scoped_beneath_bodies!(Heads).build(App::new()),
+        false,
+    )
+    .await;
+}
+
+/// The interceptors Kynos ships leaving `READS_BODY` at `true` whose own
+/// [`Covers::BodyReading`] makes it moot: one runs only where something
+/// beneath reads the body already, so whether it reads one too changes
+/// nothing above it, and no test could tell its value.
+const COVERING_ONLY_BODIES: &[&str] = &["BodySize", "Decompression"];
+
+/// The interceptors Kynos ships touching the head alone whose case lives in
+/// another file: the `guard_first` guard, in `guard_first.rs`, since only a
+/// guarded operation installs it.
+const HEAD_ONLY_ELSEWHERE: &[&str] = &["GuardAhead"];
+
+/// Every exclusion in [`COVERING_ONLY_BODIES`] is earned: each covers only
+/// the operations whose body something beneath it reads.
+#[test]
+fn an_interceptor_left_reading_bodies_covers_only_bodies() {
+    use kynos::middleware::limits::body_size::BodyTooSlow;
+
+    assert_eq!(<BodySize as Interceptor<App>>::COVERS, Covers::BodyReading);
+    assert_eq!(
+        <BodySize<(), BodyTooSlow> as Interceptor<App>>::COVERS,
+        Covers::BodyReading
+    );
+    #[cfg(feature = "compression")]
+    assert_eq!(
+        <kynos::middleware::decompression::Decompression as Interceptor<App>>::COVERS,
+        Covers::BodyReading
+    );
+}
+
 // --- The two closed sets --------------------------------------------------
 
-/// Every interceptor Kynos ships, named against the set this suite accounts
-/// for.
+/// Every interceptor Kynos ships, beside what its `READS_BODY` says, named
+/// against the cases this suite and `guard_first.rs` hold it to.
 ///
 /// Witnessing a set someone chose says nothing about whether the set is the
 /// whole set. The declared side is therefore read off disk — every `.rs` file
-/// under `src/middleware/`, walked rather than transcribed — so an interceptor
-/// added in a module no list mentions still fails the build.
+/// under `src/`, walked rather than transcribed — so an interceptor added in a
+/// module no list mentions still fails the build. The whole of `src/` rather
+/// than `middleware/`, since the `guard_first` guard implements `Interceptor`
+/// in `router/endpoint/mod.rs`.
+///
+/// The witnessed side is the cases themselves rather than a list beside them:
+/// every interceptor touching the head alone is named by the `head_only!` case
+/// that mounts it, or by [`HEAD_ONLY_ELSEWHERE`]; `When`, forwarding what it
+/// scopes, by `a_method_scoped_interceptor_reads_the_body_its_interceptor_reads`;
+/// and each left reading bodies by [`COVERING_ONLY_BODIES`], whose exclusion
+/// `an_interceptor_left_reading_bodies_covers_only_bodies` earns. So an
+/// interceptor added without a case fails here, and so does one whose
+/// `READS_BODY` changes, or says anything but `false`, `N::READS_BODY` or the
+/// default.
 ///
 /// Naming the types rather than counting them is what makes the failure
 /// readable: a count says two numbers differ, a set says which interceptor
 /// nothing accounts for. It is also what lets two branches each add one and
 /// merge, since alphabetical insertion puts them on different lines.
 ///
-/// Neither side is `#[cfg]`-gated any more. Both are source text, and a file
-/// exists on disk whether or not the feature that compiles it is on, so this
-/// now holds at baseline features as well as under `--all-features`.
+/// Neither side is `#[cfg]`-gated. Both are source text, and a file exists on
+/// disk whether or not the feature that compiles it is on, so this holds at
+/// baseline features as well as under `--all-features`.
 #[test]
 fn every_interceptor_kynos_ships_is_accounted_for() {
-    /// Sorted. `Trace` is an `Observer` rather than an `Interceptor` — it
-    /// declares nothing, so it is not in this set and is named below instead.
-    const WITNESSED: &[&str] = &[
-        "BodySize",
-        "BodyTimeout",
-        "Cache",
-        "Compression",
-        "Concurrency",
-        "Conditional",
-        "Cors",
-        "Csrf",
-        "CsrfWhen",
-        "Decompression",
-        "RateLimit",
-        "RequestId",
-        "SecurityHeaders",
-        "SetCookies",
-        "Timeout",
-        "TrustedHosts",
-        "TrustedHostsWhen",
-        // A stack marker with no value, so it writes nothing; the
-        // method-scoped cases above read what its `N` declares.
-        "When",
-    ];
-
-    let declared = implementors_of("> Interceptor<C> for ");
+    let declared: BTreeSet<(String, String)> = implementations_of("Interceptor")
+        .into_iter()
+        .map(|(name, body)| {
+            let value = reads_body(&body).to_owned();
+            (name, value)
+        })
+        .collect();
 
     assert_eq!(
-        declared,
-        WITNESSED
+        declared
             .iter()
-            .map(|name| (*name).to_owned())
+            .map(|(_, value)| value.as_str())
             .collect::<BTreeSet<_>>(),
-        "`middleware/` implements `Interceptor` for a different set than this suite accounts \
-         for; an interceptor added without a case is one whose declaration nothing reads"
+        BTreeSet::from(["", "N::READS_BODY", "false"]),
+        "an interceptor says `READS_BODY` is something this sweep has no case for"
     );
+
+    let head_only = head_only_witnessed()
+        .into_iter()
+        .chain(HEAD_ONLY_ELSEWHERE.iter().map(|name| (*name).to_owned()))
+        .map(|name| (name, "false"));
+    let forwarding = [("When".to_owned(), "N::READS_BODY")];
+    let covering_only_bodies = COVERING_ONLY_BODIES
+        .iter()
+        .map(|name| ((*name).to_owned(), ""));
+    let witnessed: BTreeSet<(String, String)> = head_only
+        .chain(forwarding)
+        .chain(covering_only_bodies)
+        .map(|(name, value)| (name, value.to_owned()))
+        .collect();
+
+    assert_eq!(
+        declared, witnessed,
+        "`src/` implements `Interceptor` for a different set than this suite accounts for, or \
+         with a different `READS_BODY`; an interceptor added without a case is one whose \
+         declaration nothing reads"
+    );
+}
+
+/// The value an impl body gives `READS_BODY`, empty where it leaves the
+/// default.
+fn reads_body(body: &str) -> &str {
+    const CONSTANT: &str = "const READS_BODY: bool = ";
+
+    body.find(CONSTANT).map_or("", |start| {
+        let value = &body[start + CONSTANT.len()..];
+        &value[..value.find(';').expect("a terminated constant")]
+    })
 }
 
 /// Every observer Kynos ships, named the same way.
@@ -650,7 +1449,10 @@ fn every_observer_kynos_ships_is_accounted_for() {
     /// Sorted.
     const WITNESSED: &[&str] = &["Trace"];
 
-    let declared = implementors_of("> Observer<C> for ");
+    let declared: BTreeSet<String> = implementations_of("Observer")
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
 
     assert_eq!(
         declared,
@@ -658,68 +1460,124 @@ fn every_observer_kynos_ships_is_accounted_for() {
             .iter()
             .map(|name| (*name).to_owned())
             .collect::<BTreeSet<_>>(),
-        "`middleware/` implements `Observer` for a different set than this suite accounts for"
+        "`src/` implements `Observer` for a different set than this suite accounts for"
     );
 }
 
-/// The type names `middleware/` implements `marker` for, read off disk.
-///
-/// `marker` carries the `> ` that closes the impl's generic list, which is what
-/// keeps `Interceptor<C>` from also matching `ErasedInterceptor<C>`.
-fn implementors_of(marker: &str) -> BTreeSet<String> {
+/// Each implementation of `trait_name<C>` under `crates/kynos/src`, read off
+/// disk.
+fn implementations_of(trait_name: &str) -> Vec<(String, String)> {
     let mut sources = Vec::new();
     collect_sources(
-        std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/middleware")),
+        std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")),
         &mut sources,
     );
-    assert!(
-        !sources.is_empty(),
-        "no sources found under `src/middleware/`"
-    );
+    assert!(!sources.is_empty(), "no sources found under `src/`");
 
-    implementors_in(marker, &sources)
+    implementations_in(trait_name, &sources)
 }
 
-/// The scan [`implementors_of`] runs, over source it is handed.
+/// The scan [`implementations_of`] runs, over source it is handed: each type
+/// implementing `trait_name<C>`, beside the impl's body.
 ///
-/// Whitespace is collapsed first: rustfmt wraps a long impl head before its
-/// `for`, and a marker matched against the raw text misses that implementor —
-/// which is how `SecurityHeaders` went uncounted.
-fn implementors_in(marker: &str, sources: &[String]) -> BTreeSet<String> {
-    sources
-        .iter()
-        .map(|source| source.split_whitespace().collect::<Vec<_>>().join(" "))
-        .flat_map(|source| {
-            source
-                .match_indices(marker)
-                .map(|(at, _)| {
-                    source[at + marker.len()..]
-                        .chars()
-                        .take_while(|character| character.is_alphanumeric() || *character == '_')
-                        .collect::<String>()
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect()
+/// Comment lines are dropped first, so a doc example implementing the trait is
+/// not counted, and whitespace is collapsed: rustfmt wraps a long impl head
+/// before its `for`, and a marker matched against the raw text misses that
+/// implementor — which is how `SecurityHeaders` once went uncounted. The head
+/// may name the trait through a path, so `super::Interceptor<C>` counts — which
+/// is how `TraceSpan` once went uncounted — while `ErasedInterceptor<C>`, whose
+/// name merely ends in the trait's, does not.
+fn implementations_in(trait_name: &str, sources: &[String]) -> Vec<(String, String)> {
+    let marker = format!("{trait_name}<C> for ");
+
+    let mut found = Vec::new();
+    for source in sources {
+        let source = source
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(str::split_whitespace)
+            .collect::<Vec<_>>()
+            .join(" ");
+        for (at, _) in source.match_indices(&marker) {
+            if source[..at]
+                .ends_with(|character: char| character.is_alphanumeric() || character == '_')
+            {
+                continue;
+            }
+            let rest = &source[at + marker.len()..];
+            let name = rest
+                .chars()
+                .take_while(|character| character.is_alphanumeric() || *character == '_')
+                .collect::<String>();
+
+            let open = rest.find('{').expect("an impl body");
+            let mut depth = 0_usize;
+            let mut close = rest.len();
+            for (offset, character) in rest[open..].char_indices() {
+                match character {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = open + offset;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            found.push((name, rest[open..close].to_owned()));
+        }
+    }
+    found
 }
 
-/// The scan finds an implementor whose head rustfmt wrapped before `for`, as
-/// it does one written on one line, and still skips the erased trait.
+/// The scan reads each spelling of an impl head — one line, wrapped before
+/// `for`, the trait named through a path — and each value an impl gives
+/// `READS_BODY`, the default where it gives none, while it skips the erased
+/// trait, a doc example, and another trait's implementation.
 #[test]
-fn the_interceptor_scan_reads_a_wrapped_impl_head() {
+fn the_implementation_scan_reads_each_spelling() {
     let sources = [
-        "impl<C: Sync + 'static> Interceptor<C> for OneLine {".to_owned(),
-        "impl<C, const A: bool, const B: bool> Interceptor<C>\n    for Wrapped<A, B>\nwhere"
+        "impl<C: Sync + 'static> Interceptor<C> for Head {\n    const READS_BODY: bool = false;\n}"
             .to_owned(),
-        "impl<C> ErasedInterceptor<C> for Erased {".to_owned(),
+        "impl<C, M, N> Interceptor<C>\n    for Scoped<M, N>\nwhere\n    N: Interceptor<C>,\n{\n    \
+         fn intercept() -> impl Future { async {} }\n    const READS_BODY: bool = N::READS_BODY;\n}"
+            .to_owned(),
+        "impl<C: 'static, G> super::Interceptor<C> for Span<G> {\n    const READS_BODY: bool = \
+         false;\n}"
+            .to_owned(),
+        "impl<C> Interceptor<C> for Reads {\n    type Reads = ();\n}".to_owned(),
+        "impl<C> ErasedInterceptor<C> for Erased {\n    const READS_BODY: bool = false;\n}"
+            .to_owned(),
+        "/// impl<C> Interceptor<C> for Example {\n/// }".to_owned(),
+        "impl<C> Observer<C> for Watches {\n    fn observe() {}\n}".to_owned(),
     ];
 
     assert_eq!(
-        implementors_in("> Interceptor<C> for ", &sources),
-        ["OneLine", "Wrapped"]
+        implementations_in("Interceptor", &sources)
             .into_iter()
-            .map(str::to_owned)
-            .collect::<BTreeSet<_>>()
+            .map(|(name, body)| {
+                let value = reads_body(&body).to_owned();
+                (name, value)
+            })
+            .collect::<BTreeSet<_>>(),
+        [
+            ("Head", "false"),
+            ("Reads", ""),
+            ("Scoped", "N::READS_BODY"),
+            ("Span", "false"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect::<BTreeSet<_>>()
+    );
+    assert_eq!(
+        implementations_in("Observer", &sources)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>(),
+        ["Watches"]
     );
 }
 
@@ -838,10 +1696,10 @@ fn every_short_circuit_kynos_ships_is_accounted_for() {
 
 /// The type names `crates/kynos/src` implements `trait_name` for, read off disk.
 ///
-/// Line-oriented rather than the `> Marker for ` substring `implementors_of`
-/// uses, for two reasons that marker cannot cover: `ShortCircuit` takes no
-/// generic argument to close the match on, and `middleware/limits/timeout.rs`
-/// writes `impl ShortCircuit for TookTooLong` inside a doc example, which a bare
+/// Line-oriented rather than the `Trait<C> for ` marker `implementations_of`
+/// matches, since `ShortCircuit` takes no generic argument to close the match
+/// on, and `middleware/limits/timeout.rs` writes
+/// `impl ShortCircuit for TookTooLong` inside a doc example, which a bare
 /// substring would count as a shipped implementation. Two conditions rather
 /// than one: the line's code *begins* with `impl`, which excludes the `/// # `
 /// that doc example carries, and the trait name begins a path segment, which

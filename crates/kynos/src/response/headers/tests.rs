@@ -274,6 +274,72 @@ fn a_described_group_joins_every_inline_response_and_no_reference() {
     );
 }
 
+/// A group replaces a field the body already declares under another spelling,
+/// rather than declaring it a second time beside it: field names compare
+/// case-insensitively (RFC 9110 section 5.1), and the group's is the value
+/// `WithHeaders` sends.
+#[test]
+fn a_described_group_replaces_a_field_the_body_declares_in_another_case() {
+    use crate::response::Responses as _;
+
+    struct Encoded;
+
+    impl crate::response::Responses for Encoded {
+        fn responses(_: &mut crate::schema::registry::Registry) -> kynos_openapi::Responses {
+            let mut ok = kynos_openapi::Response::new("the thing");
+            ok.headers.insert(
+                "Content-Encoding".to_owned(),
+                RefOr::Item(Header::new(kynos_openapi::Schema::of_type(
+                    kynos_openapi::model::schema::types::SchemaType::String,
+                ))),
+            );
+            kynos_openapi::Responses::new().with(200, ok)
+        }
+    }
+
+    let mut registry = crate::schema::registry::Registry::new();
+    let described = WithHeaders::<Encoded, OneEncoding>::responses(&mut registry);
+
+    assert_eq!(
+        declared_on(described.responses.get("200")),
+        Some(vec![&"content-encoding".to_owned()])
+    );
+}
+
+/// Without `overwrite`, as `Localized` declares its `Content-Language`, a field
+/// the response already declares under another spelling keeps its entry, and no
+/// second one joins it.
+#[test]
+fn a_declaration_that_does_not_overwrite_keeps_a_field_held_in_another_case() {
+    let header = |required| {
+        RefOr::Item(
+            Header::new(kynos_openapi::Schema::of_type(
+                kynos_openapi::model::schema::types::SchemaType::String,
+            ))
+            .required(required),
+        )
+    };
+    let held = header(false);
+    let mut ok = kynos_openapi::Response::new("the thing");
+    ok.headers
+        .insert("content-language".to_owned(), held.clone());
+    let mut responses = kynos_openapi::Responses::new().with(200, ok);
+
+    super::declare_on_each(
+        &mut responses,
+        &Map::from_iter([("Content-Language".to_owned(), header(true))]),
+        false,
+    );
+
+    let Some(RefOr::Item(ok)) = responses.responses.get("200") else {
+        panic!("the 200 is declared in place");
+    };
+    assert_eq!(
+        ok.headers,
+        Map::from_iter([("content-language".to_owned(), held)])
+    );
+}
+
 /// A group whose `DESCRIBED` is `false` leaves the body's responses exactly as
 /// the body described them.
 #[test]

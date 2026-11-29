@@ -1242,6 +1242,57 @@ fn a_failed_listener_is_named_as_its_transport_writes_it() {
     }
 }
 
+/// `io_error` is the variant's own `io::Error`, the one `source` reaches by
+/// downcast, for exactly the five variants holding one; every other variant
+/// answers `None`.
+#[test]
+fn io_error_is_the_source_of_exactly_the_variants_holding_one() {
+    use std::error::Error as _;
+
+    use crate::server::error::ServerError;
+
+    let failure = || std::io::Error::from_raw_os_error(98);
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], 8080));
+    let carrying = [
+        ServerError::Resolve {
+            address: "localhost:8080".into(),
+            source: failure(),
+        },
+        ServerError::Bind {
+            address,
+            source: failure(),
+        },
+        ServerError::Listener(failure()),
+        ServerError::Accept {
+            address: address.into(),
+            source: failure(),
+        },
+        ServerError::Signal(failure()),
+    ];
+    for error in &carrying {
+        let carried = error.io_error().expect("this variant holds an I/O error");
+        let source = error
+            .source()
+            .and_then(|source| source.downcast_ref::<std::io::Error>())
+            .expect("its source is that I/O error");
+        assert!(std::ptr::eq(carried, source), "{error:?}");
+        assert_eq!(carried.raw_os_error(), Some(98), "{error:?}");
+    }
+
+    let bare = [
+        ServerError::NoListeners,
+        ServerError::InvalidConfiguration("invalid"),
+        ServerError::AcceptLoop { panicked: true },
+        #[cfg(feature = "tls")]
+        ServerError::MutualTlsConflict,
+        #[cfg(feature = "tls")]
+        ServerError::Tls(crate::server::tls::error::TlsError::TicketCipher),
+    ];
+    for error in &bare {
+        assert!(error.io_error().is_none(), "{error:?}");
+    }
+}
+
 /// A listener tokio already owns is handed over through its own `into_std`.
 #[tokio::test]
 async fn prepare_accepts_a_tokio_listener_through_into_std() {
@@ -1864,15 +1915,12 @@ async fn a_second_signal_forces_shutdown_during_the_deregistration_delay() {
     assert!(!server.is_finished(), "the delay holds the drain back");
     let _ = force_sender.send(());
 
-    let error = tokio::time::timeout(std::time::Duration::from_secs(10), server)
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(10), server)
         .await
         .expect("forced shutdown is prompt")
         .expect("server task joins")
-        .expect_err("the repeated trigger is reported");
-    assert!(matches!(
-        &error,
-        crate::Error::Server(crate::server::error::ServerError::ShutdownForced)
-    ));
+        .expect("a forced drain is the stop that was asked for");
+    assert_eq!(stopped, crate::server::lifecycle::Stopped::Forced);
 }
 
 #[cfg(feature = "http1")]
@@ -1991,17 +2039,12 @@ async fn zero_shutdown_timeout_reports_an_incomplete_drain() {
         .await
         .expect("the request reaches the handler");
     let _ = shutdown_sender.send(());
-    let error = tokio::time::timeout(std::time::Duration::from_secs(1), server)
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(1), server)
         .await
         .expect("forced shutdown is prompt")
         .expect("server task joins")
-        .expect_err("an incomplete drain is reported");
-    assert!(matches!(
-        &error,
-        crate::Error::Server(crate::server::error::ServerError::ShutdownTimeout { timeout })
-            if timeout.is_zero()
-    ));
-    assert!(matches!(&error, crate::Error::Server(error) if error.is_requested_shutdown()));
+        .expect("an incomplete drain is the stop that was asked for");
+    assert_eq!(stopped, crate::server::lifecycle::Stopped::TimedOut);
     client.await.expect("client task joins");
 }
 
@@ -2036,38 +2079,89 @@ async fn repeated_shutdown_trigger_forces_an_incomplete_drain() {
     assert!(!server.is_finished(), "the request starts draining");
     let _ = force_sender.send(());
 
-    let error = tokio::time::timeout(std::time::Duration::from_secs(1), server)
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(1), server)
         .await
         .expect("forced shutdown is prompt")
         .expect("server task joins")
-        .expect_err("the repeated trigger is reported");
-    assert!(matches!(
-        &error,
-        crate::Error::Server(crate::server::error::ServerError::ShutdownForced)
-    ));
-    assert!(matches!(&error, crate::Error::Server(error) if error.is_requested_shutdown()));
+        .expect("a forced drain is the stop that was asked for");
+    assert_eq!(stopped, crate::server::lifecycle::Stopped::Forced);
     client.await.expect("client task joins");
 }
 
-/// A zero drain deadline reports `ShutdownTimeout` even when nothing was in
-/// flight, as `shutdown_timeout` and `is_requested_shutdown` both say.
+/// A zero drain deadline reports `TimedOut` even when nothing was in flight,
+/// as `shutdown_timeout` and `Stopped::TimedOut` both say.
 #[tokio::test]
 async fn zero_shutdown_timeout_reports_a_timeout_with_nothing_in_flight() {
-    let error = crate::server::Server::new(test_service())
+    let (warnings, _subscriber) = Warnings::capture();
+    let stopped = crate::server::Server::new(test_service())
         .bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .shutdown_timeout(std::time::Duration::ZERO)
         .graceful_shutdown(crate::server::shutdown::Shutdown::on(async {}))
         .serve()
         .await
-        .expect_err("a zero drain deadline is reported");
+        .expect("a zero drain deadline is the stop that was asked for");
 
+    assert_eq!(stopped, crate::server::lifecycle::Stopped::TimedOut);
+    let log = warnings.read();
     assert!(
-        matches!(
-            &error,
-            crate::Error::Server(crate::server::error::ServerError::ShutdownTimeout { timeout })
-                if timeout.is_zero()
-        ),
-        "{error:?}"
+        log.contains("WARN") && log.contains("outcome=TimedOut") && log.contains("drained_for="),
+        "a cut-short drain warns even with nothing in flight: {log}"
+    );
+}
+
+/// A drain every connection finished is the expected stop, so it warns of
+/// nothing about shutdown. `prepare`'s open-file warning is the host's, not
+/// the drain's, so the log may still hold it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_completed_drain_warns_of_nothing() {
+    let (warnings, _subscriber) = Warnings::capture();
+    let stopped = crate::server::Server::new(test_service())
+        .bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .graceful_shutdown(crate::server::shutdown::Shutdown::on(async {}))
+        .serve()
+        .await
+        .expect("an idle server drains cleanly");
+
+    assert_eq!(stopped, crate::server::lifecycle::Stopped::Drained);
+    let log = warnings.read();
+    assert!(
+        !log.contains("shutdown stopped draining") && !log.contains("outcome="),
+        "a completed drain does not warn of shutdown: {log}"
+    );
+}
+
+/// A serving task the runtime cancelled never drained, so the handle reports
+/// it `Forced` and warns as a cut-short drain does.
+#[test]
+fn a_cancelled_serving_task_is_forced_and_warned_of() {
+    let (warnings, _subscriber) = Warnings::capture();
+    let serving_runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime builds");
+    let running = serving_runtime.block_on(async {
+        crate::server::Server::new(test_service())
+            .bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .prepare()
+            .await
+            .expect("a loopback listener binds")
+            .spawn()
+    });
+    // Shutting the runtime down cancels every task it holds, the server's too.
+    drop(serving_runtime);
+
+    let stopped = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime builds")
+        .block_on(running.shutdown())
+        .expect("a cancelled task is a stop, not a failure");
+
+    assert_eq!(stopped, crate::server::lifecycle::Stopped::Forced);
+    let log = warnings.read();
+    assert!(
+        log.contains("WARN") && log.contains("outcome=Forced"),
+        "the warning names the outcome: {log}"
     );
 }
 
@@ -2096,7 +2190,349 @@ async fn a_failing_shutdown_trigger_ends_serving_with_its_error() {
         panic!("not a signal failure: {error:?}");
     };
     assert_eq!(source.to_string(), "no signal for you");
-    assert!(matches!(&error, crate::Error::Server(error) if !error.is_requested_shutdown()));
+}
+
+/// Clones of one trigger are one trigger: its begin reaches two servers and a
+/// task awaiting `begun`, and its force ends both drains and resolves the
+/// task's `forced`.
+#[cfg(feature = "http1")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_trigger_begins_and_forces_every_clone() {
+    let (begin_sender, begin_receiver) = tokio::sync::oneshot::channel();
+    let (force_sender, force_receiver) = tokio::sync::oneshot::channel();
+    let shutdown = crate::server::shutdown::Shutdown::new(Box::pin(async move {
+        let _ = begin_receiver.await;
+        Ok(Box::pin(async move {
+            let _ = force_receiver.await;
+        }) as crate::server::shutdown::ForceFuture)
+    }));
+    let task = shutdown.clone();
+
+    let mut servers = Vec::new();
+    let mut clients = Vec::new();
+    for _ in 0..2 {
+        let (service, started, release) = blocking_service();
+        let bound = crate::server::Server::new(service)
+            .bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .shutdown_timeout(std::time::Duration::from_secs(25))
+            .graceful_shutdown(shutdown.clone())
+            .prepare()
+            .await
+            .expect("loopback listener binds");
+        let address = bound.local_addrs()[0];
+        servers.push(tokio::spawn(bound.serve()));
+        clients.push((
+            tokio::task::spawn_blocking(move || request_http1(address)),
+            release,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .expect("the request reaches the handler");
+    }
+    drop(shutdown);
+
+    let _ = begin_sender.send(());
+    tokio::time::timeout(std::time::Duration::from_secs(5), task.begun())
+        .await
+        .expect("the task sees the begin")
+        .expect("the trigger began");
+    tokio::task::yield_now().await;
+    assert!(
+        servers.iter().all(|server| !server.is_finished()),
+        "both servers drain their request"
+    );
+
+    let _ = force_sender.send(());
+    tokio::time::timeout(std::time::Duration::from_secs(5), task.forced())
+        .await
+        .expect("the task sees the force")
+        .expect("the trigger forced");
+    for server in servers {
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("the force ends the drain promptly")
+            .expect("server task joins")
+            .expect("a forced drain is the stop that was asked for");
+        assert_eq!(stopped, crate::server::lifecycle::Stopped::Forced);
+    }
+    for (client, _release) in clients {
+        client.await.expect("client task joins");
+    }
+}
+
+/// A clone whose wait was polled and then left pending, as a worker's pinned
+/// `begun` in a `select!` loop busy running a job, holds up no other clone:
+/// a server given one still begins on the trigger, and another clone still
+/// sees the begin and the force.
+#[tokio::test]
+async fn a_parked_clone_holds_up_no_other_clone() {
+    use std::{future::Future, task::Poll};
+
+    /// Polls `wait` once, answering whether it is still pending.
+    async fn pending_once(wait: std::pin::Pin<&mut impl Future>) -> bool {
+        let mut wait = Some(wait);
+        std::future::poll_fn(|cx| {
+            let wait = wait.take().expect("polled once");
+            Poll::Ready(wait.poll(cx).is_pending())
+        })
+        .await
+    }
+
+    let (begin_sender, begin_receiver) = tokio::sync::oneshot::channel();
+    let (force_sender, force_receiver) = tokio::sync::oneshot::channel();
+    let shutdown = crate::server::shutdown::Shutdown::new(Box::pin(async move {
+        let _ = begin_receiver.await;
+        Ok(Box::pin(async move {
+            let _ = force_receiver.await;
+        }) as crate::server::shutdown::ForceFuture)
+    }));
+    let parked = shutdown.clone();
+    let parked_begun = std::pin::pin!(parked.begun());
+    assert!(
+        pending_once(parked_begun).await,
+        "the trigger has not fired"
+    );
+
+    let server = tokio::spawn(
+        crate::server::Server::new(test_service())
+            .bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .graceful_shutdown(shutdown.clone())
+            .serve(),
+    );
+    tokio::task::yield_now().await;
+    let _ = begin_sender.send(());
+    tokio::time::timeout(std::time::Duration::from_secs(5), shutdown.begun())
+        .await
+        .expect("the begin passes the parked clone")
+        .expect("the trigger began");
+    tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .expect("the server begins past the parked clone")
+        .expect("server task joins")
+        .expect("an idle server drains cleanly");
+
+    let parked_forced = std::pin::pin!(parked.forced());
+    assert!(
+        pending_once(parked_forced).await,
+        "the trigger has not forced"
+    );
+    let _ = force_sender.send(());
+    tokio::time::timeout(std::time::Duration::from_secs(5), shutdown.forced())
+        .await
+        .expect("the force passes the parked clone")
+        .expect("the trigger forced");
+}
+
+/// A wait dropped before the trigger fires, as a per-request `select!` on
+/// `begun`, leaves no waker behind, so abandoned waits do not accumulate.
+#[tokio::test]
+async fn an_abandoned_wait_leaves_no_waker() {
+    let shutdown = crate::server::shutdown::Shutdown::on(std::future::pending());
+    for _ in 0..3 {
+        let task = shutdown.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = task.begun() => panic!("the trigger never fires"),
+                () = std::future::ready(()) => {}
+            }
+        })
+        .await
+        .expect("waiting task joins");
+    }
+    let held = shutdown.clone();
+    let mut held_begun = Box::pin(held.begun());
+    tokio::select! {
+        biased;
+        _ = &mut held_begun => panic!("the trigger never fires"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(shutdown.waiting(), 1, "only the pending wait is registered");
+    drop(held_begun);
+    assert_eq!(shutdown.waiting(), 0, "a dropped wait deregisters");
+}
+
+/// A clone awaited with no server drives the trigger itself, a waiter dropped
+/// mid-wait hands the trigger to the next, and a begun trigger answers a
+/// clone made later at once.
+#[tokio::test]
+async fn a_clone_drives_its_trigger_without_a_server() {
+    let (begin_sender, begin_receiver) = tokio::sync::oneshot::channel::<()>();
+    let shutdown = crate::server::shutdown::Shutdown::on(async move {
+        let _ = begin_receiver.await;
+    });
+    let first = shutdown.clone();
+    drop(shutdown);
+    tokio::select! {
+        biased;
+        _ = first.begun() => panic!("the trigger has not fired"),
+        () = std::future::ready(()) => {}
+    }
+
+    let second = first.clone();
+    let waiter = tokio::spawn(async move { second.begun().await });
+    let _ = begin_sender.send(());
+    tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+        .await
+        .expect("the trigger reaches the waiter")
+        .expect("waiter joins")
+        .expect("the trigger began");
+
+    let later = first.clone();
+    tokio::select! {
+        biased;
+        begun = later.begun() => begun.expect("the trigger began"),
+        () = std::future::ready(()) => panic!("a begun trigger answers at once"),
+    }
+    tokio::select! {
+        biased;
+        _ = later.forced() => panic!("`Shutdown::on` never forces"),
+        () = std::future::ready(()) => {}
+    }
+}
+
+/// A trigger that fails reports its failure to every clone, and to a server
+/// given one, rather than leaving the others waiting.
+#[tokio::test]
+async fn every_clone_reports_a_failing_trigger() {
+    use std::io;
+
+    let shutdown = crate::server::shutdown::Shutdown::new(Box::pin(async {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "no signal for you",
+        ))
+    }));
+    let begun = shutdown
+        .begun()
+        .await
+        .expect_err("the failure reaches `begun`");
+    let forced = shutdown
+        .clone()
+        .forced()
+        .await
+        .expect_err("the failure reaches `forced`");
+    for error in [&begun, &forced] {
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "no signal for you");
+    }
+
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        crate::server::Server::new(test_service())
+            .bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .graceful_shutdown(shutdown)
+            .serve(),
+    )
+    .await
+    .expect("a failed trigger ends serving")
+    .expect_err("the failed trigger is reported");
+    let crate::Error::Server(crate::server::error::ServerError::Signal(source)) = &error else {
+        panic!("not a signal failure: {error:?}");
+    };
+    assert_eq!(source.to_string(), "no signal for you");
+}
+
+/// A trigger whose future panics wakes every parked clone, so each panics on
+/// its next poll rather than staying parked with nothing left to wake it.
+#[test]
+fn a_panicking_trigger_wakes_every_parked_clone() {
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::{Context, Poll, Wake, Waker},
+    };
+
+    struct Wakes(AtomicUsize);
+    impl Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let mut polls = 0;
+    let shutdown = crate::server::shutdown::Shutdown::on(std::future::poll_fn(move |_| {
+        polls += 1;
+        assert!(polls < 2, "the trigger panics");
+        Poll::Pending
+    }));
+    let parked = shutdown.clone();
+    let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+    let parked_waker = Waker::from(Arc::clone(&wakes));
+    let mut parked_begun = Box::pin(parked.begun());
+    assert!(
+        parked_begun
+            .as_mut()
+            .poll(&mut Context::from_waker(&parked_waker))
+            .is_pending(),
+        "the trigger has not fired"
+    );
+    assert_eq!(
+        wakes.0.load(Ordering::SeqCst),
+        0,
+        "nothing has woken it yet"
+    );
+
+    let mut begun = Box::pin(shutdown.begun());
+    catch_unwind(AssertUnwindSafe(|| {
+        begun.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+    }))
+    .expect_err("the trigger's panic reaches the clone polling it");
+    assert_ne!(
+        wakes.0.load(Ordering::SeqCst),
+        0,
+        "the panic wakes the parked clone"
+    );
+    catch_unwind(AssertUnwindSafe(|| {
+        parked_begun
+            .as_mut()
+            .poll(&mut Context::from_waker(&parked_waker))
+    }))
+    .expect_err("the woken clone panics on its next poll");
+}
+
+/// `Shutdown::signals` over real signals with no server: one `SIGTERM`
+/// begins it for every clone, and a second forces it for every clone.
+///
+/// The signals go to this process alone, which nextest gives this test to
+/// itself. The first poll of a clone installs the listeners, so it precedes
+/// the first signal.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn a_termination_signal_reaches_every_clone() {
+    use rustix::process::{Signal, getpid, kill_process};
+
+    let shutdown = crate::server::shutdown::Shutdown::signals();
+    let other = shutdown.clone();
+    tokio::select! {
+        biased;
+        _ = shutdown.begun() => panic!("no signal has been sent"),
+        () = std::future::ready(()) => {}
+    }
+
+    kill_process(getpid(), Signal::TERM).expect("the first signal is sent");
+    for clone in [&shutdown, &other] {
+        tokio::time::timeout(std::time::Duration::from_secs(5), clone.begun())
+            .await
+            .expect("the first signal begins shutdown")
+            .expect("the listeners installed");
+    }
+    tokio::select! {
+        biased;
+        _ = other.forced() => panic!("one signal does not force"),
+        () = std::future::ready(()) => {}
+    }
+
+    kill_process(getpid(), Signal::TERM).expect("the second signal is sent");
+    for clone in [&shutdown, &other] {
+        tokio::time::timeout(std::time::Duration::from_secs(5), clone.forced())
+            .await
+            .expect("the second signal forces shutdown")
+            .expect("the listeners installed");
+    }
 }
 
 /// `Shutdown::signals` over real signals: the first `SIGTERM` stops the
@@ -2138,18 +2574,12 @@ async fn a_second_termination_signal_forces_the_drain() {
     assert!(!server.is_finished(), "the request is still draining");
 
     kill_process(getpid(), Signal::TERM).expect("the second signal is sent");
-    let error = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), server)
         .await
         .expect("the second signal ends the drain promptly")
         .expect("server task joins")
-        .expect_err("the forced drain is reported");
-    assert!(
-        matches!(
-            &error,
-            crate::Error::Server(crate::server::error::ServerError::ShutdownForced)
-        ),
-        "{error:?}"
-    );
+        .expect("a forced drain is the stop that was asked for");
+    assert_eq!(stopped, crate::server::lifecycle::Stopped::Forced);
     client.await.expect("client task joins");
 }
 
@@ -2233,19 +2663,41 @@ async fn a_spawned_server_reports_its_shutdown_timeout() {
     tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
         .await
         .expect("the request reaches the handler");
-    let error = tokio::time::timeout(std::time::Duration::from_secs(5), running.shutdown())
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), running.shutdown())
         .await
         .expect("the drain deadline ends the shutdown")
-        .expect_err("an incomplete drain is reported");
-    assert!(
-        matches!(
-            &error,
-            crate::Error::Server(crate::server::error::ServerError::ShutdownTimeout { timeout: reported })
-                if *reported == timeout
-        ),
-        "{error:?}"
-    );
+        .expect("an incomplete drain is the stop that was asked for");
+    assert_eq!(stopped, crate::server::lifecycle::Stopped::TimedOut);
     client.await.expect("client task joins");
+}
+
+/// The handle lends the service it serves, so its description is reachable
+/// once the server is spawned.
+#[tokio::test]
+async fn a_spawned_server_lends_the_service_it_serves() {
+    let document = kynos_openapi::Document::new(
+        kynos_openapi::SpecVersion::V3_1,
+        kynos_openapi::Info::new("Spawned", "7"),
+    );
+    let service = crate::router::service::Service::<()>::new(document, |_| async {
+        crate::http::Response::new(crate::http::body::Body::empty())
+    });
+    let running = crate::server::Server::new(service)
+        .bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .prepare()
+        .await
+        .expect("loopback listener binds")
+        .spawn();
+
+    let info = &running.service().openapi().info;
+    assert_eq!(
+        (info.title.as_str(), info.version.as_str()),
+        ("Spawned", "7")
+    );
+    running
+        .shutdown()
+        .await
+        .expect("an idle server drains cleanly");
 }
 
 /// Dropping the handle begins shutdown without anyone waiting for it.
@@ -2334,18 +2786,12 @@ async fn a_configured_force_still_forces_a_drain_the_handle_began() {
     );
 
     let _ = force_sender.send(());
-    let error = tokio::time::timeout(std::time::Duration::from_secs(5), stopping)
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), stopping)
         .await
         .expect("the force ends the drain promptly")
         .expect("the shutdown task joins")
-        .expect_err("the forced drain is reported");
-    assert!(
-        matches!(
-            &error,
-            crate::Error::Server(crate::server::error::ServerError::ShutdownForced)
-        ),
-        "{error:?}"
-    );
+        .expect("a forced drain is the stop that was asked for");
+    assert_eq!(stopped, crate::server::lifecycle::Stopped::Forced);
     client.await.expect("client task joins");
 }
 
@@ -2390,11 +2836,51 @@ async fn a_spawned_unix_only_server_has_no_local_addr() {
         .spawn();
 
     assert_eq!(running.local_addr(), None);
-    assert!(running.local_addrs().is_empty());
+    assert_eq!(running.local_addrs(), []);
     running
         .shutdown()
         .await
         .expect("an idle server drains cleanly");
+}
+
+/// Every warning logged on this thread while its guard lives, kept for the
+/// case to read.
+#[derive(Clone, Default)]
+struct Warnings(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Warnings {
+    /// Installs a thread-local subscriber writing every warning here. A
+    /// current-thread runtime, or a future polled on the test's own task,
+    /// logs on this thread; a task spawned onto a worker does not.
+    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        let warnings = Self::default();
+        let writer = warnings.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish();
+        (warnings, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn read(&self) -> String {
+        let log = self.0.lock().expect("log unpoisoned").clone();
+        String::from_utf8(log).expect("the log is UTF-8")
+    }
+}
+
+impl std::io::Write for Warnings {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .expect("log unpoisoned")
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The open-file limit `prepare` fits to the connection cap. The cases that
@@ -2411,33 +2897,12 @@ async fn a_spawned_unix_only_server_has_no_local_addr() {
     ))
 ))]
 mod descriptor_limit {
-    use std::{
-        io,
-        num::NonZeroUsize,
-        sync::{Arc, Mutex},
-    };
+    use std::num::NonZeroUsize;
 
     use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
+    use super::Warnings;
     use crate::server::descriptors::{RESERVED_DESCRIPTORS, raised, required};
-
-    /// What `prepare` writes to a log, kept for the case to read.
-    #[derive(Clone, Default)]
-    struct Captured(Arc<Mutex<Vec<u8>>>);
-
-    impl io::Write for Captured {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0
-                .lock()
-                .expect("log unpoisoned")
-                .extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
 
     const fn limit(current: Option<u64>, maximum: Option<u64>) -> Rlimit {
         Rlimit { current, maximum }
@@ -2446,15 +2911,8 @@ mod descriptor_limit {
     /// Prepares a loopback server capped at `max_connections`, under a
     /// subscriber capturing every warning, and returns what it logged.
     async fn prepare(max_connections: usize) -> String {
-        let captured = Captured::default();
-        let writer = captured.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::WARN)
-            .with_writer(move || writer.clone())
-            .finish();
         // Thread-local, and the current-thread runtime prepares on this thread.
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let (warnings, _subscriber) = Warnings::capture();
         let service = crate::Router::<()>::new()
             .build(())
             .expect("an empty router builds");
@@ -2464,8 +2922,7 @@ mod descriptor_limit {
             .prepare()
             .await
             .expect("a loopback listener binds");
-        let log = captured.0.lock().expect("log unpoisoned").clone();
-        String::from_utf8(log).expect("the log is UTF-8")
+        warnings.read()
     }
 
     #[test]
@@ -2536,103 +2993,6 @@ mod descriptor_limit {
     }
 }
 
-/// Only the two incomplete-drain variants are a requested shutdown; every
-/// other one is a server that stopped on its own or never started.
-///
-/// [`server_error_variant`] names every variant in an exhaustive match, so a
-/// variant added to `ServerError` stops this compiling until it is named;
-/// the list below is what catches one named and given no value.
-#[test]
-fn only_an_incomplete_drain_is_a_requested_shutdown() {
-    use std::{io, net::Ipv4Addr};
-
-    use crate::server::error::ServerError;
-
-    let io_error = || io::Error::other("failure");
-    let address = (Ipv4Addr::LOCALHOST, 0).into();
-    let every = [
-        ServerError::NoListeners,
-        ServerError::InvalidConfiguration("setting"),
-        ServerError::Resolve {
-            address: crate::server::address::BindAddress::from(address),
-            source: io_error(),
-        },
-        ServerError::Bind {
-            address,
-            source: io_error(),
-        },
-        ServerError::Listener(io_error()),
-        ServerError::Accept {
-            address: address.into(),
-            source: io_error(),
-        },
-        ServerError::AcceptLoop { panicked: true },
-        ServerError::Signal(io_error()),
-        ServerError::ShutdownTimeout {
-            timeout: std::time::Duration::ZERO,
-        },
-        ServerError::ShutdownForced,
-        #[cfg(feature = "tls")]
-        ServerError::MutualTlsConflict,
-        #[cfg(feature = "tls")]
-        ServerError::Tls(crate::server::tls::error::TlsError::ZeroHandshakeTimeout),
-    ];
-
-    let witnessed = every.iter().map(server_error_variant).collect::<Vec<_>>();
-    assert_eq!(
-        witnessed,
-        [
-            "NoListeners",
-            "InvalidConfiguration",
-            "Resolve",
-            "Bind",
-            "Listener",
-            "Accept",
-            "AcceptLoop",
-            "Signal",
-            "ShutdownTimeout",
-            "ShutdownForced",
-            #[cfg(feature = "tls")]
-            "MutualTlsConflict",
-            #[cfg(feature = "tls")]
-            "Tls",
-        ],
-        "a variant has no value"
-    );
-    for error in &every {
-        assert_eq!(
-            error.is_requested_shutdown(),
-            matches!(
-                server_error_variant(error),
-                "ShutdownTimeout" | "ShutdownForced"
-            ),
-            "{error:?}"
-        );
-    }
-}
-
-/// The name of `error`'s variant, with no wildcard arm.
-fn server_error_variant(error: &crate::server::error::ServerError) -> &'static str {
-    use crate::server::error::ServerError;
-
-    match error {
-        ServerError::NoListeners => "NoListeners",
-        ServerError::InvalidConfiguration(_) => "InvalidConfiguration",
-        ServerError::Resolve { .. } => "Resolve",
-        ServerError::Bind { .. } => "Bind",
-        ServerError::Listener(_) => "Listener",
-        ServerError::Accept { .. } => "Accept",
-        ServerError::AcceptLoop { .. } => "AcceptLoop",
-        ServerError::Signal(_) => "Signal",
-        ServerError::ShutdownTimeout { .. } => "ShutdownTimeout",
-        ServerError::ShutdownForced => "ShutdownForced",
-        #[cfg(feature = "tls")]
-        ServerError::MutualTlsConflict => "MutualTlsConflict",
-        #[cfg(feature = "tls")]
-        ServerError::Tls(_) => "Tls",
-    }
-}
-
 /// Makes every later `accept` on `listener` fail the way that ends its loop:
 /// on Linux, shutting a listening socket down for reading leaves it refusing
 /// `accept` with `EINVAL`, an error the backoff gives up on at once.
@@ -2653,7 +3013,7 @@ async fn breakable_server(
 ) -> (
     std::net::SocketAddr,
     std::net::TcpListener,
-    tokio::task::JoinHandle<crate::Result<()>>,
+    tokio::task::JoinHandle<crate::Result<crate::server::lifecycle::Stopped>>,
 ) {
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .expect("loopback listener binds");
@@ -3076,7 +3436,7 @@ fn a_counted_body_reports_its_inner_end_and_size() {
 async fn head_timed_server() -> (
     std::net::SocketAddr,
     tokio::sync::oneshot::Sender<()>,
-    tokio::task::JoinHandle<crate::error::Result<()>>,
+    tokio::task::JoinHandle<crate::error::Result<crate::server::lifecycle::Stopped>>,
 ) {
     let (shutdown_sender, shutdown_receiver) = tokio::sync::oneshot::channel();
     let bound = crate::server::Server::new(test_service())
@@ -3307,7 +3667,7 @@ async fn idle_timed_server(
 ) -> (
     std::net::SocketAddr,
     tokio::sync::oneshot::Sender<()>,
-    tokio::task::JoinHandle<crate::error::Result<()>>,
+    tokio::task::JoinHandle<crate::error::Result<crate::server::lifecycle::Stopped>>,
 ) {
     let (shutdown_sender, shutdown_receiver) = tokio::sync::oneshot::channel();
     let bound = crate::server::Server::new(service)
@@ -3675,7 +4035,7 @@ async fn shutdown_cancels_an_incomplete_tls_handshake() {
 /// `src/proto/h2/server.rs`) -- so a connection pinned to `h2` the moment its
 /// handshake ended stays `Pending`, the accept loop's drain never finishes,
 /// `serve` waits out its whole shutdown timeout and returns
-/// `ShutdownTimeout`. Deriving the protocol from the first bytes had no such
+/// `Stopped::TimedOut`. Deriving the protocol from the first bytes had no such
 /// window: the driver owned the wait and cancelled its own read.
 ///
 /// The client stream is held open across the assertion on purpose. Dropping it
@@ -3773,7 +4133,10 @@ fn mutual_tls_rejects_an_existing_incompatible_component() {
         crate::server::tls::document::apply_mutual_tls(&mut document),
         Err(crate::server::error::ServerError::MutualTlsConflict)
     ));
-    assert!(document.security.is_empty());
+    assert_eq!(
+        document.security,
+        [] as [kynos_openapi::SecurityRequirement; 0]
+    );
 }
 
 /// Mutual TLS adds itself to the document `prepare` hands the bound server,
@@ -3813,6 +4176,60 @@ async fn mutual_tls_refuses_a_service_a_connection_still_shares() {
         ))
     ));
     drop(connection);
+}
+
+/// A clone of the service shares its mounted reference, which mutual TLS
+/// would render again behind the clone's own document, so `prepare` refuses
+/// before binding; without a reference the clone keeps its own document.
+#[cfg(all(feature = "tls", feature = "docs"))]
+#[tokio::test]
+async fn mutual_tls_refuses_a_service_a_clone_shares_a_reference_with() {
+    let issued = authority();
+    let tls = || {
+        let client_authentication = crate::server::tls::ClientCertificateConfig::from_pem_roots(
+            issued.certificate.as_bytes(),
+        )
+        .expect("CA parses");
+        crate::server::tls::TlsConfig::from_pem(
+            issued.server.certificate.as_bytes(),
+            issued.server.key.as_bytes(),
+        )
+        .expect("server identity parses")
+        .require_client_certificate(client_authentication)
+    };
+    let referenced = crate::Router::<()>::new()
+        .docs(crate::router::docs::Docs::scalar())
+        .build(())
+        .expect("a describable router");
+    let clone = referenced.clone();
+
+    let error = crate::server::Server::new(referenced)
+        .tls(tls())
+        .bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .prepare()
+        .await
+        .expect_err("a clone still serves the reference");
+    assert!(matches!(error, crate::Error::DescriptionShared), "{error}");
+    drop(clone);
+
+    let unreferenced = crate::Router::<()>::new()
+        .build(())
+        .expect("a describable router");
+    let clone = unreferenced.clone();
+    let bound = crate::server::Server::new(unreferenced)
+        .tls(tls())
+        .bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .prepare()
+        .await
+        .expect("no reference to share");
+    let declares_mutual_tls = |document: &kynos_openapi::Document| {
+        document
+            .to_json()
+            .expect("a serializable document")
+            .contains(crate::server::tls::document::MUTUAL_TLS_NAME)
+    };
+    assert!(declares_mutual_tls(bound.openapi()));
+    assert!(!declares_mutual_tls(clone.openapi()));
 }
 
 /// A mounted reference serves the description the bound server reports,
@@ -4532,7 +4949,7 @@ async fn tls_server(
     std::net::SocketAddr,
     String,
     tokio::sync::oneshot::Sender<()>,
-    tokio::task::JoinHandle<crate::error::Result<()>>,
+    tokio::task::JoinHandle<crate::error::Result<crate::server::lifecycle::Stopped>>,
 ) {
     tls_server_with(service, |server| server).await
 }
@@ -4546,7 +4963,7 @@ async fn tls_server_with(
     std::net::SocketAddr,
     String,
     tokio::sync::oneshot::Sender<()>,
-    tokio::task::JoinHandle<crate::error::Result<()>>,
+    tokio::task::JoinHandle<crate::error::Result<crate::server::lifecycle::Stopped>>,
 ) {
     let issued = authority();
     let tls = crate::server::tls::TlsConfig::from_pem(
@@ -4677,7 +5094,7 @@ async fn resumption_server(
     std::net::SocketAddr,
     Authority,
     tokio::sync::oneshot::Sender<()>,
-    tokio::task::JoinHandle<crate::error::Result<()>>,
+    tokio::task::JoinHandle<crate::error::Result<crate::server::lifecycle::Stopped>>,
 ) {
     let issued = authority();
     let (address, shutdown_sender, server) = resumption_replica(&issued, resumption, mutual).await;
@@ -4696,7 +5113,7 @@ async fn resumption_replica(
 ) -> (
     std::net::SocketAddr,
     tokio::sync::oneshot::Sender<()>,
-    tokio::task::JoinHandle<crate::error::Result<()>>,
+    tokio::task::JoinHandle<crate::error::Result<crate::server::lifecycle::Stopped>>,
 ) {
     let mut tls = crate::server::tls::TlsConfig::from_pem(
         issued.server.certificate.as_bytes(),
@@ -6352,6 +6769,14 @@ const CONFIGURATION_REFUSALS: &[(&str, &str)] = &[
         "HTTP/2 idle_timeout must be non-zero when enabled",
     ),
     (
+        "server/request_body.rs",
+        "request_body_idle_timeout is off, so the router must not declare its 408: build it with declare_body_stall(false)",
+    ),
+    (
+        "server/request_body.rs",
+        "the router was built with declare_body_stall(false), so the 408 request_body_idle_timeout answers with is undeclared: set request_body_idle_timeout(None)",
+    ),
+    (
         "server/tcp.rs",
         "TCP keepalive durations must be between 1 and 32767 seconds",
     ),
@@ -6625,7 +7050,7 @@ async fn configured_server(
 ) -> (
     std::net::SocketAddr,
     tokio::sync::oneshot::Sender<()>,
-    tokio::task::JoinHandle<crate::error::Result<()>>,
+    tokio::task::JoinHandle<crate::error::Result<crate::server::lifecycle::Stopped>>,
 ) {
     let (shutdown_sender, shutdown_receiver) = tokio::sync::oneshot::channel();
     let bound = configure(crate::server::Server::new(test_service()))
@@ -7014,7 +7439,7 @@ mod request_body_idle {
     use std::time::Duration;
 
     use crate::{
-        server::request_body::validate_request_body_idle_timeout,
+        server::request_body::{validate_body_stall, validate_request_body_idle_timeout},
         server::{Server, error::ServerError},
     };
 
@@ -7056,6 +7481,67 @@ mod request_body_idle {
         validate_request_body_idle_timeout(None).expect("waiting indefinitely is a decision");
         validate_request_body_idle_timeout(Some(Duration::from_nanos(1)))
             .expect("any positive limit is accepted");
+    }
+
+    /// The timer and the router's declaration of the 408 it sends agree, or
+    /// the document is wrong about every operation reading a body.
+    #[test]
+    fn a_timer_disagreeing_with_the_declared_stall_is_refused() {
+        let refusal = |declared, timeout| match validate_body_stall(declared, timeout) {
+            Err(ServerError::InvalidConfiguration(reason)) => Some(reason),
+            Err(other) => panic!("refused as {other:?}"),
+            Ok(()) => None,
+        };
+
+        let declared_but_off = refusal(true, None).expect("a 408 nothing sends is refused");
+        assert!(
+            declared_but_off.contains("declare_body_stall(false)"),
+            "{declared_but_off}"
+        );
+        let omitted_but_on =
+            refusal(false, Some(Duration::from_secs(1))).expect("an undeclared 408 is refused");
+        assert!(
+            omitted_but_on.contains("request_body_idle_timeout(None)"),
+            "{omitted_but_on}"
+        );
+        assert_eq!(refusal(true, Some(Duration::from_secs(1))), None);
+        assert_eq!(refusal(false, None), None);
+    }
+
+    /// `prepare` and `serve_io` refuse it, before a socket is bound or a
+    /// stream is read.
+    #[tokio::test]
+    async fn a_server_with_no_timer_refuses_a_service_declaring_the_stall() {
+        let error = Server::new(super::test_service())
+            .request_body_idle_timeout(None)
+            .bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .prepare()
+            .await
+            .expect_err("the default router declares the stall");
+        assert!(
+            matches!(
+                error,
+                crate::Error::Server(ServerError::InvalidConfiguration(reason))
+                    if reason.contains("declare_body_stall(false)")
+            ),
+            "{error}"
+        );
+
+        let service = super::test_service().with_body_stall(false);
+        let (io, _peer) = tokio::io::duplex(64);
+        let connection = crate::extract::connection::Connection::from_peer(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+            std::net::SocketAddr::from(([127, 0, 0, 1], 2)),
+        );
+        let refused = Server::new(service).serve_io(io, connection).err();
+        assert!(
+            matches!(
+                refused,
+                Some(crate::Error::Server(ServerError::InvalidConfiguration(reason)))
+                    if reason.contains("request_body_idle_timeout(None)")
+            ),
+            "a service declaring no stall under the default timer is refused"
+        );
     }
 
     /// `prepare` refuses what the validator refuses, rather than binding with it.
@@ -7279,7 +7765,7 @@ mod request_body_idle {
     ) -> (
         std::net::SocketAddr,
         tokio::sync::oneshot::Sender<()>,
-        tokio::task::JoinHandle<crate::error::Result<()>>,
+        tokio::task::JoinHandle<crate::error::Result<crate::server::lifecycle::Stopped>>,
     ) {
         idle_timed_server_over(reading_service(), idle).await
     }
@@ -7292,10 +7778,11 @@ mod request_body_idle {
     ) -> (
         std::net::SocketAddr,
         tokio::sync::oneshot::Sender<()>,
-        tokio::task::JoinHandle<crate::error::Result<()>>,
+        tokio::task::JoinHandle<crate::error::Result<crate::server::lifecycle::Stopped>>,
     ) {
         let (shutdown_sender, shutdown_receiver) = tokio::sync::oneshot::channel();
-        let bound = Server::new(service)
+        // Declaring the stall exactly where the timer sends it.
+        let bound = Server::new(service.with_body_stall(idle.is_some()))
             .request_body_idle_timeout(idle)
             .bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .graceful_shutdown(crate::server::shutdown::Shutdown::on(async move {
@@ -7681,10 +8168,22 @@ mod on_paused_clock {
 
     /// A wait on a tokio timer passes at once in real time, and is measured
     /// on the paused clock, which is running again afterwards.
+    ///
+    /// The thread stalls between building the wait and running it, as a
+    /// loaded host preempts it, and the hour measured is still the hour: the
+    /// timer is set when the wait is first polled, on the paused clock, where
+    /// `tokio::time::sleep` called here would fix its deadline on the running
+    /// one and lose the stall from the hour.
+    ///
+    /// Its guard never expires, so how long the host takes to reach the
+    /// timer is no input to the outcome; nextest's slow-timeout bounds a
+    /// wait the timer fails to end, and the sibling test holds the guard.
     #[tokio::test]
     async fn an_hour_on_a_timer_is_measured_and_the_clock_resumed() {
         let hour = Duration::from_secs(60 * 60);
-        let ((), waited) = on_paused_clock(tokio::time::sleep(hour), Duration::from_secs(10))
+        let wait = async move { tokio::time::sleep(hour).await };
+        std::thread::sleep(Duration::from_millis(5));
+        let ((), waited) = on_paused_clock(wait, Duration::MAX)
             .await
             .expect("the timer ends the wait");
 
@@ -8050,7 +8549,7 @@ mod proxy_protocol {
     ) -> (
         SocketAddr,
         tokio::sync::oneshot::Sender<()>,
-        tokio::task::JoinHandle<crate::error::Result<()>>,
+        tokio::task::JoinHandle<crate::error::Result<crate::server::lifecycle::Stopped>>,
     ) {
         let (shutdown_sender, shutdown_receiver) = tokio::sync::oneshot::channel();
         let bound = configure(crate::server::Server::new(peer_service()))
@@ -8101,7 +8600,7 @@ mod proxy_protocol {
     #[cfg(feature = "http1")]
     async fn stop(
         shutdown: tokio::sync::oneshot::Sender<()>,
-        server: tokio::task::JoinHandle<crate::error::Result<()>>,
+        server: tokio::task::JoinHandle<crate::error::Result<crate::server::lifecycle::Stopped>>,
     ) {
         let _ = shutdown.send(());
         server
@@ -8281,4 +8780,14 @@ fn assert_send_sync<T: Send + Sync>() {}
 fn a_server_and_its_shutdown_trigger_are_send_and_sync() {
     assert_send_sync::<super::shutdown::Shutdown>();
     assert_send_sync::<super::Server<()>>();
+}
+
+/// A trigger's waits can be awaited on a spawned task.
+#[test]
+fn a_shutdown_triggers_waits_are_send() {
+    fn assert_send<T: Send>(_: T) {}
+
+    let shutdown = super::shutdown::Shutdown::on(async {});
+    assert_send(shutdown.begun());
+    assert_send(shutdown.forced());
 }

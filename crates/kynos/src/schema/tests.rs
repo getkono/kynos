@@ -1,6 +1,11 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    num::{
+        NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroU8, NonZeroU16, NonZeroU32,
+        NonZeroU64,
+    },
     sync::Arc,
 };
 
@@ -101,6 +106,67 @@ fn the_wide_integers_state_no_bound_they_cannot_state_exactly() {
     assert_eq!(object_of::<i64>().maximum, None);
     assert_eq!(object_of::<u64>().minimum, Some(0.0));
     assert_eq!(object_of::<u64>().maximum, None);
+}
+
+/// An unsigned `NonZero` raises its base's `minimum` to one and keeps the rest,
+/// so `NonZeroU64` still states no maximum.
+#[test]
+fn an_unsigned_nonzero_is_its_base_from_one() {
+    fn from_one<T: Schema, Base: Schema>() {
+        let mut expected = object_of::<Base>();
+        expected.minimum = Some(1.0);
+        assert_eq!(object_of::<T>(), expected);
+    }
+
+    from_one::<NonZeroU8, u8>();
+    from_one::<NonZeroU16, u16>();
+    from_one::<NonZeroU32, u32>();
+    from_one::<NonZeroU64, u64>();
+    assert_eq!(object_of::<NonZeroU64>().maximum, None);
+}
+
+/// A signed `NonZero` keeps its base's range, which zero sits inside, and cuts
+/// zero out with `not`.
+#[test]
+fn a_signed_nonzero_is_its_base_without_zero() {
+    fn without_zero<T: Schema, Base: Schema>() {
+        let mut expected = object_of::<Base>();
+        let zero = SchemaObject {
+            const_value: Some(serde_json::Value::from(0)),
+            ..SchemaObject::default()
+        };
+        expected.not = Some(Box::new(OpenApiSchema::Object(Box::new(zero))));
+        assert_eq!(object_of::<T>(), expected);
+    }
+
+    without_zero::<NonZeroI8, i8>();
+    without_zero::<NonZeroI16, i16>();
+    without_zero::<NonZeroI32, i32>();
+    without_zero::<NonZeroI64, i64>();
+
+    let emitted = serde_json::to_value(schema_of::<NonZeroI8>()).expect("a schema serializes");
+    let wire = serde_json::json!({
+        "type": "integer",
+        "format": "int8",
+        "minimum": -128.0,
+        "maximum": 127.0,
+        "not": { "const": 0 },
+    });
+    assert_eq!(emitted, wire);
+}
+
+/// The zero each `NonZero` schema excludes is the one value serde and `FromStr`
+/// refuse, so the schema and the decoder agree on it.
+#[test]
+fn a_nonzero_refuses_the_zero_its_schema_excludes() {
+    assert!(serde_json::from_str::<NonZeroU32>("0").is_err());
+    assert!(serde_json::from_str::<NonZeroI64>("0").is_err());
+    assert!("0".parse::<NonZeroU8>().is_err());
+    assert!("0".parse::<NonZeroI16>().is_err());
+    assert_eq!(
+        serde_json::to_value(NonZeroU32::MIN).ok(),
+        Some(serde_json::Value::from(1))
+    );
 }
 
 #[test]
@@ -501,6 +567,14 @@ fn every_standard_type_the_docs_promise_is_describable() {
     describable::<u16>();
     describable::<u32>();
     describable::<u64>();
+    describable::<NonZeroI8>();
+    describable::<NonZeroI16>();
+    describable::<NonZeroI32>();
+    describable::<NonZeroI64>();
+    describable::<NonZeroU8>();
+    describable::<NonZeroU16>();
+    describable::<NonZeroU32>();
+    describable::<NonZeroU64>();
     describable::<f32>();
     describable::<f64>();
     describable::<()>();
@@ -508,6 +582,14 @@ fn every_standard_type_the_docs_promise_is_describable() {
     describable::<Option<String>>();
     describable::<Box<u32>>();
     describable::<Arc<u32>>();
+    describable::<&u32>();
+    describable::<Cow<'_, u32>>();
+    // Over unsized `T` too, as serde reads each of them.
+    describable::<&str>();
+    describable::<Cow<'_, str>>();
+    describable::<Box<str>>();
+    describable::<Arc<str>>();
+    describable::<Box<[u8]>>();
 
     describable::<Vec<String>>();
     describable::<VecDeque<String>>();
@@ -604,6 +686,14 @@ fn every_shipped_scalar_is_a_parameter_value() {
     param_value::<u16>();
     param_value::<u32>();
     param_value::<u64>();
+    param_value::<NonZeroI8>();
+    param_value::<NonZeroI16>();
+    param_value::<NonZeroI32>();
+    param_value::<NonZeroI64>();
+    param_value::<NonZeroU8>();
+    param_value::<NonZeroU16>();
+    param_value::<NonZeroU32>();
+    param_value::<NonZeroU64>();
     param_value::<f32>();
     param_value::<f64>();
 
@@ -659,6 +749,14 @@ fn each_standard_scalar_writes_its_format_and_reads_it_back() {
     carries_as(&u16::MAX, "65535", Some("uint16"));
     carries_as(&u32::MAX, "4294967295", Some("uint32"));
     carries_as(&u64::MAX, "18446744073709551615", Some("uint64"));
+    carries_as(&NonZeroI8::MIN, "-128", Some("int8"));
+    carries_as(&NonZeroI16::MIN, "-32768", Some("int16"));
+    carries_as(&NonZeroI32::MIN, "-2147483648", Some("int32"));
+    carries_as(&NonZeroI64::MIN, "-9223372036854775808", Some("int64"));
+    carries_as(&NonZeroU8::MAX, "255", Some("uint8"));
+    carries_as(&NonZeroU16::MAX, "65535", Some("uint16"));
+    carries_as(&NonZeroU32::MAX, "4294967295", Some("uint32"));
+    carries_as(&NonZeroU64::MAX, "18446744073709551615", Some("uint64"));
     // No exponent even far from one, which a JSON number would also admit.
     carries_as(
         &1.0e30_f32,
@@ -929,21 +1027,23 @@ mod unchecked_is_transparent {
 /// of two reports at one location.
 mod checking {
     use std::{
+        borrow::Cow,
         collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+        num::{NonZeroI8, NonZeroI16, NonZeroU8, NonZeroU32, NonZeroU64},
         sync::Arc,
     };
 
     use crate::{
         __private::constraints::{aliased, is_multiple, max_length, minimum, unique_items},
         schema::{
-            MapKey, Schema,
-            constraints::{Items, Pointer, Textual, UniqueItems, Violations},
+            MapKey, Nullable, Schema,
+            constraints::{Items, Numeric, Pointer, Textual, UniqueItems, Violations},
             registry::Registry,
         },
     };
 
     /// A value whose only bound is that it is never `0`, reported at `at`.
-    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
     struct NonZero(u8);
 
     impl Schema for NonZero {
@@ -982,6 +1082,17 @@ mod checking {
     #[test]
     fn every_container_descends_into_what_it_holds() {
         assert_eq!(located(&Some(NonZero(0))), ["/v/inner"]);
+        assert_eq!(located(&&NonZero(0)), ["/v/inner"]);
+        assert_eq!(located(&Cow::Borrowed(&NonZero(0))), ["/v/inner"]);
+        assert_eq!(located(&Cow::<NonZero>::Owned(NonZero(0))), ["/v/inner"]);
+        assert_eq!(
+            located::<Box<[NonZero]>>(&Box::from([NonZero(0)])),
+            ["/v/0/inner"]
+        );
+        assert_eq!(
+            located::<Arc<[NonZero]>>(&Arc::from([NonZero(1), NonZero(0)])),
+            ["/v/1/inner"]
+        );
         assert_eq!(
             located(&VecDeque::from([NonZero(1), NonZero(0)])),
             ["/v/1/inner"]
@@ -1008,6 +1119,33 @@ mod checking {
 
         assert_eq!(Box::new("ab".to_owned()).text(), Some("ab"));
         assert_eq!(Arc::new("ab".to_owned()).text(), Some("ab"));
+    }
+
+    /// A numeric bound on a `NonZero` field holds the integer it carries, so
+    /// `#[schema(maximum = 10)] NonZeroU32` checks both sides of its range.
+    #[test]
+    fn a_nonzero_is_bounded_as_the_integer_it_holds() {
+        assert_eq!(NonZeroU8::MAX.number(), Some(255.0));
+        assert_eq!(NonZeroI8::MIN.number(), Some(-128.0));
+        assert_eq!(NonZeroU64::MIN.number(), Some(1.0));
+
+        let mut violations = Violations::new();
+        minimum(
+            &NonZeroU32::MIN,
+            2.0,
+            Pointer::root().member("n"),
+            &mut violations,
+        );
+        minimum(
+            &NonZeroI16::MIN,
+            -1.0,
+            Pointer::root().member("m"),
+            &mut violations,
+        );
+        assert_eq!(
+            violations.into_failures().into_keys().collect::<Vec<_>>(),
+            ["/m", "/n"]
+        );
     }
 
     #[test]
@@ -1166,6 +1304,38 @@ mod checking {
         assert!(violations.is_empty());
     }
 
+    /// A merge-patch member's bounds are its value's: one sent is checked as
+    /// `T` is, and one left out or sent as `null` breaks none, through the
+    /// member's own check and through each keyword trait alike.
+    #[test]
+    fn a_nullable_is_checked_only_when_it_holds_a_value() {
+        assert_eq!(located(&Nullable::Value(NonZero(0))), ["/v/inner"]);
+        assert!(failures(&Nullable::<NonZero>::Absent).is_empty());
+        assert!(failures(&Nullable::<NonZero>::Null).is_empty());
+
+        let long = |member: &Nullable<String>| {
+            let mut violations = Violations::new();
+            max_length(member, 1, Pointer::root(), &mut violations);
+            !violations.is_empty()
+        };
+        assert!(long(&Nullable::Value("ab".to_owned())));
+        assert!(!long(&Nullable::Null));
+        assert!(!long(&Nullable::Absent));
+
+        let small = |member: &Nullable<u8>| {
+            let mut violations = Violations::new();
+            minimum(member, 1.0, Pointer::root(), &mut violations);
+            !violations.is_empty()
+        };
+        assert!(small(&Nullable::Value(0)));
+        assert!(!small(&Nullable::Null));
+
+        assert_eq!(Nullable::Value(vec![1, 1]).item_count(), Some(2));
+        assert_eq!(Nullable::Value(vec![1, 1]).has_unique_items(), Some(false));
+        assert_eq!(Nullable::<Vec<u8>>::Null.item_count(), None);
+        assert_eq!(Nullable::<Vec<u8>>::Absent.has_unique_items(), None);
+    }
+
     #[test]
     fn the_first_report_at_a_location_is_the_one_kept() {
         let mut violations = Violations::new();
@@ -1263,4 +1433,88 @@ fn an_instantiation_is_named_from_every_argument_or_not_at_all() {
     );
     assert_eq!(mangled("Pair", &[named("User"), None]), None);
     assert_eq!(mangled("Pair", &[None, named("User")]), None);
+}
+
+/// `Nullable`'s three states, read from JSON as RFC 7396 §2 tells them apart,
+/// and the one schema it shares with `Option`.
+mod merge_patch {
+    use std::sync::Arc;
+
+    use crate::schema::{Nullable, Schema, constraints::ConstraintProblem};
+
+    use super::schema_of;
+
+    #[derive(Debug, serde::Deserialize)]
+    struct Defaulted {
+        #[serde(default)]
+        notes: Nullable<String>,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    struct Undefaulted {
+        notes: Nullable<String>,
+    }
+
+    fn read<T: serde::de::DeserializeOwned>(json: &str) -> T {
+        serde_json::from_str(json).expect("the patch reads")
+    }
+
+    #[test]
+    fn a_defaulted_member_reads_left_out_null_and_a_value_apart() {
+        assert_eq!(read::<Defaulted>("{}").notes, Nullable::Absent);
+        assert_eq!(read::<Defaulted>(r#"{"notes":null}"#).notes, Nullable::Null);
+        assert_eq!(
+            read::<Defaulted>(r#"{"notes":"hi"}"#).notes,
+            Nullable::Value("hi".to_owned())
+        );
+    }
+
+    /// serde hands a missing member to its type as `null`, so without a
+    /// default a member left out reads as one sent as `null`: the clearing a
+    /// patch never asked for, and why the derive refuses the form.
+    #[test]
+    fn an_undefaulted_member_left_out_reads_as_null() {
+        assert_eq!(read::<Undefaulted>("{}").notes, Nullable::Null);
+    }
+
+    #[test]
+    fn applying_a_member_follows_rfc_7396() {
+        let applied = |member: Nullable<u8>| {
+            let mut target = Some(1);
+            member.apply_to(&mut target);
+            target
+        };
+        assert_eq!(applied(Nullable::Absent), Some(1));
+        assert_eq!(applied(Nullable::Null), None);
+        assert_eq!(applied(Nullable::Value(2)), Some(2));
+    }
+
+    #[test]
+    fn a_nullable_is_described_and_answers_as_an_option_does() {
+        struct Limited;
+
+        impl Schema for Limited {
+            const CONSTRAINT_PROBLEM: Option<ConstraintProblem> = Some(ConstraintProblem::of_type(
+                "https://errors.example.com/limit",
+            ));
+
+            fn schema(registry: &mut crate::schema::registry::Registry) -> kynos_openapi::Schema {
+                u8::schema(registry)
+            }
+        }
+
+        assert_eq!(
+            schema_of::<Nullable<String>>(),
+            schema_of::<Option<String>>()
+        );
+        assert_eq!(
+            schema_of::<Nullable<Arc<u8>>>(),
+            schema_of::<Option<Arc<u8>>>()
+        );
+        assert_eq!(
+            Nullable::<Limited>::CONSTRAINT_PROBLEM,
+            Limited::CONSTRAINT_PROBLEM
+        );
+        assert_eq!(<Nullable<Limited> as Schema>::name(), None);
+    }
 }

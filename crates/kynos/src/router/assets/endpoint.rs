@@ -214,7 +214,7 @@ impl<C: Send + Sync + 'static> Endpoint<C> for AssetEndpoint {
     }
 
     fn describe(&self, operation: &mut OperationCx<'_>) {
-        operation.set_operation_id(&self.operation_id);
+        operation.set_derived_operation_id(&self.operation_id);
         operation.set_summary(format!("Serves {}", self.asset.path()));
 
         let mut responses = kynos_openapi::Responses::new()
@@ -265,6 +265,10 @@ impl<C: Send + Sync + 'static> Endpoint<C> for AssetEndpoint {
         self.declare_response_headers(operation);
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn call(&self, request: Request, context: &C) -> Response {
         let _ = context;
 
@@ -298,6 +302,11 @@ impl<C: Send + Sync + 'static> Endpoint<C> for AssetEndpoint {
             &requested,
             &request,
         )
+    }
+
+    /// An asset is served from the head alone.
+    fn __reads_body(&self) -> bool {
+        false
     }
 }
 

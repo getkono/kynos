@@ -11,11 +11,13 @@ help: the trait `kynos::extract::body::protobuf::Message` is not implemented for
    | ^^^^^^^^^^^^^^
    = note: derive it beside the protobuf derive: `#[derive(prost::Message, kynos::ProtobufMessage)]`
    = note: `Reading` implements similarly named trait `prost::Message`, but not `kynos::extract::body::protobuf::Message`
-help: the trait `FromRequest<C>` is implemented for `Protobuf<T>`
+help: the trait `FromRequest<C>` is conditionally implemented for `Protobuf<T>`
   --> src/extract/body/protobuf.rs
    |
    | impl<C: Sync, T: Message + Schema + Send> FromRequest<C> for Protobuf<T> {
-   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   | ^^^^^^^^^^^^^^^^^-------^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |                  |
+   |                  unsatisfied requirement introduced here: `Reading: kynos::extract::body::protobuf::Message`
    = note: required for `Protobuf<Reading>` to implement `FromRequest<()>`
 note: required by a bound in `from_request`
   --> tests/ui/traits/protobuf_message.rs:18:23

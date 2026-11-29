@@ -32,6 +32,30 @@
         "responses": {
           "200": {
             "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "description": "How a cache may reuse the stream: `no-cache`, so none replays it unrevalidated, unless a policy over the operation sends its own",
+                "required": true,
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "X-Accel-Buffering": {
+                "description": "Whether an nginx may buffer the stream: `no`, so it passes each event on as it is written, unless a policy over the operation sends its own",
+                "required": true,
+                "content": {
+                  "text/plain": {
+                    "schema": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
             "content": {
               "text/event-stream": {
                 "itemSchema": {
@@ -82,28 +106,6 @@
         "responses": {
           "400": {
             "description": "Bad Request",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/Problem"
-                    },
-                    {
-                      "properties": {
-                        "type": {
-                          "type": "string",
-                          "const": "about:blank"
-                        }
-                      }
-                    }
-                  ]
-                }
-              }
-            }
-          },
-          "408": {
-            "description": "Request Timeout",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -227,6 +229,28 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Reading"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Request Timeout",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "about:blank"
+                        }
+                      }
+                    }
+                  ]
                 }
               }
             }
