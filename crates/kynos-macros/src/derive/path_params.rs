@@ -2,11 +2,15 @@
 
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{quote, quote_spanned};
-use syn::{DeriveInput, spanned::Spanned};
+use syn::{DeriveInput, FieldsNamed, spanned::Spanned};
 
 use crate::derive::{
+    attribute::field_args,
     common::{NameCase, named_fields, names_const, reject_duplicate_names, wire_names},
-    params::{Param, check_field, constraint_types_body, construct, decode_field, parameters_body},
+    params::{
+        Param, check_field, constraint_problems_body, construct, decode_field,
+        describe::parameters_body, group_problem,
+    },
 };
 
 /// A path variable is always captured, and an absent one would render as an
@@ -22,16 +26,48 @@ fn reject_optional(params: &[Param<'_>]) -> syn::Result<()> {
     }
 }
 
+/// `#[param(explode)]`, `default` and `flatten` are the query group's: a path
+/// variable is one value, always captured, named by the template.
+fn reject_query_keys(fields: &FieldsNamed) -> syn::Result<()> {
+    for field in &fields.named {
+        let args = field_args(field, "param")?;
+        if let Some(flag) = args.explode {
+            return Err(syn::Error::new(
+                flag.span(),
+                "`explode` says how a query list's items are carried, and a path parameter is \
+                 one value. Only a `QueryParams` group's `Vec<T>` field takes it",
+            ));
+        }
+        if let Some(default) = args.default {
+            return Err(syn::Error::new(
+                default.span(),
+                "a path parameter is always captured, so a `default` would never be read. Only \
+                 a `QueryParams` group's field takes it",
+            ));
+        }
+        if let Some(flatten) = args.flatten {
+            return Err(syn::Error::new(
+                flatten.span(),
+                "each path parameter is a variable the route template names, so no group can be \
+                 flattened into a path group. Only a `QueryParams` group's field takes `flatten`",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn expand_inner(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let fields = named_fields(input, "PathParams")?;
     let names = wire_names(input, fields, "param")?;
+    reject_query_keys(fields)?;
     reject_duplicate_names(fields, &names, "path parameter", NameCase::Sensitive)?;
 
     let name = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let names_item = names_const(&names);
 
-    let params = Param::pair(fields, &names);
+    let group = group_problem(input)?;
+    let params = Param::pair(fields, &names, group.as_ref());
     reject_optional(&params)?;
     let rejection = quote!(::kynos::error::rejection::PathRejection);
 
@@ -56,7 +92,7 @@ pub(crate) fn expand_inner(input: &DeriveInput) -> syn::Result<proc_macro2::Toke
     let value = construct(&params);
 
     let parameters = parameters_body(&params, &quote!(::kynos::openapi::ParameterIn::Path), true);
-    let constraint_types = constraint_types_body(&params);
+    let constraint_problems = constraint_problems_body(&params);
     let encode = encode_body(&params);
 
     Ok(quote! {
@@ -71,9 +107,16 @@ pub(crate) fn expand_inner(input: &DeriveInput) -> syn::Result<proc_macro2::Toke
                 #parameters
             }
 
-            fn constraint_types() -> ::std::vec::Vec<&'static str> {
-                #constraint_types
+            fn constraint_problems(
+            ) -> ::std::vec::Vec<::kynos::schema::constraints::ConstraintProblem> {
+                #constraint_problems
             }
+        }
+
+        impl #impl_generics ::kynos::extract::params::path::PathInput
+            for #name #ty_generics #where_clause
+        {
+            type Binding = ::kynos::extract::params::path::Named<Self>;
         }
 
         impl #impl_generics ::kynos::extract::params::path::DecodePath

@@ -10,12 +10,16 @@ use std::collections::HashSet;
 use super::install::record_accept_query;
 use super::install::{catches, install_preflight, invalid};
 use super::{
-    Arc, Dispatch, EndpointTerminal, ErasedInterceptor, HashMap, Mounted, PanicPolicy, PathEntry,
-    Result, Router, RouterError, Service, TrailingSlashPolicy, dispatch,
+    Arc, Dispatch, EndpointTerminal, ErasedInterceptor, HashMap, PanicPolicy, PathEntry, Result,
+    Router, RouterError, Service, TrailingSlashPolicy, dispatch,
 };
 
 #[cfg(feature = "docs")]
 use super::docs;
+use crate::{
+    extract::link::{Links, Targets},
+    router::operation::OperationIdCase,
+};
 
 impl<C, P: PanicPolicy, I, S> Router<C, P, I, S> {
     /// Finalizes the router into something servable.
@@ -34,8 +38,8 @@ impl<C, P: PanicPolicy, I, S> Router<C, P, I, S> {
     where
         C: Send + Sync + 'static,
     {
-        let described = self.describe()?;
-        let linked = described.linked;
+        let mut described = self.describe()?;
+        let linked = std::mem::take(&mut described.linked);
         let document = described.into_document()?;
 
         // After the document and every violation: the reference describes its
@@ -66,25 +70,24 @@ impl<C, P: PanicPolicy, I, S> Router<C, P, I, S> {
             )?;
 
             let method = mounted.endpoint.method();
-            let described = document
-                .paths
-                .items
-                .get(&key)
-                .and_then(|item| item.operation(method));
-            let operation_id = described
-                .and_then(|operation| operation.operation_id.clone())
-                .unwrap_or_default();
+            let item = document.paths.items.get(&key);
+            let described = item.and_then(|item| item.operation(method));
+            let operation_id = described.and_then(|operation| operation.operation_id.as_deref());
             let secured = described.is_some_and(declares_security);
 
-            let interceptors = covering(&self.interceptors, self.guard_first, &mounted);
+            // The endpoint's guard among them where a scope asked for it first.
+            let guard = Arc::clone(&mounted.endpoint).guard_ahead();
+            let interceptors = mounted.covered_by(&self.interceptors, self.guard_first, guard);
 
             #[cfg(feature = "unchecked")]
-            let unchecked_layers = {
-                let mut layers = self.unchecked.layers.clone();
-                layers.extend(mounted.unchecked_layers);
-                layers
-            };
+            let unchecked_layers =
+                [self.unchecked.layers.clone(), mounted.unchecked_layers].concat();
 
+            // Where it describes a `HEAD`, the entry holding it.
+            let head = mounted
+                .endpoint
+                .described_head(OperationIdCase::AsWritten)
+                .and(item);
             let terminal = EndpointTerminal::new(mounted.endpoint);
             #[cfg(feature = "openapi32")]
             let terminal = terminal.with_accept_query(record_accept_query(
@@ -93,16 +96,19 @@ impl<C, P: PanicPolicy, I, S> Router<C, P, I, S> {
                 described,
             ));
 
-            paths[index].operations.push(dispatch::Served {
+            let served = dispatch::Served {
                 method,
-                operation_id,
+                matched: dispatch::Matched::intern(&paths[index].matched, operation_id),
                 terminal: Arc::new(terminal),
                 interceptors,
                 catch_panics: mounted.catch_panics || catches::<P>(),
                 secured,
                 #[cfg(feature = "unchecked")]
                 unchecked_layers,
-            });
+            };
+            paths[index]
+                .operations
+                .extend(super::head::with_head(served, head));
         }
 
         #[cfg(feature = "unchecked")]
@@ -132,17 +138,17 @@ impl<C, P: PanicPolicy, I, S> Router<C, P, I, S> {
         let dispatch = Arc::new(Dispatch {
             matcher,
             // Before `paths`, which moves into the dispatch.
-            links: linked.then(|| Arc::new(mounted_links(&paths))),
+            links: mounted_links(linked, &paths, &index_of),
             paths,
             context,
             observers: self.observers,
-            interceptors: self.interceptors,
+            interceptors: unrouted(self.interceptors),
             catch_panics: catches::<P>(),
             not_found: self.not_found.unwrap_or_default(),
             method_not_allowed,
             trailing_slashes: self.trailing_slashes.unwrap_or_default(),
             trusted_proxies: self.trusted_proxies.unwrap_or_default(),
-            problem_members: self.problem_members.map(|hook| hook.produce),
+            problems: self.problems.map(|hook| hook.policy),
             implemented,
         });
 
@@ -153,27 +159,18 @@ impl<C, P: PanicPolicy, I, S> Router<C, P, I, S> {
         });
         #[cfg(feature = "docs")]
         let service = service.with_published(published);
+        #[cfg(feature = "server")]
+        let service = service.with_body_stall(self.body_stall != Some(false));
         Ok(service)
     }
 }
 
-/// Every interceptor covering `mounted`, outermost first: the router's own,
-/// then the enclosing scopes', with the endpoint's guard among them where a
-/// scope asked for it first and the handler takes one.
-fn covering<C: Send + Sync + 'static>(
-    router: &[Arc<dyn ErasedInterceptor<C>>],
-    router_guard: Option<usize>,
-    mounted: &Mounted<C>,
+/// The root router's interceptors that run around a fallback: those covering
+/// a request whose body only they may read, since no handler reads this one.
+fn unrouted<C: 'static>(
+    router: Vec<Arc<dyn ErasedInterceptor<C>>>,
 ) -> Vec<Arc<dyn ErasedInterceptor<C>>> {
-    let mut interceptors = router.to_vec();
-    interceptors.extend(mounted.interceptors.iter().cloned());
-
-    if let Some(at) = super::guard_point(router_guard, router.len(), mounted.guard_at) {
-        if let Some(guard) = Arc::clone(&mounted.endpoint).guard_ahead() {
-            interceptors.insert(at, guard);
-        }
-    }
-    interceptors
+    super::covered(router, false)
 }
 
 /// Adds the routes no path template expresses to the match table.
@@ -208,11 +205,19 @@ fn install_unchecked<C>(
         let mut covering = interceptors.to_vec();
         covering.extend(route.interceptors.iter().cloned());
 
+        let entry = &mut paths[index];
         for method in &route.methods {
-            paths[index].operations.push(dispatch::Served {
+            entry.operations.push(dispatch::Served {
                 // Distinct per route and method, since interceptors key on it;
                 // `unchecked:` marks it as synthesized.
-                operation_id: format!("unchecked:{} {}", method.as_wire_str(), route.pattern),
+                matched: dispatch::Matched::intern(
+                    &entry.matched,
+                    Some(&format!(
+                        "unchecked:{} {}",
+                        method.as_wire_str(),
+                        route.pattern
+                    )),
+                ),
                 method: *method,
                 terminal: Arc::clone(&route.terminal),
                 interceptors: covering.clone(),
@@ -348,20 +353,18 @@ fn match_table_refusal(pattern: &str, error: matchit::InsertError) -> RouterErro
     }
 }
 
-/// Where each described operation is served, by `operationId`.
-///
-/// An operation without one, such as a synthesized preflight, is nothing a
-/// `Link` can name.
-fn mounted_links<C>(paths: &[PathEntry<C>]) -> crate::extract::link::Links {
-    let mut links = crate::extract::link::Links::default();
-    for entry in paths {
-        for operation in &entry.operations {
-            if !operation.operation_id.is_empty() {
-                links.insert(&operation.operation_id, entry.matched.0);
-            }
-        }
-    }
-    links
+/// Where each target a `Link` names is served, at the `paths` key `paths`
+/// interned for it; `None` where no operation links.
+fn mounted_links<C>(
+    linked: Targets,
+    paths: &[PathEntry<C>],
+    index_of: &HashMap<String, usize>,
+) -> Option<Arc<Links>> {
+    (!linked.is_empty()).then(|| {
+        Arc::new(Links::new(linked, |template| {
+            paths[index_of[template]].matched.0
+        }))
+    })
 }
 
 /// Whether `operation` declares a security requirement: a non-empty list does,

@@ -9,7 +9,10 @@
 use super::{Docs, DocsOperation, page};
 use crate::{
     Router,
-    router::{error::RouterError, operation::Tag},
+    router::{
+        error::RouterError,
+        operation::{OperationIdCase, Tag},
+    },
 };
 
 /// Every page, rendered with the values a caller would set.
@@ -391,6 +394,24 @@ fn an_override_replaces_the_fields_it_sets_on_its_own_half_alone() {
             Some("Read it in a browser")
         ],
     );
+}
+
+#[test]
+fn only_a_derived_operation_id_takes_the_routers_case() {
+    let document = Router::<()>::new()
+        .operation_id_case(OperationIdCase::LowerCamel)
+        .docs(
+            Docs::scalar()
+                .describe_description(DocsOperation::default().operation_id("get_openapi")),
+        )
+        .openapi()
+        .expect("a describable router");
+
+    assert_eq!(
+        described_at(&document, "/openapi.json")[0],
+        Some("get_openapi")
+    );
+    assert_eq!(described_at(&document, "/docs")[0], Some("docsDocs"));
 }
 
 #[test]

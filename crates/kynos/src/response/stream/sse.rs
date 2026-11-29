@@ -25,7 +25,7 @@ use crate::{
         codec::{ok, with_content_type},
         stream::records::RecordBuffer,
     },
-    schema::{Schema, registry::Registry},
+    schema::{Schema, SerdeTagged, registry::Registry},
 };
 
 /// A Server-Sent Events response.
@@ -43,21 +43,48 @@ use crate::{
 /// }
 /// ```
 ///
-/// `S` is a [`Stream`](super::Stream) of [`Event`]s, and that re-export is how a
-/// handler names it without a `futures-core` dependency of its own:
+/// `S` is a [`Stream`](super::Stream) of [`SseItem`]s, and that re-export is
+/// how a handler names it without a `futures-core` dependency of its own. A
+/// stream that cannot fail yields each [`Event`] as it is:
 ///
 /// ```no_run
-/// use std::convert::Infallible;
 /// use kynos::response::stream::{
 ///     Stream,
 ///     sse::{Event, Sse},
 /// };
 ///
 /// fn events(
-///     ticks: impl Stream<Item = Result<Event<u32>, Infallible>>,
-/// ) -> Sse<impl Stream<Item = Result<Event<u32>, Infallible>>> {
+///     ticks: impl Stream<Item = Event<u32>> + Send + 'static,
+/// ) -> Sse<impl Stream<Item = Event<u32>> + Send + 'static> {
 ///     Sse::new(ticks)
 /// }
+/// # fn answers(
+/// #     ticks: impl Stream<Item = Event<u32>> + Send + 'static,
+/// # ) -> impl kynos::response::IntoResponse + kynos::response::Responses {
+/// #     events(ticks)
+/// # }
+/// ```
+///
+/// One that can yields `Result<Event<T>, E>`, and its first `Err` ends the
+/// body there, since the status was sent with the head:
+///
+/// ```no_run
+/// use std::io;
+/// use kynos::response::stream::{
+///     Stream,
+///     sse::{Event, Sse},
+/// };
+///
+/// fn events(
+///     reads: impl Stream<Item = Result<Event<u32>, io::Error>> + Send + 'static,
+/// ) -> Sse<impl Stream<Item = Result<Event<u32>, io::Error>> + Send + 'static> {
+///     Sse::new(reads)
+/// }
+/// # fn answers(
+/// #     reads: impl Stream<Item = Result<Event<u32>, io::Error>> + Send + 'static,
+/// # ) -> impl kynos::response::IntoResponse + kynos::response::Responses {
+/// #     events(reads)
+/// # }
 /// ```
 ///
 /// # Disconnect and backpressure
@@ -252,6 +279,227 @@ impl<T> Event<T> {
     }
 }
 
+impl<T: SerdeTagged> Event<T> {
+    /// Creates an event named by its payload's serde tag.
+    ///
+    /// The name is the value serde writes the tag with, the renames applied,
+    /// read from `T`'s [`SerdeTagged`], which `#[derive(Schema)]` implements for an
+    /// internally or adjacently tagged enum and a struct carrying its own
+    /// `tag`. The tag is spelled once and the event's name cannot drift from
+    /// it, and a payload serde writes untagged does not compile.
+    ///
+    /// The event is a [`TaggedEvent`], which has no name of its own to set, so
+    /// a stream of them describes every name its events can carry.
+    ///
+    /// ```
+    /// use kynos::{
+    ///     Schema,
+    ///     response::stream::sse::{Event, SseItem},
+    /// };
+    /// use serde::Serialize;
+    ///
+    /// #[derive(Schema, Serialize)]
+    /// #[serde(tag = "kind", rename_all = "snake_case")]
+    /// enum ServerEvent {
+    ///     Tick { fingerprint: String },
+    ///     ShuttingDown,
+    /// }
+    ///
+    /// let tick = Event::tagged(ServerEvent::Tick {
+    ///     fingerprint: "0123456789abcdef".to_owned(),
+    /// })
+    /// .id("1");
+    /// let Ok(sent) = tick.into_event();
+    /// assert_eq!(sent.event.as_deref(), Some("tick"));
+    ///
+    /// let Ok(sent) = Event::tagged(ServerEvent::ShuttingDown).into_event();
+    /// assert_eq!(sent.event.as_deref(), Some("shutting_down"));
+    /// ```
+    ///
+    /// A payload serde writes untagged, here an externally tagged enum, has
+    /// no [`SerdeTagged`]; name its event with `Event::new(data).event(name)`:
+    ///
+    /// ```compile_fail
+    /// use kynos::{Schema, response::stream::sse::Event};
+    /// use serde::Serialize;
+    ///
+    /// #[derive(Schema, Serialize)]
+    /// enum ServerEvent {
+    ///     Tick { fingerprint: String },
+    /// }
+    ///
+    /// let _ = Event::tagged(ServerEvent::Tick {
+    ///     fingerprint: "0123456789abcdef".to_owned(),
+    /// });
+    /// ```
+    #[must_use]
+    pub fn tagged(data: T) -> TaggedEvent<T> {
+        TaggedEvent {
+            data,
+            id: None,
+            retry: None,
+            comment: None,
+        }
+    }
+}
+
+/// One Server-Sent Event named by its payload's serde tag, made by
+/// [`Event::tagged`].
+///
+/// Its name is always `data`'s [`SerdeTagged::variant`], so it has none of its own
+/// to set. That is what lets a stream of them describe its names: the `event`
+/// field of its `itemSchema` is an `enum` of `T`'s
+/// [`VARIANTS`](SerdeTagged::VARIANTS), and required, where an [`Event`]'s is any
+/// string it may omit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaggedEvent<T> {
+    /// The event payload, written as JSON, whose tag names the event.
+    pub data: T,
+    /// The event id, which a client returns as `Last-Event-ID` on reconnect.
+    pub id: Option<String>,
+    /// How long a client should wait before reconnecting.
+    ///
+    /// The format carries whole milliseconds, so any sub-millisecond remainder
+    /// is rounded up on the wire.
+    pub retry: Option<std::time::Duration>,
+    /// A comment sent before the event data, if any.
+    pub comment: Option<String>,
+}
+
+impl<T> TaggedEvent<T> {
+    /// Sets the event identifier.
+    #[must_use]
+    pub fn id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    /// Sets how long a client should wait before reconnecting.
+    ///
+    /// The format carries whole milliseconds, so any sub-millisecond remainder
+    /// is rounded up on the wire.
+    #[must_use]
+    pub fn retry(mut self, retry: std::time::Duration) -> Self {
+        self.retry = Some(retry);
+        self
+    }
+
+    /// Adds an SSE comment to this event.
+    #[must_use]
+    pub fn comment(mut self, comment: impl Into<String>) -> Self {
+        self.comment = Some(comment.into());
+        self
+    }
+}
+
+/// What an [`Sse`] stream yields: an [`Event`] or a [`TaggedEvent`], or a
+/// `Result` of either.
+///
+/// A bare event is a stream that cannot fail, so it needs no `Ok` around each
+/// item and no `Infallible` in its type. An `Err` ends the body after the
+/// last whole event, and is reported to the connection as the body's error.
+///
+/// Sealed: these four are the whole set.
+pub trait SseItem: sealed::Sealed {
+    /// The payload each event carries.
+    type Data;
+
+    /// The error that ends the stream; [`Infallible`](std::convert::Infallible)
+    /// for a bare event.
+    type Error: Into<BoxError>;
+
+    /// The event this item carries, or the error that ends the stream.
+    ///
+    /// # Errors
+    ///
+    /// The item's own error, which a bare event never has.
+    fn into_event(self) -> Result<Event<Self::Data>, Self::Error>;
+}
+
+/// Closes [`SseItem`], so another item shape cannot change what the existing
+/// ones mean.
+mod sealed {
+    /// The private supertrait, carrying what a stream of the item describes.
+    pub trait Sealed {
+        /// Every name an event of this item is sent under, or `None` where
+        /// the name is the stream's own to choose, or to leave out.
+        fn names() -> Option<&'static [&'static str]>;
+    }
+}
+
+impl<T> sealed::Sealed for Event<T> {
+    fn names() -> Option<&'static [&'static str]> {
+        None
+    }
+}
+
+impl<T, E> sealed::Sealed for Result<Event<T>, E> {
+    fn names() -> Option<&'static [&'static str]> {
+        None
+    }
+}
+
+impl<T: SerdeTagged> sealed::Sealed for TaggedEvent<T> {
+    fn names() -> Option<&'static [&'static str]> {
+        Some(T::VARIANTS)
+    }
+}
+
+impl<T: SerdeTagged, E> sealed::Sealed for Result<TaggedEvent<T>, E> {
+    fn names() -> Option<&'static [&'static str]> {
+        Some(T::VARIANTS)
+    }
+}
+
+impl<T> SseItem for Event<T> {
+    type Data = T;
+    type Error = std::convert::Infallible;
+
+    fn into_event(self) -> Result<Event<T>, Self::Error> {
+        Ok(self)
+    }
+}
+
+impl<T, E: Into<BoxError>> SseItem for Result<Event<T>, E> {
+    type Data = T;
+    type Error = E;
+
+    fn into_event(self) -> Self {
+        self
+    }
+}
+
+impl<T: SerdeTagged> SseItem for TaggedEvent<T> {
+    type Data = T;
+    type Error = std::convert::Infallible;
+
+    fn into_event(self) -> Result<Event<T>, Self::Error> {
+        Ok(self.named())
+    }
+}
+
+impl<T: SerdeTagged, E: Into<BoxError>> SseItem for Result<TaggedEvent<T>, E> {
+    type Data = T;
+    type Error = E;
+
+    fn into_event(self) -> Result<Event<T>, E> {
+        self.map(TaggedEvent::named)
+    }
+}
+
+impl<T: SerdeTagged> TaggedEvent<T> {
+    /// The event this one is sent as, named by its payload's variant.
+    fn named(self) -> Event<T> {
+        Event {
+            event: Some(self.data.variant().to_owned()),
+            data: self.data,
+            id: self.id,
+            retry: self.retry,
+            comment: self.comment,
+        }
+    }
+}
+
 /// The events, framed as the `text/event-stream` bytes that carry them.
 ///
 /// The stream is held boxed so that it can be polled without a projection:
@@ -313,11 +561,11 @@ fn heartbeat_record(comment: &str) -> bytes::Bytes {
     record.freeze()
 }
 
-impl<S, T, E> futures_core::Stream for Records<S>
+impl<S> futures_core::Stream for Records<S>
 where
-    S: futures_core::Stream<Item = Result<Event<T>, E>>,
-    T: serde::Serialize,
-    E: Into<BoxError>,
+    S: futures_core::Stream,
+    S::Item: SseItem,
+    <S::Item as SseItem>::Data: serde::Serialize,
 {
     type Item = Result<bytes::Bytes, BoxError>;
 
@@ -344,7 +592,11 @@ where
 
         // Events first: each resets the silence, so a busy stream sends no comment.
         match records.events.as_mut().poll_next(context) {
-            Poll::Ready(Some(Ok(event))) => {
+            Poll::Ready(Some(item)) => {
+                let event = match item.into_event() {
+                    Ok(event) => event,
+                    Err(error) => return Poll::Ready(Some(Err(error.into()))),
+                };
                 if let Some(keep_alive) = records.keep_alive.as_mut() {
                     keep_alive.restart();
                 }
@@ -353,7 +605,6 @@ where
                     records.buffer.record(|record| encode(record, data, &event)),
                 ));
             }
-            Poll::Ready(Some(Err(error))) => return Poll::Ready(Some(Err(error.into()))),
             Poll::Ready(None) => return Poll::Ready(None),
             Poll::Pending => {}
         }
@@ -450,11 +701,11 @@ fn field(record: &mut bytes::BytesMut, name: &str, value: &[u8]) {
     push(rest);
 }
 
-impl<S, T, E> IntoResponse for Sse<S>
+impl<S> IntoResponse for Sse<S>
 where
-    S: futures_core::Stream<Item = Result<Event<T>, E>> + Send + 'static,
-    T: serde::Serialize,
-    E: Into<BoxError> + 'static,
+    S: futures_core::Stream + Send + 'static,
+    S::Item: SseItem,
+    <S::Item as SseItem>::Data: serde::Serialize,
 {
     fn into_response(self) -> Response {
         let records = Records {
@@ -475,20 +726,24 @@ where
     }
 }
 
-impl<S, T, E> Responses for Sse<S>
+impl<S> Responses for Sse<S>
 where
-    S: futures_core::Stream<Item = Result<Event<T>, E>>,
-    T: Schema,
+    S: futures_core::Stream,
+    S::Item: SseItem,
+    <S::Item as SseItem>::Data: Schema,
 {
     // OpenAPI 3.2 describes `text/event-stream` as parsed events, so the item is
-    // the event and the JSON payload hangs off `data`'s `contentSchema`.
+    // the event and the JSON payload hangs off `data`'s `contentSchema`. A
+    // tagged event always carries its name, one of the payload's tag values.
     fn responses(registry: &mut Registry) -> kynos_openapi::Responses {
+        let names = <S::Item as sealed::Sealed>::names();
+
         let mut data = SchemaObject {
             ty: Some(TypeSet::One(SchemaType::String)),
             ..SchemaObject::default()
         };
         data.content_media_type = Some(mime_names::APPLICATION_JSON.to_owned());
-        data.content_schema = Some(Box::new(registry.resolve::<T>()));
+        data.content_schema = Some(Box::new(registry.resolve::<<S::Item as SseItem>::Data>()));
 
         let mut retry = SchemaObject {
             ty: Some(TypeSet::One(SchemaType::Integer)),
@@ -500,7 +755,17 @@ where
             ty: Some(TypeSet::One(SchemaType::Object)),
             ..SchemaObject::default()
         };
-        event.required = Some(vec!["data".to_owned()]);
+        let mut name = SchemaObject {
+            ty: Some(TypeSet::One(SchemaType::String)),
+            ..SchemaObject::default()
+        };
+        let mut required = vec!["data".to_owned()];
+        if let Some(names) = names {
+            name.enumeration = Some(names.iter().map(|&name| name.into()).collect());
+            required.push("event".to_owned());
+        }
+
+        event.required = Some(required);
         event.properties = [
             (
                 "data".to_owned(),
@@ -509,7 +774,7 @@ where
             // The format gives no type to any field but `retry`.
             (
                 "event".to_owned(),
-                kynos_openapi::Schema::of_type(SchemaType::String),
+                kynos_openapi::Schema::Object(Box::new(name)),
             ),
             (
                 "id".to_owned(),

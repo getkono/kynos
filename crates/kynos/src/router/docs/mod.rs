@@ -43,7 +43,8 @@
 //!
 //! `Server::prepare` and `Service::into_tower_unchecked` edit a built
 //! service's document, and each edit renders the reference again, so the bytes
-//! served always equal what `Service::openapi` reports.
+//! served always equal what `Service::openapi` reports. A clone of the service
+//! serves the same reference, so either edit is refused while one lives.
 
 mod endpoint;
 mod page;
@@ -59,7 +60,7 @@ use kynos_openapi::{PathTemplate, validate::violation::Violation};
 
 use crate::router::{
     docs::{
-        endpoint::{Described, DocsEndpoint, Half},
+        endpoint::{Described, DocsEndpoint, Half, OperationId},
         state::{Role, State},
     },
     endpoint::{DynEndpoint, operation_id},
@@ -136,8 +137,10 @@ impl DocsOperation {
         self
     }
 
-    /// The operation's `operationId`, used as written:
-    /// [`Docs::operation_id_prefix`] is not applied to it.
+    /// The operation's `operationId`, used as written: neither
+    /// [`Docs::operation_id_prefix`] nor the router's
+    /// [`OperationIdCase`](crate::router::operation::OperationIdCase) is
+    /// applied to it.
     ///
     /// It is held unique across the document like any other, so one another
     /// operation also uses fails [`Router::validate`](crate::Router::validate).
@@ -150,9 +153,10 @@ impl DocsOperation {
     /// Fills every unset field from `half`'s defaults.
     fn resolve(self, half: Half, prefix: &str, path: &PathTemplate) -> Described {
         Described {
-            operation_id: self
-                .operation_id
-                .map_or_else(|| operation_id(prefix, path.as_str()), Cow::into_owned),
+            operation_id: self.operation_id.map_or_else(
+                || OperationId::Derived(operation_id(prefix, path.as_str())),
+                OperationId::Written,
+            ),
             summary: self
                 .summary
                 .unwrap_or(Cow::Borrowed(half.default_summary())),
@@ -349,8 +353,10 @@ impl<M> Docs<M> {
     ///
     /// Each identifier is derived from the unprefixed path it serves, so two
     /// references nested under different prefixes need different prefixes here.
-    /// An identifier set with [`DocsOperation::operation_id`] is used as
-    /// written instead.
+    /// Being derived, it is recased by the router's
+    /// [`OperationIdCase`](crate::router::operation::OperationIdCase), prefix
+    /// included. An identifier set with [`DocsOperation::operation_id`] is
+    /// used as written instead: neither prefixed nor recased.
     #[must_use]
     pub fn operation_id_prefix(mut self, prefix: impl Into<Cow<'static, str>>) -> Self {
         self.operation_id_prefix = prefix.into();

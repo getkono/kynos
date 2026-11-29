@@ -29,7 +29,8 @@
 //!   decided at compile time and its 500 is contributed for the same reason.
 //! * **An interceptor can cover one operation.** `get_user.intercept(..)`
 //!   inside `routes!` gives that operation its own deadline without a group of
-//!   its own, so groups stay one per resource.
+//!   its own, so groups stay one per resource. `Endpoints::from_routes` lets a
+//!   function return those operations, interceptor and all.
 //! * **A link knows where its target was mounted.** `suspend_user` extracts a
 //!   `Link<get_user>` and redirects through it, so the `/users` prefix only
 //!   the group names reaches the `Location`. A link to an operation the router
@@ -41,10 +42,10 @@
 //!   more seconds. A load balancer probing `/ready` stops routing here before
 //!   any connection is refused; only then does the drain begin.
 //!
-//! `api` returns the finished router with its type parameters left opaque.
-//! Every `intercept` changes them, so they are not worth spelling out; `impl`
-//! keeps what `validate`, `openapi` and `build` need, and `main` describes and
-//! builds the one value.
+//! `api` returns the finished router sealed. Every `intercept` changes the
+//! router's type parameters, so they are not worth spelling out; `Sealed<()>`
+//! names only the context, keeps what `validate`, `openapi` and `build` need,
+//! and `main` describes and builds the one value.
 //!
 //! `EndpointBuilder` is the escape hatch for a route set that is not known at
 //! compile time. It is deliberately weaker: it cannot check that a handler's
@@ -55,12 +56,13 @@ use std::{net::Ipv4Addr, time::Duration};
 
 use kynos::{
     extract::link::Link,
-    middleware::{catch_panic::PanicPolicy, limits::timeout::Timeout},
+    middleware::limits::timeout::Timeout,
     openapi::{Method, PathTemplate},
     prelude::*,
     router::{
-        endpoint::builder::EndpointBuilder,
+        endpoint::{builder::EndpointBuilder, set::Endpoints},
         policy::{FallbackPolicy, TrailingSlashPolicy},
+        sealed::Sealed,
     },
     server::Server,
     server::{lifecycle::Readiness, shutdown::Shutdown},
@@ -178,23 +180,26 @@ async fn version() -> NoContent {
     NoContent
 }
 
+/// The user operations, as the resource's module would hand them out: a named
+/// type a function can return, still carrying the one operation's own
+/// interceptor for the mount site to check.
+fn user_routes() -> Endpoints<(), kynos::stack![Timeout]> {
+    // The fifth scope an interceptor has: one operation.
+    Endpoints::from_routes(kynos::routes![
+        list_users,
+        get_user.intercept(Timeout::new(Duration::from_secs(2)))
+    ])
+}
+
 /// The whole API, as one value both the document and the service come from.
-fn api() -> Router<(), impl PanicPolicy, impl Sized, impl Sized> {
+fn api() -> Sealed<()> {
     Router::<()>::new()
         // The first tag scope: everything in this router, whatever else it
         // also carries.
         .tag::<Ops>()
         // A group is the recommended unit of API structure, one per resource.
         // The second tag scope, and the prefix that joins each path beneath.
-        .group(
-            Group::new("/users")
-                .tag::<Users>()
-                // The fifth scope an interceptor has: one operation.
-                .mount(kynos::routes![
-                    list_users,
-                    get_user.intercept(Timeout::new(Duration::from_secs(2)))
-                ]),
-        )
+        .group(Group::new("/users").tag::<Users>().mount(user_routes()))
         // `nest` introduces a prefix; the nested router did not know it.
         .nest("/admin", admin_router())
         // `merge` does not; the two operation sets union at this level.
@@ -205,6 +210,7 @@ fn api() -> Router<(), impl PanicPolicy, impl Sized, impl Sized> {
         .method_not_allowed(FallbackPolicy::Problem)
         // 308 rather than 301, so the method and body survive the replay.
         .trailing_slashes(TrailingSlashPolicy::Redirect)
+        .seal()
 }
 
 #[tokio::main]
@@ -229,5 +235,6 @@ async fn main() -> kynos::Result<()> {
         .deregistration_delay(Duration::from_secs(5))
         .shutdown_timeout(Duration::from_secs(20))
         .serve()
-        .await
+        .await?;
+    Ok(())
 }

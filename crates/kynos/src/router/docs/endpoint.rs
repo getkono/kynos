@@ -61,10 +61,20 @@ impl Half {
     }
 }
 
+/// A half's `operationId`, kept apart by origin: only a derived one takes the
+/// router's [`OperationIdCase`](crate::router::operation::OperationIdCase).
+#[derive(Debug)]
+pub(super) enum OperationId {
+    /// Set through [`DocsOperation::operation_id`](super::DocsOperation::operation_id).
+    Written(Cow<'static, str>),
+    /// Derived from the prefix and the path.
+    Derived(String),
+}
+
 /// What a half is described with, every default already resolved.
 #[derive(Debug)]
 pub(super) struct Described {
-    pub(super) operation_id: String,
+    pub(super) operation_id: OperationId,
     pub(super) summary: Cow<'static, str>,
     pub(super) description: Cow<'static, str>,
 }
@@ -113,7 +123,10 @@ impl<C: Send + Sync + 'static> Endpoint<C> for DocsEndpoint {
             summary,
             description,
         } = &self.described;
-        operation.set_operation_id(operation_id);
+        match operation_id {
+            OperationId::Written(id) => operation.set_operation_id(&**id),
+            OperationId::Derived(id) => operation.set_derived_operation_id(id),
+        }
         operation.set_summary(&**summary);
         operation.set_description(&**description);
 
@@ -153,6 +166,10 @@ impl<C: Send + Sync + 'static> Endpoint<C> for DocsEndpoint {
             }
             Half::Description => answer(self.state.description(), JSON),
         }
+    }
+
+    fn __reads_body(&self) -> bool {
+        false
     }
 }
 
