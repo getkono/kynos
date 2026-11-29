@@ -583,26 +583,26 @@ struct Gate(&'static str);
 impl<C: Sync> kynos::security::Authenticator<kynos::security::schemes::Bearer, C> for Gate {
     type Error = kynos::error::rejection::AuthRejection;
 
-    async fn authenticate(
+    fn authenticate(
         &self,
         _: kynos::security::carrier::presented::Presented<kynos::security::carrier::BearerToken>,
         _: kynos::security::Head<'_>,
         _: &C,
-    ) -> Result<String, kynos::error::rejection::AuthRejection> {
-        Ok(self.0.to_owned())
+    ) -> impl Future<Output = Result<String, kynos::error::rejection::AuthRejection>> {
+        std::future::ready(Ok(self.0.to_owned()))
     }
 }
 
 impl<C: Sync> kynos::security::Authenticator<kynos::security::schemes::Bearer<u32>, C> for Gate {
     type Error = kynos::error::rejection::AuthRejection;
 
-    async fn authenticate(
+    fn authenticate(
         &self,
         _: kynos::security::carrier::presented::Presented<kynos::security::carrier::BearerToken>,
         _: kynos::security::Head<'_>,
         _: &C,
-    ) -> Result<u32, kynos::error::rejection::AuthRejection> {
-        Ok(0)
+    ) -> impl Future<Output = Result<u32, kynos::error::rejection::AuthRejection>> {
+        std::future::ready(Ok(0))
     }
 }
 
@@ -627,13 +627,13 @@ struct Shared(Gate);
 impl<C: Sync> kynos::security::Authenticator<kynos::security::schemes::Bearer<u64>, C> for Shared {
     type Error = kynos::error::rejection::AuthRejection;
 
-    async fn authenticate(
+    fn authenticate(
         &self,
         _: kynos::security::carrier::presented::Presented<kynos::security::carrier::BearerToken>,
         _: kynos::security::Head<'_>,
         _: &C,
-    ) -> Result<u64, kynos::error::rejection::AuthRejection> {
-        Ok(0)
+    ) -> impl Future<Output = Result<u64, kynos::error::rejection::AuthRejection>> {
+        std::future::ready(Ok(0))
     }
 }
 
@@ -4156,7 +4156,10 @@ fn a_parameter_carries_the_problem_its_field_type_names() {
     }
 
     // A group naming none reports none.
-    assert!(<Bounded as QueryParams>::constraint_problems().is_empty());
+    assert_eq!(
+        <Bounded as QueryParams>::constraint_problems(),
+        [] as [kynos::schema::constraints::ConstraintProblem; 0]
+    );
 }
 
 /// The problem the groups below name for every field they hold.

@@ -44,7 +44,10 @@ fn a_minimal_valid_document_has_no_errors() {
         Method::Get,
         Operation::new("health").with_responses(ok_responses()),
     );
-    assert!(errors(&document_with(&[("/health", item)])).is_empty());
+    assert_eq!(
+        errors(&document_with(&[("/health", item)])),
+        [] as [SpecError; 0]
+    );
 }
 
 #[test]
@@ -599,7 +602,10 @@ fn path_parameters_hoisted_onto_the_path_item_satisfy_the_template() {
         Schema::of_type(SchemaType::String),
     )));
 
-    assert!(errors(&document_with(&[("/users/{id}", item)])).is_empty());
+    assert_eq!(
+        errors(&document_with(&[("/users/{id}", item)])),
+        [] as [SpecError; 0]
+    );
 }
 
 /// `document_with`, plus one reusable parameter under `#/components/parameters`.
@@ -1179,7 +1185,10 @@ fn two_cases_of_one_query_name_are_two_parameters() {
             .with_responses(ok_responses()),
     );
 
-    assert!(errors(&document_with(&[("/users", item)])).is_empty());
+    assert_eq!(
+        errors(&document_with(&[("/users", item)])),
+        [] as [SpecError; 0]
+    );
 }
 
 #[test]
@@ -1197,7 +1206,10 @@ fn the_same_name_in_two_locations_is_fine() {
             ))
             .with_responses(ok_responses()),
     );
-    assert!(errors(&document_with(&[("/users", item)])).is_empty());
+    assert_eq!(
+        errors(&document_with(&[("/users", item)])),
+        [] as [SpecError; 0]
+    );
 }
 
 #[test]
@@ -2884,7 +2896,7 @@ fn a_declared_scheme_satisfies_the_requirement() {
         crate::RefOr::Item(crate::SecurityScheme::bearer(None)),
     );
 
-    assert!(errors(&document).is_empty());
+    assert_eq!(errors(&document), [] as [SpecError; 0]);
 }
 
 /// The root `security` list is held to the same rule as an operation's:
@@ -3104,7 +3116,7 @@ fn an_unconstrained_schema_is_a_warning_not_an_error() {
         PathItem::new().with_operation(Method::Post, operation),
     )]);
 
-    assert!(errors(&document).is_empty());
+    assert_eq!(errors(&document), [] as [SpecError; 0]);
 
     let reported = Validator::new(SpecVersion::V3_1).validate(&document);
     assert!(
@@ -3128,7 +3140,7 @@ fn using_an_undeclared_tag_is_a_warning() {
         ),
     )]);
 
-    assert!(errors(&document).is_empty());
+    assert_eq!(errors(&document), [] as [SpecError; 0]);
     assert!(
         Validator::new(SpecVersion::V3_1)
             .validate(&document)
@@ -3272,7 +3284,7 @@ fn opaque_document() -> Document {
 fn an_opaque_operation_is_a_warning_not_an_error() {
     let document = opaque_document();
 
-    assert!(errors(&document).is_empty());
+    assert_eq!(errors(&document), [] as [SpecError; 0]);
     assert!(violations(&document).iter().any(|v| {
         v.severity == super::Severity::Warning
             && v.location == "#/paths/~1users/get"
@@ -3312,7 +3324,7 @@ fn an_opaque_route_is_reported_without_inventing_a_paths_entry() {
     .expect("nothing to conflict with");
     document.restamp_authority();
 
-    assert!(errors(&document).is_empty());
+    assert_eq!(errors(&document), [] as [SpecError; 0]);
     assert!(violations(&document).iter().any(|v| {
         matches!(&v.error, SpecError::OpaqueRoute { pattern } if pattern == "/assets/{*path}")
     }));
@@ -3378,7 +3390,7 @@ fn a_stale_authority_stamp_on_an_authoritative_document_is_a_warning() {
         .extensions
         .insert(crate::annotation::NOT_AUTHORITATIVE_ANNOTATION, true);
 
-    assert!(errors(&document).is_empty());
+    assert_eq!(errors(&document), [] as [SpecError; 0]);
     let opacity: Vec<_> = violations(&document)
         .into_iter()
         .filter(|v| {

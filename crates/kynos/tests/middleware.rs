@@ -55,13 +55,13 @@ impl RateLimitPolicy<App> for AlwaysAllows {
         AdmittedReads::none()
     }
 
-    async fn check(&self, _: &Request, _: Route<'_>, _: &App) -> Decision {
-        Decision::allow(ServiceLimit::new(
+    fn check(&self, _: &Request, _: Route<'_>, _: &App) -> impl Future<Output = Decision> {
+        std::future::ready(Decision::allow(ServiceLimit::new(
             "default",
             100,
             97,
             std::time::Duration::from_secs(42),
-        ))
+        )))
     }
 }
 
@@ -85,11 +85,11 @@ impl RateLimitPolicy<App> for AlwaysDenies {
         AdmittedReads::none()
     }
 
-    async fn check(&self, _: &Request, _: Route<'_>, _: &App) -> Decision {
-        Decision::deny(
+    fn check(&self, _: &Request, _: Route<'_>, _: &App) -> impl Future<Output = Decision> {
+        std::future::ready(Decision::deny(
             std::time::Duration::from_secs(30),
             ServiceLimit::new("default", 100, 0, std::time::Duration::from_secs(45)),
-        )
+        ))
     }
 }
 

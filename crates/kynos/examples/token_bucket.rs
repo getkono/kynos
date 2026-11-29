@@ -56,6 +56,10 @@
 //!   threshold by one sweep interval, which holds the map to the clients seen
 //!   in the last three fill times instead of two.
 
+// The traits are written as an application writes them, with `async fn`,
+// where a body that happens not to wait would otherwise be a `ready`.
+#![allow(clippy::unused_async_trait_impl)]
+
 use std::{
     collections::HashMap,
     net::Ipv4Addr,

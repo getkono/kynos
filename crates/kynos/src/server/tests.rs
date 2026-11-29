@@ -2836,7 +2836,7 @@ async fn a_spawned_unix_only_server_has_no_local_addr() {
         .spawn();
 
     assert_eq!(running.local_addr(), None);
-    assert!(running.local_addrs().is_empty());
+    assert_eq!(running.local_addrs(), []);
     running
         .shutdown()
         .await
@@ -4133,7 +4133,10 @@ fn mutual_tls_rejects_an_existing_incompatible_component() {
         crate::server::tls::document::apply_mutual_tls(&mut document),
         Err(crate::server::error::ServerError::MutualTlsConflict)
     ));
-    assert!(document.security.is_empty());
+    assert_eq!(
+        document.security,
+        [] as [kynos_openapi::SecurityRequirement; 0]
+    );
 }
 
 /// Mutual TLS adds itself to the document `prepare` hands the bound server,

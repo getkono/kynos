@@ -370,7 +370,7 @@ fn an_untagged_reference_tags_nothing_and_declares_no_tag() {
     for path in ["/docs", "/openapi.json"] {
         assert!(tags_at(&document, path).is_empty(), "{path}");
     }
-    assert!(document.tags.is_empty());
+    assert_eq!(document.tags, [] as [kynos_openapi::Tag; 0]);
 }
 
 #[test]

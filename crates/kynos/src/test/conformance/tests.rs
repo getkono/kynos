@@ -409,7 +409,10 @@ fn the_head_of_a_body_hung_up_on_is_still_checked() {
         "{}",
         reasons[0]
     );
-    assert!(conformance(&document, &hung_up(429, None)).is_empty());
+    assert_eq!(
+        conformance(&document, &hung_up(429, None)),
+        [] as [String; 0]
+    );
 
     let document = document_declaring(json_ok());
     let reasons = conformance(&document, &hung_up(200, Some("text/plain")));
@@ -533,7 +536,7 @@ fn a_response_that_sends_nothing_and_declares_nothing_conforms() {
     );
     let record = observed(204, None, "");
 
-    assert!(conformance(&document, &record).is_empty());
+    assert_eq!(conformance(&document, &record), [] as [String; 0]);
 }
 
 /// A 200 declaring an `application/json` body.

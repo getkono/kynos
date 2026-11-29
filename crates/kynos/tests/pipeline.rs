@@ -289,21 +289,21 @@ struct Tokens;
 impl<C: Sync> Authenticator<Bearer, C> for Tokens {
     type Error = AuthRejection;
 
-    async fn authenticate(
+    fn authenticate(
         &self,
         presented: Presented<BearerToken>,
         head: Head<'_>,
         _: &C,
-    ) -> Result<String, AuthRejection> {
-        let token = presented.require()?;
-        if head.forwarded().is_none() {
-            return Err(AuthRejection::forbidden());
-        }
-        if token.as_str() == VALID_TOKEN {
-            Ok(token.into_inner())
-        } else {
-            Err(AuthRejection::unauthenticated())
-        }
+    ) -> impl Future<Output = Result<String, AuthRejection>> {
+        std::future::ready(presented.require().and_then(|token| {
+            if head.forwarded().is_none() {
+                Err(AuthRejection::forbidden())
+            } else if token.as_str() == VALID_TOKEN {
+                Ok(token.into_inner())
+            } else {
+                Err(AuthRejection::unauthenticated())
+            }
+        }))
     }
 }
 
@@ -508,6 +508,10 @@ struct Accounts;
 impl Authenticator<Bearer, Accounts> for Accounts {
     type Error = AccountError;
 
+    #[allow(
+        clippy::unused_async_trait_impl,
+        reason = "`?` refuses early, which `async fn` states plainly"
+    )]
     async fn authenticate(
         &self,
         presented: Presented<BearerToken>,
@@ -685,30 +689,30 @@ type Granted = Bearer<String, Grant>;
 impl Authenticator<Granted, Accounts> for Accounts {
     type Error = AccountError;
 
-    async fn authenticate(
+    fn authenticate(
         &self,
         presented: Presented<BearerToken>,
         _: Head<'_>,
         _: &Self,
-    ) -> Result<String, AccountError> {
-        look_up(presented)
+    ) -> impl Future<Output = Result<String, AccountError>> {
+        std::future::ready(look_up(presented))
     }
 }
 
 /// Admits `admin`, fails with the application's own 500 on `unauthorizable`,
 /// and refuses every other caller with the named 403.
 impl kynos::security::Authorizer<Granted, Accounts, Grant> for Accounts {
-    async fn authorize(
+    fn authorize(
         &self,
         credential: &String,
         _: &[Grant],
         _: &Self,
-    ) -> Result<(), AccountError> {
-        match credential.as_str() {
+    ) -> impl Future<Output = Result<(), AccountError>> {
+        std::future::ready(match credential.as_str() {
             "admin" => Ok(()),
             "unauthorizable" => Err(AccountError::Unreadable),
             _ => Err(AuthRejection::forbidden_as(NOT_AN_ADMIN).into()),
-        }
+        })
     }
 }
 
@@ -729,6 +733,10 @@ struct AccountKey;
 impl Authenticator<AccountKey, Accounts> for Accounts {
     type Error = AccountError;
 
+    #[allow(
+        clippy::unused_async_trait_impl,
+        reason = "`?` refuses early, which `async fn` states plainly"
+    )]
     async fn authenticate(
         &self,
         presented: Presented<kynos::security::carrier::ApiKey>,

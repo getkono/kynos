@@ -608,6 +608,10 @@ impl<C: Sync> crate::extract::FromRequestParts<C> for Conditions {
 
     /// Infallible: every unusable value among the six is ignored or fails its
     /// condition (RFC 9110 sections 13.1, 14.2).
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn from_request_parts(parts: &mut Parts, _context: &C) -> Result<Self, Self::Rejection> {
         // Only the six fields, every line of each: a request carrying none of
         // them costs no allocation, and the rest of the head is not copied.

@@ -39,6 +39,10 @@
 //!   derived path is privileged, which is what makes the rule "every argument
 //!   describes itself" enforceable rather than aspirational.
 
+// The traits are written as an application writes them, with `async fn`,
+// where a body that happens not to wait would otherwise be a `ready`.
+#![allow(clippy::unused_async_trait_impl)]
+
 use std::net::Ipv4Addr;
 
 use kynos::{

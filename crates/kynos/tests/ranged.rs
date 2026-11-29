@@ -68,17 +68,17 @@ impl Catalogue {
 impl ByteSource for Catalogue {
     type Error = std::convert::Infallible;
 
-    async fn complete_length(&self) -> Result<u64, Self::Error> {
-        Ok(self.octets.len() as u64)
+    fn complete_length(&self) -> impl Future<Output = Result<u64, Self::Error>> {
+        std::future::ready(Ok(self.octets.len() as u64))
     }
 
-    async fn read_span(&self, first: u64, last: u64) -> Result<Bytes, Self::Error> {
+    fn read_span(&self, first: u64, last: u64) -> impl Future<Output = Result<Bytes, Self::Error>> {
         self.widest.fetch_max(last - first + 1, Ordering::Relaxed);
         let first = usize::try_from(first).unwrap_or(usize::MAX);
         let end = usize::try_from(last + 1)
             .unwrap_or(usize::MAX)
             .min(self.octets.len());
-        Ok(self.octets.slice(first..end))
+        std::future::ready(Ok(self.octets.slice(first..end)))
     }
 }
 
@@ -89,16 +89,16 @@ struct Overreaching;
 impl ByteSource for Overreaching {
     type Error = std::convert::Infallible;
 
-    async fn complete_length(&self) -> Result<u64, Self::Error> {
-        Ok(RECORDING.len() as u64)
+    fn complete_length(&self) -> impl Future<Output = Result<u64, Self::Error>> {
+        std::future::ready(Ok(RECORDING.len() as u64))
     }
 
-    async fn read_span(&self, first: u64, last: u64) -> Result<Bytes, Self::Error> {
+    fn read_span(&self, first: u64, last: u64) -> impl Future<Output = Result<Bytes, Self::Error>> {
         let first = usize::try_from(first).expect("a small offset");
         let last = usize::try_from(last).expect("a small offset");
         let mut span = RECORDING[first..=last].to_vec();
         span.extend_from_slice(b"!!");
-        Ok(Bytes::from(span))
+        std::future::ready(Ok(Bytes::from(span)))
     }
 }
 
