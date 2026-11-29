@@ -73,17 +73,22 @@ struct Unavailable;
 impl RateLimitStore for Counters {
     type Error = Unavailable;
 
-    async fn read(&self, key: &str) -> Result<u64, Self::Error> {
-        Ok(self
+    fn read(&self, key: &str) -> impl Future<Output = Result<u64, Self::Error>> {
+        std::future::ready(Ok(self
             .0
             .lock()
             .expect("no test panics while holding this")
             .get(key)
             .copied()
-            .unwrap_or(0))
+            .unwrap_or(0)))
     }
 
-    async fn increment(&self, key: &str, by: u64, expiry: Duration) -> Result<u64, Self::Error> {
+    fn increment(
+        &self,
+        key: &str,
+        by: u64,
+        expiry: Duration,
+    ) -> impl Future<Output = Result<u64, Self::Error>> {
         self.1
             .lock()
             .expect("no test panics while holding this")
@@ -91,19 +96,24 @@ impl RateLimitStore for Counters {
         let mut counters = self.0.lock().expect("no test panics while holding this");
         let counter = counters.entry(key.to_owned()).or_insert(0);
         *counter += by;
-        Ok(*counter)
+        std::future::ready(Ok(*counter))
     }
 }
 
 impl RateLimitStore for Broken {
     type Error = Unavailable;
 
-    async fn read(&self, _: &str) -> Result<u64, Self::Error> {
-        Err(Unavailable)
+    fn read(&self, _: &str) -> impl Future<Output = Result<u64, Self::Error>> {
+        std::future::ready(Err(Unavailable))
     }
 
-    async fn increment(&self, _: &str, _: u64, _: Duration) -> Result<u64, Self::Error> {
-        Err(Unavailable)
+    fn increment(
+        &self,
+        _: &str,
+        _: u64,
+        _: Duration,
+    ) -> impl Future<Output = Result<u64, Self::Error>> {
+        std::future::ready(Err(Unavailable))
     }
 }
 
@@ -115,12 +125,17 @@ struct Spent(u64);
 impl RateLimitStore for Spent {
     type Error = Unavailable;
 
-    async fn read(&self, _: &str) -> Result<u64, Self::Error> {
-        Ok(self.0)
+    fn read(&self, _: &str) -> impl Future<Output = Result<u64, Self::Error>> {
+        std::future::ready(Ok(self.0))
     }
 
-    async fn increment(&self, _: &str, by: u64, _: Duration) -> Result<u64, Self::Error> {
-        Ok(self.0 + by)
+    fn increment(
+        &self,
+        _: &str,
+        by: u64,
+        _: Duration,
+    ) -> impl Future<Output = Result<u64, Self::Error>> {
+        std::future::ready(Ok(self.0 + by))
     }
 }
 
@@ -600,6 +615,10 @@ struct Accounts(Arc<std::sync::atomic::AtomicUsize>);
 impl Authenticator<Bearer, Accounts> for Accounts {
     type Error = AuthRejection;
 
+    #[allow(
+        clippy::unused_async_trait_impl,
+        reason = "`?` refuses early, which `async fn` states plainly"
+    )]
     async fn authenticate(
         &self,
         presented: Presented<BearerToken>,
@@ -1363,17 +1382,19 @@ impl<C: Sync + 'static> kynos::middleware::rate_limit::decision::RateLimitPolicy
         AdmittedReads::none()
     }
 
-    async fn check(
+    fn check(
         &self,
         _request: &kynos::http::Request,
         _route: kynos::router::operation::Route<'_>,
         _context: &C,
-    ) -> kynos::middleware::rate_limit::decision::Decision {
-        self.answers
-            .lock()
-            .expect("no holder of this lock panics")
-            .next()
-            .expect("the script covers every request the test makes")
+    ) -> impl Future<Output = kynos::middleware::rate_limit::decision::Decision> {
+        std::future::ready(
+            self.answers
+                .lock()
+                .expect("no holder of this lock panics")
+                .next()
+                .expect("the script covers every request the test makes"),
+        )
     }
 }
 

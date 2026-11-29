@@ -811,6 +811,10 @@ struct Scrape;
 impl kynos::security::Authenticator<ScrapeToken, ()> for Scrape {
     type Error = kynos::error::rejection::AuthRejection;
 
+    #[allow(
+        clippy::unused_async_trait_impl,
+        reason = "`?` refuses early, which `async fn` states plainly"
+    )]
     async fn authenticate(
         &self,
         presented: kynos::security::carrier::presented::Presented<

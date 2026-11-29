@@ -63,6 +63,10 @@
 //! [`guard_first`]: kynos::router::group::Group::guard_first
 //! [`constant_time_eq`]: kynos::security::constant_time_eq
 
+// The traits are written as an application writes them, with `async fn`,
+// where a body that happens not to wait would otherwise be a `ready`.
+#![allow(clippy::unused_async_trait_impl)]
+
 use std::{
     collections::HashMap,
     net::Ipv4Addr,

@@ -81,6 +81,10 @@
 //! nothing has named. `/exports/reports` scopes its token by `ReadReports` too,
 //! but its service key names no refusal, so its 403 stays wide.
 
+// The traits are written as an application writes them, with `async fn`,
+// where a body that happens not to wait would otherwise be a `ready`.
+#![allow(clippy::unused_async_trait_impl)]
+
 use std::{collections::HashMap, net::Ipv4Addr, time::Duration};
 
 use kynos::{

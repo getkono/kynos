@@ -116,6 +116,10 @@ pub struct JsonSeq<S> {
 impl<C: Sync, T: serde::de::DeserializeOwned + Schema> FromRequest<C> for JsonLines<Records<T>> {
     type Rejection = BodyRejection;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn from_request(
         parts: &mut Parts,
         body: Body,
@@ -152,6 +156,10 @@ impl<T: Schema> RequestContent for JsonLines<Records<T>> {
 impl<C: Sync, T: serde::de::DeserializeOwned + Schema> FromRequest<C> for JsonSeq<Records<T>> {
     type Rejection = BodyRejection;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn from_request(
         parts: &mut Parts,
         body: Body,

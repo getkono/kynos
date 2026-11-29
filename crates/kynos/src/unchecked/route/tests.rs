@@ -49,5 +49,5 @@ fn a_repeated_method_is_served_once() {
     ]);
 
     assert_eq!(served, [Method::Get, Method::Post]);
-    assert!(unmodelled.is_empty());
+    assert_eq!(unmodelled, [] as [String; 0]);
 }

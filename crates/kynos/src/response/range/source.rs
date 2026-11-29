@@ -161,10 +161,18 @@ impl From<Bytes> for InMemory {
 impl ByteSource for InMemory {
     type Error = std::convert::Infallible;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn complete_length(&self) -> Result<u64, Self::Error> {
         Ok(u64::try_from(self.0.len()).unwrap_or(u64::MAX))
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn read_span(&self, first: u64, last: u64) -> Result<Bytes, Self::Error> {
         Ok(clamped(&self.0, first, last))
     }

@@ -98,6 +98,10 @@ impl<L: Languages> AcceptLanguage<L> {
 impl<C: Sync, L: Languages> FromRequestParts<C> for AcceptLanguage<L> {
     type Rejection = std::convert::Infallible;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn from_request_parts(parts: &mut Parts, _context: &C) -> Result<Self, Self::Rejection> {
         // Repeated field lines are one comma-separated list; an absent field
         // takes the default (RFC 9110 section 12.5.4).

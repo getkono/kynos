@@ -265,6 +265,10 @@ impl<C: Send + Sync + 'static> Endpoint<C> for AssetEndpoint {
         self.declare_response_headers(operation);
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn call(&self, request: Request, context: &C) -> Response {
         let _ = context;
 

@@ -113,6 +113,10 @@ impl<C: Send + Sync + 'static> Endpoint<C> for DocsEndpoint {
         operation.add_responses(&kynos_openapi::Responses::new().with(200, response));
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn call(&self, request: Request, context: &C) -> Response {
         // Nothing reads the request, so no parameter is declared.
         let _ = (request, context);

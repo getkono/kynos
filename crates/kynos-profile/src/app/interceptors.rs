@@ -143,11 +143,19 @@ struct Counters(Mutex<HashMap<String, u64>>);
 impl RateLimitStore for Counters {
     type Error = Infallible;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "written as an application writes it, which is what is measured"
+    )]
     async fn read(&self, key: &str) -> Result<u64, Infallible> {
         let counters = self.0.lock().expect("an unpoisoned store");
         Ok(counters.get(key).copied().unwrap_or(0))
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "written as an application writes it, which is what is measured"
+    )]
     async fn increment(&self, key: &str, by: u64, ttl: Duration) -> Result<u64, Infallible> {
         let _ = ttl;
         let mut counters = self.0.lock().expect("an unpoisoned store");
@@ -178,12 +186,20 @@ struct Responses {
 }
 
 impl CacheStore<App> for Responses {
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "written as an application writes it, which is what is measured"
+    )]
     async fn get(&self, key: &PrimaryKey<'_>, context: &App) -> Vec<StoredResponse> {
         let _ = context;
         let held = self.held.lock().expect("an unpoisoned store");
         held.get(key).cloned().unwrap_or_default()
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "written as an application writes it, which is what is measured"
+    )]
     async fn put(&self, key: PrimaryKey<'static>, response: StoredResponse, context: &App) {
         let _ = context;
         if self.retain {

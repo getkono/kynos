@@ -212,14 +212,14 @@ impl Interceptor<()> for Refuse {
     type Adds = ();
     type Short = Unauthenticated;
 
-    async fn intercept(
+    fn intercept(
         &self,
         _: Request,
         (): (),
         (): &(),
         _: Next<'_, ()>,
-    ) -> Result<Continued<()>, Unauthenticated> {
-        Err(Unauthenticated)
+    ) -> impl Future<Output = Result<Continued<()>, Unauthenticated>> {
+        std::future::ready(Err(Unauthenticated))
     }
 }
 
@@ -389,7 +389,7 @@ fn a_router_that_waives_nothing_reports_nothing() {
     let router = Router::<()>::new();
 
     assert!(!router.has_unchecked());
-    assert!(router.unchecked_reasons().is_empty());
+    assert_eq!(router.unchecked_reasons(), [] as [OpaqueReason; 0]);
 }
 
 /// A gate can name the one waiver a service takes deliberately.
@@ -440,7 +440,7 @@ fn a_sealed_router_reports_the_waivers_it_was_given() {
 
     let clean = Router::<()>::new().catch_panics().seal();
     assert!(!clean.has_unchecked());
-    assert!(clean.unchecked_reasons().is_empty());
+    assert_eq!(clean.unchecked_reasons(), [] as [OpaqueReason; 0]);
 }
 
 /// Two routes waived for one reason report it once.
@@ -540,7 +540,7 @@ fn the_gate_reports_a_layer_wherever_it_was_taken() {
 
     let router = layered(false, false);
     assert!(!router.has_unchecked());
-    assert!(router.unchecked_reasons().is_empty());
+    assert_eq!(router.unchecked_reasons(), [] as [OpaqueReason; 0]);
 }
 
 /// A `tower` layer that stamps every response it wraps, so a test sees where

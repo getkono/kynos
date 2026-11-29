@@ -148,6 +148,10 @@ pub trait Endpoint<C>: Send + Sync + 'static {
 /// Runs handler `H`'s guard from `request`'s head, under recovery where
 /// `catches`: the request, carrying what the guard admitted, or the response
 /// that refused it.
+#[allow(
+    clippy::result_large_err,
+    reason = "the refusal is the response the chain answers with; a box would allocate per refusal"
+)]
 async fn guard_ahead<C: Sync, H: Handler<C, A>, A>(
     request: Request,
     context: &C,
