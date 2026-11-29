@@ -761,7 +761,21 @@ done
 [tasks."fuzz:check"]
 description = "Build every fuzz target and replay its committed corpus"
 # The only build of `fuzz/`; `-runs=0` replays the committed corpus only.
-run = "mise run fuzz --replay"
+# `cargo fuzz` passes no `--locked`, so a stale `fuzz/Cargo.lock` would be
+# rewritten and pass; the graph is resolved locked first. docs/releasing.md
+# has why a release makes it stale.
+run = '''
+set -eu
+if ! cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null; then
+  echo "fuzz:check: if fuzz/Cargo.lock is stale, run \`mise run fuzz:lock\` and commit it" >&2
+  exit 1
+fi
+mise run fuzz --replay
+'''
+
+[tasks."fuzz:lock"]
+description = "Bring fuzz/Cargo.lock up to the workspace, moving nothing else"
+run = "cargo update --workspace --manifest-path fuzz/Cargo.toml"
 
 [tasks.check]
 description = "Run formatting, linting, and tests"

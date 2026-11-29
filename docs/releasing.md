@@ -57,7 +57,15 @@ releases under. Nothing else here is normative for implementation work.
    This is what makes a tag's baselines that release's own numbers, which is
    how the next release is compared against it without rebuilding it. The gate
    sets no ceiling: it refuses a cost nobody recorded, not a cost too large.
-4. **Merging it publishes.** `release-plz-release` publishes `kynos-openapi`,
+4. **Bring the fuzz lockfile to the new version.** Release-plz updates the root
+   `Cargo.lock` and not `fuzz/Cargo.lock`, a separate workspace's, which records
+   the three crates' versions too. `Fuzz corpus replay` refuses the release pull
+   request until a commit to its branch carries what `mise run fuzz:lock`
+   writes; that push is a person's, so it also asks for the CI of step 2. It
+   cannot land on `master` first, where the old version is still the right one.
+   Make it the last step: a later push to `master` has release-plz close the
+   pull request, to keep the commit, and open a new one that lacks it.
+5. **Merging it publishes.** `release-plz-release` publishes `kynos-openapi`,
    then `kynos-macros`, then `kynos` — an order release-plz derives from the
    dependency graph, waiting for each to appear in the index before starting the
    next — then tags all three and cuts one GitHub release, `Kynos vX.Y.Z`.
