@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use super::head::Derived;
 use super::operation::{OperationCx, Referred};
+use crate::response::headers::declares;
 
 /// Where a response component's `$ref` points, before its name.
 const RESPONSES: &str = "#/components/responses/";
@@ -67,8 +68,8 @@ impl Placed {
     /// Left alone: a reference an edit rewrote or moved, one naming no
     /// response component the document declares in place, a component a
     /// `Problems` placement does not reach, and a header the component
-    /// already declares under that name. The first header placed under a
-    /// name on one reference wins, as it does on an inline response.
+    /// already declares under that name, in any case. The first header placed
+    /// under a name on one reference wins, as it does on an inline response.
     ///
     /// The `HEAD` the `GET` at each path in `heads` describes holds what that
     /// `GET` placed: it is the `GET`, served by the same chain, so it refers
@@ -94,7 +95,7 @@ impl Placed {
             let Some(RefOr::Item(target)) = document.components.responses.get(name) else {
                 continue;
             };
-            if !referred.reaches(target) || target.headers.contains_key(&referred.name) {
+            if !referred.reaches(target) || declares(target, &referred.name) {
                 continue;
             }
             let reference = reference.clone();

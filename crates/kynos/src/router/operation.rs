@@ -376,8 +376,8 @@ impl OperationCx<'_> {
     ///
     /// The response filed under `status` gains the header, and is created with
     /// a generic description if the operation does not declare one yet. A
-    /// header already declared under that name is left alone, and a response
-    /// held as a `$ref` is not reached into.
+    /// header already declared under that name, in any case, is left alone, and
+    /// a response held as a `$ref` is not reached into.
     ///
     /// A *range* pattern never mints its own entry. It reaches the responses
     /// the operation already declares within it, and contributes nothing when
@@ -603,7 +603,7 @@ impl Referred {
 }
 
 /// Files `header` under `name` on the response at `key`, leaving a name already
-/// declared alone and never reaching into a `$ref`.
+/// declared, in any case, alone and never reaching into a `$ref`.
 fn declare_header(
     responses: &mut kynos_openapi::Map<RefOr<kynos_openapi::Response>>,
     key: &str,
@@ -611,10 +611,11 @@ fn declare_header(
     header: &kynos_openapi::Header,
 ) {
     if let Some(RefOr::Item(response)) = responses.get_mut(key) {
-        response
-            .headers
-            .entry(name.to_owned())
-            .or_insert_with(|| RefOr::Item(header.clone()));
+        if !crate::response::headers::declares(response, name) {
+            response
+                .headers
+                .insert(name.to_owned(), RefOr::Item(header.clone()));
+        }
     }
 }
 

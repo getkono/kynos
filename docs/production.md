@@ -144,6 +144,11 @@ says what it measures.
 - Size the proxy's upstream pool, summed across every proxy instance, below
   `max_connections`: each pooled connection holds a permit and a descriptor
   while idle, and connections past the cap wait in the listen queue.
+- Leave an event stream's fields alone. Under `openapi32`, every
+  `response::stream::sse::Sse` is sent with `Cache-Control: no-cache` and
+  `X-Accel-Buffering: no`, so nginx needs no `proxy_buffering off` for it
+  unless `proxy_ignore_headers` names the second. A proxy that buffers and
+  reads neither field needs its own setting.
 - Retry only what may be retried. A proxy must not automatically retry a
   request with a non-idempotent method (RFC 9110 §9.2.2), however its
   connection failed, so enable proxy retries for idempotent methods alone.

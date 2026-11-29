@@ -27,7 +27,10 @@ use kynos::{
     di::inject::Inject,
     http::Request,
     middleware::{Exchange, Observer},
-    response::stream::sse::{Event, KeepAlive, Sse},
+    response::{
+        headers::WithHeaders,
+        stream::sse::{Event, KeepAlive, Sse},
+    },
     router::operation::Route,
     server::{
         Server,
@@ -81,6 +84,23 @@ async fn quiet() -> Sse<OneEventThenSilence> {
     Sse::new(one_event_then_silence())
 }
 
+/// A `Cache-Control` the application sets itself.
+#[derive(kynos::HeaderParams)]
+struct Stored {
+    #[header(rename = "cache-control")]
+    cache_control: String,
+}
+
+#[kynos::get("/overridden")]
+async fn overridden() -> WithHeaders<Sse<OneEventThenSilence>, Stored> {
+    WithHeaders::new(
+        Sse::new(one_event_then_silence()),
+        Stored {
+            cache_control: "no-store".to_owned(),
+        },
+    )
+}
+
 /// Reads lines from a live event stream until `deadline`, returning what
 /// arrived.
 fn read_for(path: &str, address: std::net::SocketAddr, deadline: Duration) -> Vec<String> {
@@ -118,7 +138,7 @@ where
 
     let bound = Server::new(
         Router::<()>::new()
-            .mount(kynos::routes![events, quiet])
+            .mount(kynos::routes![events, quiet, overridden])
             .build(())
             .expect("a describable router"),
     )
@@ -188,6 +208,38 @@ async fn a_stream_configured_without_keep_alive_sends_no_comment() {
         !lines.iter().any(|line| line.starts_with(':')),
         "a stream with no keep-alive sent one anyway: {lines:?}"
     );
+}
+
+/// The values of `name` in a response head `read_for` read, in the order sent.
+fn field_values<'a>(lines: &'a [String], name: &str) -> Vec<&'a str> {
+    lines
+        .iter()
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(field, _)| field.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim())
+        .collect()
+}
+
+/// A proxy or cache in front of the server sees a live stream: one no cache
+/// may replay to a reconnecting client, and that nginx does not buffer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_stream_is_sent_uncached_and_unbuffered() {
+    let lines = serving(|address| read_for("/quiet", address, Duration::from_millis(400))).await;
+
+    assert_eq!(field_values(&lines, "cache-control"), ["no-cache"]);
+    assert_eq!(field_values(&lines, "x-accel-buffering"), ["no"]);
+}
+
+/// A `Cache-Control` the application sets is the only one sent, rather than a
+/// second value beside the default that a cache would combine with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cache_control_the_application_sets_replaces_the_default() {
+    let lines =
+        serving(|address| read_for("/overridden", address, Duration::from_millis(400))).await;
+
+    assert_eq!(field_values(&lines, "cache-control"), ["no-store"]);
+    assert_eq!(field_values(&lines, "x-accel-buffering"), ["no"]);
 }
 
 /// What a departing client leaves behind.
