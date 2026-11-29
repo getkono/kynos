@@ -1855,6 +1855,108 @@ impl<C: Sync + 'static> kynos::middleware::Interceptor<C> for Zoning {
     }
 }
 
+/// `Stamp`'s field, as a group spelling it in another case.
+#[derive(kynos::HeaderParams)]
+struct LowerStamp {
+    /// Which deployment answered.
+    #[header(rename = "x-stamp")]
+    deployment: String,
+}
+
+/// Declares `LowerStamp` on every response, or on each success alone.
+struct LowerStamping<const EVERY: bool>;
+
+impl<C: Sync + 'static, const EVERY: bool> kynos::middleware::Interceptor<C>
+    for LowerStamping<EVERY>
+{
+    type Reads = ();
+    type Adds = LowerStamp;
+    type Short = std::convert::Infallible;
+
+    const ADDS_ON: kynos::middleware::Placement = if EVERY {
+        kynos::middleware::Placement::Every
+    } else {
+        kynos::middleware::Placement::Success
+    };
+
+    async fn intercept(
+        &self,
+        request: kynos::http::Request,
+        (): (),
+        _: &C,
+        next: kynos::middleware::Next<'_, C>,
+    ) -> Result<kynos::middleware::Continued<LowerStamp>, std::convert::Infallible> {
+        Ok(next.run(request).await.with_headers(LowerStamp {
+            deployment: "eu-1".to_owned(),
+        }))
+    }
+}
+
+/// A response that already declares `X-Stamp`, as the handler sends it.
+#[kynos::get("/self-stamped")]
+async fn self_stamped() -> kynos::response::headers::WithHeaders<NoContent, Stamp> {
+    kynos::response::headers::WithHeaders::new(
+        NoContent,
+        Stamp {
+            deployment: "us-1".to_owned(),
+        },
+    )
+}
+
+/// A field name is case-insensitive (RFC 9110 section 5.1), so an
+/// interceptor's field that the response already declares in another case
+/// keeps that entry, and no second one joins it, when filed on the spot
+/// (`Success`) or on the finished operation (`Every`).
+#[test]
+fn an_interceptors_field_declared_in_another_case_keeps_the_held_entry() {
+    let router = || Router::<()>::new().mount(kynos::routes![self_stamped]);
+    let answered = |document: kynos::Result<Document>| {
+        let document = document.expect("a describable router");
+        operation(&document, "/self-stamped").responses.responses["204"].clone()
+    };
+    let alone = answered(router().openapi());
+
+    for (placement, under) in [
+        (
+            "Success",
+            router().intercept(LowerStamping::<false>).openapi(),
+        ),
+        ("Every", router().intercept(LowerStamping::<true>).openapi()),
+    ] {
+        assert_eq!(answered(under), alone, "{placement}");
+    }
+}
+
+/// As on an inline response, so on the component a `$ref` names: a field it
+/// already declares in another case keeps that entry.
+#[test]
+fn a_ref_to_a_component_declaring_the_field_in_another_case_is_left_alone() {
+    let mut held = unavailable_problem();
+    held.headers.insert(
+        "X-Stamp".to_owned(),
+        kynos::openapi::RefOr::Item(kynos::openapi::Header::new(kynos::openapi::Schema::Bool(
+            true,
+        ))),
+    );
+    let document = Router::<()>::new()
+        .intercept(LowerStamping::<true>)
+        .mount(kynos::routes![referencing])
+        .map_openapi(declaring_unavailable(held))
+        .openapi()
+        .expect("a describable router");
+
+    assert_eq!(unavailable_headers(&document), vec!["X-Stamp"]);
+    assert_eq!(
+        written(
+            &document,
+            "/referencing",
+            kynos::openapi::Method::Get,
+            "503"
+        ),
+        unavailable()
+    );
+}
+
 /// An edit that points the operation's reference elsewhere is the
 /// application's account of that response, so neither component is touched.
 #[test]
@@ -3789,6 +3891,47 @@ fn an_event_stream_under_security_headers_fixes_no_value_that_is_not_sent() {
     assert_eq!(
         declared_header(&events, "Cache-Control")["content"]["text/plain"]["schema"],
         serde_json::json!({ "type": "string" })
+    );
+}
+
+/// A caching interceptor spelling its field in lowercase.
+#[cfg(feature = "openapi32")]
+struct LowerCaching;
+
+#[cfg(feature = "openapi32")]
+impl kynos::middleware::Interceptor<()> for LowerCaching {
+    type Reads = ();
+    type Adds = StoredEvents;
+    type Short = std::convert::Infallible;
+
+    async fn intercept(
+        &self,
+        request: kynos::http::Request,
+        (): (),
+        (): &(),
+        next: kynos::middleware::Next<'_, ()>,
+    ) -> Result<kynos::middleware::Continued<StoredEvents>, std::convert::Infallible> {
+        Ok(next.run(request).await.with_headers(StoredEvents {
+            cache_control: "no-store".to_owned(),
+        }))
+    }
+}
+
+/// One `Cache-Control` is sent, so an interceptor spelling it in another case
+/// than the stream documents no second one: the stream's entry stands.
+#[cfg(feature = "openapi32")]
+#[test]
+fn an_event_stream_under_a_lowercase_group_declares_the_field_once() {
+    let router = || Router::<()>::new().mount(kynos::routes![events]);
+    let alone = router().openapi().expect("a describable router");
+    let under = router()
+        .intercept(LowerCaching)
+        .openapi()
+        .expect("a describable router");
+
+    assert_eq!(
+        operation(&under, "/events").responses.responses["200"],
+        operation(&alone, "/events").responses.responses["200"]
     );
 }
 
