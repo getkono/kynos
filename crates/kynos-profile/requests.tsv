@@ -33,10 +33,10 @@ compression.zstd_2k	41014	92	3680373
 compression.zstd_4k	75946	171	3696283
 compression.zstd_large	959182	2128	3914469
 compression.zstd_small	9438	23	3675066
-connection_h1.echo_chunked	59228	64	41242
-connection_h1.echo_cl	53812	63	41146
+connection_h1.echo_chunked	59228	64	41274
+connection_h1.echo_cl	53821	63	41178
 connection_h1.kept	12802	14	10129
-connection_h1.plaintext	13982	27	36361
+connection_h1.plaintext	13991	27	36393
 connection_h1.second	11538	11	1801
 connection_h2.plaintext	39409	40	37105
 connection_h2.second	32376	14	2613
