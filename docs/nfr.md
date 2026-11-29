@@ -246,7 +246,7 @@ request only: hyper's read buffer (two blocks,
 24 KiB), its 8 KiB write buffer and its write queue, its dispatcher and the
 boxed `service_fn`, the two timer handles `serve_http`'s builder gives each
 protocol, the prefix hyper-util replays after sniffing the protocol, the
-lifecycle channel, `Connection`'s shared state, the first-head flag, the HTTP/2
+lifecycle channel, `Connection`'s shared state, the first-head flag and its wake-up, the HTTP/2
 stream counter, built for an HTTP/1.1 connection too, and four DHAT attributes
 to the first request's head: the header-read deadline's sleep, the head split
 off the read buffer and the parsed header map's two. Two are every request's:
@@ -277,17 +277,17 @@ request's.** Measured on one host, an AMD Ryzen 7 7800X3D, against that host's
 plaintext rows, through Kynos's own TLS listener on a loopback socket.
 `connection_tls.full` accepts a connection and serves
 `connection_h1.plaintext`'s request after a full TLS 1.3 handshake, and
-counts 69061 program instructions, 183 blocks and 71740 bytes against 14176,
-27 and 36361; aws-lc executes about 1.02 million more, reported and not
-compared. The largest block is the connection's task, 12928 bytes, which the
+counts 68724 program instructions, 183 blocks and 72028 bytes against 13885,
+27 and 36393; aws-lc executes about 1.02 million more, reported and not
+compared. The largest block is the connection's task, 13184 bytes, which the
 accept loop spawns once per connection and which holds the whole connection
 future, handshake and serving path inline. `connection_tls.resumed` counts
-74158, 197 and 71500: a resumption skips the certificate and its signature
+73759, 197 and 71788: a resumption skips the certificate and its signature
 but still runs a key exchange, decrypts the ticket and seals two fresh ones,
 so in the program it costs more than the full handshake, not less, and
 aws-lc's share is the same. `connection_tls.second`, a request on a session
-past its handshake, counts 19070, 17 and 2131 against `connection_h1.second`'s
-11666, 11 and 1801, with 3260 in aws-lc: about 7400 instructions and six
+past its handshake, counts 18577, 17 and 2131 against `connection_h1.second`'s
+11262, 11 and 1801, with 3410 in aws-lc: about 7300 instructions and six
 blocks a request for decrypting it and encrypting its answer, and for the
 runtime's I/O driver and the socket's reads and writes, which the duplex rows
 do not pay.
