@@ -9235,7 +9235,6 @@ pub fn kynos::router::error::Overlap::clone(&self) -> kynos::router::error::Over
 impl core::cmp::Eq for kynos::router::error::Overlap
 impl core::cmp::PartialEq for kynos::router::error::Overlap
 pub fn kynos::router::error::Overlap::eq(&self, &kynos::router::error::Overlap) -> bool
-impl core::error::Error for kynos::router::error::Overlap
 impl core::fmt::Debug for kynos::router::error::Overlap
 pub fn kynos::router::error::Overlap::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::fmt::Display for kynos::router::error::Overlap

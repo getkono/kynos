@@ -325,16 +325,22 @@ pub enum RouterError {
 
 /// What two colliding interceptors both claim, as
 /// [`RouterError::InterceptorsCollide`] reports it.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Overlap {
     /// Both add this response header, named as the first of them spells it.
-    #[error("both add the `{0}` response header")]
     Header(String),
-
     /// Both short-circuit with this status.
-    #[error("both answer with status {0}")]
     Status(u16),
+}
+
+impl std::fmt::Display for Overlap {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Header(name) => write!(formatter, "both add the `{name}` response header"),
+            Self::Status(status) => write!(formatter, "both answer with status {status}"),
+        }
+    }
 }
 
 /// Why a `#[schema(string)]` type does not carry an example it lists, as a
