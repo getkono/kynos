@@ -373,7 +373,7 @@ impl Declared {
 
         self.statuses
             .iter()
-            .find(|status| other.statuses.contains(status))
+            .find(|status| !statuses_disjoint(&[**status], other.statuses))
             .map(|status| Overlap::Status(*status))
     }
 }
