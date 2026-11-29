@@ -199,20 +199,39 @@ Those counts set no ceiling of their own; the ceiling is whatever
 `requests.tsv` records now, as [Thresholds](#thresholds) asks, and it moves
 only when a commit re-records it ([`performance.md`](performance.md)).
 
-**A JSON response costs what bare `serde_json` does, give or take the stack
-buffer.** The `respond` group's `json-small-bare` and `json-large-bare` serve
-the same documents under the same headers, written by `serde_json::to_vec`
-instead of `Json`'s writer. On an AMD Ryzen 7 7800X3D, counting libc too,
-`json-large` executes 1822922 instructions against the control's 1893826, and
-4 fewer heap blocks: the writer starts its heap at 2 KiB, where `to_vec`
-starts at 128 octets and doubles, and leaves no shared header for `Bytes` to
-add. `json-small` executes 5432 against 5380 and one block fewer. Zeroing the 1 KiB
-stack buffer accounts for those 52 and more: the zeroing costs 78 to 89
-instructions of `memset`, and the one allocation the writer saves offsets the
-rest. Safe Rust cannot leave the buffer uninitialized, and `unsafe_code` is
-forbidden. So in process there is no 1.5x for Kynos to remove. A gap that
-`kynos-bench` reads between a served JSON response and bare serialization
-comes from the request around the body.
+**A JSON response costs more than bare `serde_json` since rustc 1.100.1: 2.2%
+more program instructions on a large document, 3.1% on a small one.** The
+`respond` group's `json-small-bare` and `json-large-bare` serve the same
+documents under the same headers, written by `serde_json::to_vec` instead of
+`Json`'s writer. `requests.tsv` records, in program instructions:
+
+| Document | rustc | `Json` | bare | `Json` over bare |
+| --- | --- | --- | --- | --- |
+| `json-large` | 1.97.1 | 953411 | 1024299 | −70888 |
+| `json-large` | 1.100.1 | 973958 | 952890 | +21068 |
+| `json-small` | 1.97.1 | 3569 | 3566 | +3 |
+| `json-small` | 1.100.1 | 3570 | 3462 | +108 |
+
+On the large document that is a measured regression, not noise: the upgrade
+took 71409 instructions off the control and added 20547 to `Json`, whose
+writer lost its whole lead. No Kynos code changed between the two records. The
+rise is in `serde_json`'s `serialize_str` as compiled for `Json`'s writer; why
+1.100.1 compiles that instantiation worse and `to_vec`'s better is not
+established, and the gap is open.
+
+Counting libc too, on an AMD Ryzen 7 7800X3D, `json-large` under 1.97.1
+executed 1822922 instructions against the control's 1893826; under 1.100.1 it
+executes 1777932 against 1757394, 1.2% more. `json-small` executed 5432
+against 5380, and executes 5476 against 5472. Both rustcs give `Json` the same
+heap: 4 blocks fewer on the large document, since the writer starts its heap at
+2 KiB, where `to_vec` starts at 128 octets and doubles, and leaves no shared
+header for `Bytes` to add, and one fewer on the small. Under 1.97.1, zeroing
+the 1 KiB stack buffer accounted for `json-small`'s 52 and more: the zeroing
+cost 78 to 89 instructions of `memset`, and the one allocation the writer saves
+offset the rest. Safe Rust cannot leave the buffer uninitialized, and
+`unsafe_code` is forbidden. So in process there is no 1.5x for Kynos to remove,
+and a gap past these that `kynos-bench` reads between a served JSON response
+and bare serialization comes from the request around the body.
 
 **A request through the server pays for its connection first.**
 `connection_h1.plaintext` sends `plaintext`'s request through

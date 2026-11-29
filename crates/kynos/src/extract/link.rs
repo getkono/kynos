@@ -113,6 +113,10 @@ impl<E> std::fmt::Debug for Link<E> {
 impl<C: Sync, E: EndpointUri> FromRequestParts<C> for Link<E> {
     type Rejection = Infallible;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn from_request_parts(parts: &mut Parts, _context: &C) -> Result<Self, Self::Rejection> {
         let template = parts
             .extensions

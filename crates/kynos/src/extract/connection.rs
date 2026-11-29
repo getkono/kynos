@@ -577,6 +577,10 @@ fn ip(address: &TransportAddress) -> Option<SocketAddr> {
 impl<C: Sync> FromRequestParts<C> for MatchedPath {
     type Rejection = Infallible;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn from_request_parts(parts: &mut Parts, _context: &C) -> Result<Self, Self::Rejection> {
         Ok(parts
             .extensions
@@ -602,6 +606,10 @@ impl Describe for MatchedPath {
 impl<C: Sync> FromRequestParts<C> for crate::http::forwarded::Forwarded {
     type Rejection = Infallible;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn from_request_parts(parts: &mut Parts, _context: &C) -> Result<Self, Self::Rejection> {
         Ok(parts
             .extensions
@@ -622,6 +630,10 @@ impl Describe for crate::http::forwarded::Forwarded {
 impl<C: Sync> FromRequestParts<C> for ConnectInfo {
     type Rejection = ConnectInfoRejection;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn from_request_parts(parts: &mut Parts, _context: &C) -> Result<Self, Self::Rejection> {
         Connection::of(parts)
             .peer_addr()
@@ -641,6 +653,10 @@ impl Describe for ConnectInfo {
 impl<C: Sync> FromRequestParts<C> for Connection {
     type Rejection = Infallible;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn from_request_parts(parts: &mut Parts, _context: &C) -> Result<Self, Self::Rejection> {
         Ok(Self::of(parts))
     }

@@ -214,6 +214,10 @@ impl<T> Range<T> {
 impl<C: Sync, T> FromRequestParts<C> for Range<T> {
     type Rejection = Infallible;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn from_request_parts(parts: &mut Parts, _context: &C) -> Result<Self, Infallible> {
         // No validator: a handler's octets carry no entity tag, so section
         // 13.1.5's condition cannot hold.

@@ -44,7 +44,7 @@ fn described<T: HeaderParams>() -> Vec<String> {
 #[test]
 fn only_a_described_group_adds_its_parameters() {
     assert_eq!(described::<Traced>(), ["x-trace"]);
-    assert!(described::<Untraced>().is_empty());
+    assert_eq!(described::<Untraced>(), [] as [String; 0]);
 }
 
 /// The header as it is written into a response's `headers` map.

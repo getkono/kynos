@@ -43,6 +43,10 @@
 //!   to `content_type`, which checks it against that set. `deliver` does not
 //!   exist until it has.
 
+// The traits are written as an application writes them, with `async fn`,
+// where a body that happens not to wait would otherwise be a `ready`.
+#![allow(clippy::unused_async_trait_impl)]
+
 use std::{
     net::Ipv4Addr,
     time::{Duration, SystemTime},

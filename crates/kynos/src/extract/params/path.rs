@@ -262,6 +262,10 @@ pub trait EncodeBinding<T>: private::Sealed {
 impl<C: Sync, T: PathInput<Binding: PathBinding<T>> + Send> FromRequestParts<C> for Path<T> {
     type Rejection = PathRejection;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn from_request_parts(parts: &mut Parts, _context: &C) -> Result<Self, Self::Rejection> {
         T::Binding::decode(parts).map(Path)
     }

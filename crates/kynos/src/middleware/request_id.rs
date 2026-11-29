@@ -304,6 +304,10 @@ impl AssignedId {
 impl<C: Sync> crate::extract::FromRequestParts<C> for Option<AssignedId> {
     type Rejection = Infallible;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn from_request_parts(
         parts: &mut http::Parts,
         _context: &C,

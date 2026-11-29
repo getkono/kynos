@@ -55,6 +55,10 @@ pub(crate) struct Keys;
 impl Authenticator<Bearer<Caller>, App> for Keys {
     type Error = AuthRejection;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "written as an application writes it, which is what is measured"
+    )]
     async fn authenticate(
         &self,
         presented: Presented<BearerToken>,
@@ -71,6 +75,10 @@ impl Authenticator<Bearer<Caller>, App> for Keys {
 impl Authenticator<Basic<Caller>, App> for Keys {
     type Error = AuthRejection;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "written as an application writes it, which is what is measured"
+    )]
     async fn authenticate(
         &self,
         presented: Presented<Credentials>,
@@ -89,6 +97,10 @@ impl Authenticator<Basic<Caller>, App> for Keys {
 impl Authenticator<ServiceKey, App> for Keys {
     type Error = AuthRejection;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "written as an application writes it, which is what is measured"
+    )]
     async fn authenticate(
         &self,
         presented: Presented<ApiKey>,

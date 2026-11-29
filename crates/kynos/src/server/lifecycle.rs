@@ -170,6 +170,10 @@ impl Draining {
 impl<C: Sync> FromRequestParts<C> for Draining {
     type Rejection = Infallible;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn from_request_parts(parts: &mut Parts, _context: &C) -> Result<Self, Self::Rejection> {
         Ok(Connection::of(parts).draining())
     }
@@ -233,6 +237,10 @@ impl Readiness {
 impl<C: Sync> FromRequestParts<C> for Readiness {
     type Rejection = Infallible;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a `ready` holding the output widens the request's future"
+    )]
     async fn from_request_parts(parts: &mut Parts, _context: &C) -> Result<Self, Self::Rejection> {
         Ok(Self(Connection::of(parts).draining().0))
     }
