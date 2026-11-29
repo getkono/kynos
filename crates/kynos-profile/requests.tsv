@@ -116,5 +116,5 @@ stream.binary_stream_16	3738	9	1740
 stream.compressed_stream_gzip	359452	73	335259
 stream.json_seq_16	25409	44	6388
 stream.ndjson_16	25402	44	6388
-stream.sse_16	39751	49	6708
-stream.sse_keepalive	42935	52	6836
+stream.sse_16	40192	49	6708
+stream.sse_keepalive	43376	52	6836
