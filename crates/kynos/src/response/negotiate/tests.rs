@@ -530,34 +530,63 @@ async fn negotiation_end_to_end() {
     );
 }
 
-/// The extractor declares its own rejections, so an operation whose return
-/// type names none of them still describes the 400 it answers with.
+/// `Accept` describes its own rejections, so an extractor reading through it,
+/// whose own rejection names neither, describes both by describing it.
 #[test]
-fn an_operation_reading_accept_describes_its_rejections() {
+fn accept_describes_its_rejections() {
+    use crate::{extract::describe::Describe, router::operation::OperationCx};
+
+    let mut registry = Registry::default();
+    let mut operation = OperationCx::new(&mut registry);
+    Accept::<(Text, Binary<Pdf>)>::describe(&mut operation);
+
+    let described = operation.finish().responses;
+    let statuses: Vec<&String> = described.responses.keys().collect();
+    assert_eq!(statuses, ["400", "406"]);
+}
+
+/// Under a policy naming an identity of its own, a refused `Accept` carries
+/// that identity and never `about:blank`, and the operation describes the one
+/// it sends rather than a choice of the two.
+#[test]
+fn a_refused_accept_is_described_only_as_the_installed_policy_names_it() {
+    use crate::error::members::{ProblemCx, ProblemIdentity, ProblemOrigin, ProblemPolicy};
+
+    struct Named;
+
+    impl ProblemPolicy for Named {
+        type Members = ();
+
+        fn identity(_: ProblemOrigin, _: crate::http::StatusCode) -> Option<ProblemIdentity> {
+            Some(ProblemIdentity::new("urn:test:negotiation", "Refused"))
+        }
+
+        fn members(_: &ProblemCx<'_>) {}
+    }
+
     async fn read(_: Accept<(Text, Binary<Pdf>)>) -> Text {
         Text(String::new())
     }
 
-    let router =
-        crate::Router::<()>::new().mount(crate::router::endpoint::builder::EndpointBuilder::<
-            (),
-            _,
-            _,
-        >::new(
+    let router = crate::Router::<()>::new().problems::<Named>().mount(
+        crate::router::endpoint::builder::EndpointBuilder::<(), _, _>::new(
             kynos_openapi::Method::Get,
             kynos_openapi::PathTemplate::parse("/read").expect("a usable path template"),
             read,
-        ));
+        ),
+    );
 
     let document =
         serde_json::to_value(router.openapi().expect("a describable router")).expect("JSON");
-    let statuses: Vec<&String> = document["paths"]["/read"]["get"]["responses"]
-        .as_object()
-        .expect("a map")
-        .keys()
-        .collect();
 
-    assert_eq!(statuses, ["200", "400", "406"]);
+    for status in ["400", "406"] {
+        let described = document["paths"]["/read"]["get"]["responses"][status].to_string();
+        assert!(
+            described.contains("urn:test:negotiation"),
+            "{status}: {described}"
+        );
+        assert!(!described.contains("about:blank"), "{status}: {described}");
+    }
 }
 
 /// Two offers are one media type to `Accept` when their type and subtype
