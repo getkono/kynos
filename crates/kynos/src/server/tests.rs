@@ -8875,6 +8875,23 @@ async fn a_stop_is_seen_though_every_poll_spends_the_budget() {
     assert!(served <= STOPPING + 1, "{served} requests were served");
 }
 
+/// A connection whose server is gone, its sender dropped without a word, ends
+/// as one whose stop was forced.
+#[cfg(feature = "http1")]
+#[tokio::test(start_paused = true)]
+async fn a_connection_whose_server_is_gone_ends() {
+    let (stop, lifecycle) = tokio::sync::watch::channel(super::Lifecycle::Running);
+    let (_client, io) = tokio::io::duplex(64 * 1024);
+    let connection = accepted(io, test_service(), super::Http1Config::default(), lifecycle);
+    tokio::task::yield_now().await;
+    assert!(!connection.is_finished(), "the server is still running");
+
+    let started = tokio::time::Instant::now();
+    drop(stop);
+    connection.await.expect("the connection task joins");
+    assert!(started.elapsed().is_zero(), "{:?}", started.elapsed());
+}
+
 /// A refusal that leaves request body unread still reaches its client: the
 /// connection is half-closed and the body discarded for a bounded while,
 /// rather than closed on octets whose reset erases the response (RFC 9112
@@ -9195,14 +9212,15 @@ mod lingering {
         }
     }
 
-    /// A forced stop does not wait for a lingering connection, and a drain
-    /// that its client ends in time does.
+    /// A forced stop does not wait for a lingering connection, whether or not
+    /// a drain came first, and a drain that its client ends in time does.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stop_ends_a_lingering_connection_as_it_ends_any_other() {
         use crate::server::lifecycle::Stopped;
 
         for (timeout, stopped) in [
             (std::time::Duration::ZERO, Stopped::TimedOut),
+            (std::time::Duration::from_millis(20), Stopped::TimedOut),
             (std::time::Duration::from_secs(60), Stopped::Drained),
         ] {
             let running = Server::new(refusing())
@@ -9228,12 +9246,10 @@ mod lingering {
 
             let stopping = std::time::Instant::now();
             let stop = running.shutdown();
-            let outcome = if timeout.is_zero() {
-                stop.await
-            } else {
+            if stopped == Stopped::Drained {
                 drop(client);
-                stop.await
-            };
+            }
+            let outcome = stop.await;
             assert_eq!(outcome.expect("the stop was asked for"), stopped);
             assert!(stopping.elapsed() < LINGER, "{:?}", stopping.elapsed());
         }
@@ -9405,10 +9421,9 @@ mod lingering {
                     .await
                     .expect("the request is written");
                 response(&mut client).await;
-                // Until the connection has nothing left to do.
-                for _ in 0..16 {
-                    tokio::task::yield_now().await;
-                }
+                // Idle, and kept: short of the one timeout and past no other.
+                tokio::time::sleep(LINGER).await;
+                assert!(!connection.is_finished(), "{timeout:?}: closed while idle");
 
                 let stopping = tokio::time::Instant::now();
                 stop.send_replace(Lifecycle::Draining);
@@ -9516,5 +9531,172 @@ mod lingering {
 
         let late = received.await.expect("the upgraded stream is read");
         assert_eq!(late, b"late");
+    }
+
+    /// A client that keeps sending, however little, is let go at the same
+    /// bound as a silent one: no octet extends it.
+    #[tokio::test(start_paused = true)]
+    async fn a_trickling_client_does_not_extend_the_linger() {
+        let step = LINGER / 40;
+        let started = tokio::time::Instant::now();
+        let (mut client, _connection) = serving(refusing());
+        client
+            .write_all(head(BODY).as_bytes())
+            .await
+            .expect("the head is written");
+        while started.elapsed() < LINGER * 3 && client.write_all(b" ").await.is_ok() {
+            tokio::time::sleep(step).await;
+        }
+        let held = started.elapsed();
+        assert!(
+            (LINGER..LINGER + step * 2).contains(&held),
+            "held for {held:?}"
+        );
+    }
+
+    /// Without an idle timeout the body reaches the chain erased rather than
+    /// wrapped, and one left unread still lingers.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_lingers_without_a_body_idle_timeout() {
+        let started = tokio::time::Instant::now();
+        let (mut client, io) = tokio::io::duplex(64 * 1024);
+        let connection = Server::new(refusing().with_body_stall(false))
+            .request_body_idle_timeout(None)
+            .serve_io(io, documentation_peer())
+            .expect("the configuration is accepted");
+        let connection = tokio::spawn(connection);
+        client
+            .write_all(head(BODY).as_bytes())
+            .await
+            .expect("the head is written");
+        client
+            .write_all(&vec![b' '; BODY])
+            .await
+            .expect("the body is written whole");
+        assert!(response(&mut client).await.starts_with("HTTP/1.1 413 "));
+        connection
+            .await
+            .expect("the connection task joins")
+            .expect("the connection ends cleanly");
+        let held = started.elapsed();
+        assert!(
+            (LINGER..LINGER + LINGER / 100).contains(&held),
+            "held for {held:?}"
+        );
+    }
+
+    /// A CONNECT is not tracked: refused, its connection closes at once, and
+    /// accepted, what its peer sends after the shutdown is the tunnel's.
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_is_neither_lingered_for_nor_discarded() {
+        const CONNECT: &[u8] = b"CONNECT example:80 HTTP/1.1\r\nhost: example:80\r\n\
+                                 content-length: 5242880\r\n\r\n";
+
+        let started = tokio::time::Instant::now();
+        let (mut client, connection) = serving(refusing());
+        client
+            .write_all(CONNECT)
+            .await
+            .expect("the head is written");
+        connection
+            .await
+            .expect("the connection task joins")
+            .expect("the connection ends cleanly");
+        assert!(started.elapsed().is_zero(), "{:?}", started.elapsed());
+        drop(client);
+
+        let document = kynos_openapi::Document::new(
+            kynos_openapi::SpecVersion::V3_1,
+            kynos_openapi::Info::new("Test", "1"),
+        );
+        let (ended, received) = tokio::sync::oneshot::channel();
+        let ended = std::sync::Mutex::new(Some(ended));
+        let tunnelling = Service::new(document, move |mut request: http::Request| {
+            let ended = ended.lock().expect("one request").take().expect("one");
+            let upgrade = hyper::upgrade::on(&mut request);
+            tokio::spawn(async move {
+                let upgraded = upgrade.await.expect("the connection tunnels");
+                let mut io = hyper_util::rt::TokioIo::new(upgraded);
+                io.shutdown().await.expect("the write side closes");
+                let mut late = Vec::new();
+                io.read_to_end(&mut late).await.expect("the rest is read");
+                let _ = ended.send(late);
+            });
+            async { http::Response::new(Body::empty()) }
+        });
+        let (mut client, _connection) = serving(tunnelling);
+        client
+            .write_all(CONNECT)
+            .await
+            .expect("the head is written");
+        let mut answered = String::new();
+        client
+            .read_to_string(&mut answered)
+            .await
+            .expect("the response is read to the shutdown");
+        assert!(answered.starts_with("HTTP/1.1 200 "), "{answered}");
+        client.write_all(b"late").await.expect("the tunnel is open");
+        drop(client);
+        let late = received.await.expect("the tunnel is read");
+        assert_eq!(late, b"late");
+    }
+
+    /// An HTTP/2 connection closes as soon as its drain is done, though a
+    /// stream's body was left unread and its client keeps the socket open.
+    #[cfg(feature = "http2")]
+    #[tokio::test(start_paused = true)]
+    async fn an_http2_connection_does_not_linger() {
+        use crate::server::{Lifecycle, protocol::http1::Http1Config};
+
+        const HEADERS: u8 = 0x1;
+        const SETTINGS: u8 = 0x4;
+        const PING: u8 = 0x6;
+        const ACK: u8 = 0x1;
+
+        let (stop, lifecycle) = tokio::sync::watch::channel(Lifecycle::Running);
+        let (mut client, io) = tokio::io::duplex(64 * 1024);
+        let connection = super::accepted(io, refusing(), Http1Config::default(), lifecycle);
+        let started = tokio::time::Instant::now();
+        client
+            .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+            .await
+            .expect("the preface and an empty SETTINGS write");
+        // `POST http /`, its headers ended and its stream left open.
+        client
+            .write_all(&[0, 0, 3, HEADERS, 0x4, 0, 0, 0, 1, 0x83, 0x86, 0x84])
+            .await
+            .expect("the request head is written");
+        let mut answered = false;
+        let mut header = [0_u8; 9];
+        while client.read_exact(&mut header).await.is_ok() {
+            let length = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+            let mut payload = vec![0; usize::try_from(length).expect("a frame fits")];
+            client
+                .read_exact(&mut payload)
+                .await
+                .expect("a frame payload reads");
+            match (header[3], header[4] & ACK) {
+                (HEADERS, _) => {
+                    answered = true;
+                    stop.send_replace(Lifecycle::Draining);
+                }
+                (SETTINGS, 0) => client
+                    .write_all(&[0, 0, 0, SETTINGS, ACK, 0, 0, 0, 0])
+                    .await
+                    .expect("the SETTINGS is acknowledged"),
+                (PING, 0) => {
+                    let answer = [&[0, 0, 8, PING, ACK, 0, 0, 0, 0][..], &payload].concat();
+                    client
+                        .write_all(&answer)
+                        .await
+                        .expect("the PING is acknowledged");
+                }
+                _ => {}
+            }
+        }
+        assert!(answered, "the request was answered");
+        connection.await.expect("the connection task joins");
+        assert!(started.elapsed().is_zero(), "{:?}", started.elapsed());
+        drop(client);
     }
 }
