@@ -697,6 +697,29 @@ fn a_parameter_rejection_declares_nothing_but_a_bad_request() {
     }
 }
 
+/// What a hand-written extractor failing with an `AuthRejection` declares on a
+/// routed operation: both statuses, and on the 401 the members the router's
+/// policy sends.
+#[test]
+fn a_served_authentication_refusal_declares_the_members_the_router_installs() {
+    use crate::{response::Responses, schema::registry::Registry};
+
+    let registry = &mut Registry::new();
+    let code = serde_json::from_value(serde_json::json!({ "type": "string" })).expect("a schema");
+    registry.declare_problem_policy(vec![("code".to_owned(), code, true)], |_, _| None);
+
+    let served = AuthRejection::__served_responses(registry);
+    assert_eq!(served.responses.keys().collect::<Vec<_>>(), ["401", "403"]);
+
+    let served = serde_json::to_value(served).expect("responses serialize");
+    let unauthorized = &served["401"]["content"]["application/problem+json"]["schema"];
+    assert_eq!(
+        unauthorized["allOf"][1]["properties"]["code"],
+        serde_json::json!({ "type": "string" }),
+        "{unauthorized}"
+    );
+}
+
 /// 401 and 403 exist in exactly one rejection, so an operation acquires them
 /// only through an argument that can raise them.
 #[test]
