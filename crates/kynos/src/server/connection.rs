@@ -12,7 +12,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -432,37 +432,31 @@ fn first_head_deadline_from_now(config: &TransportConfig) -> Option<Instant> {
     first_head_deadline(config, Instant::now())
 }
 
-/// How far a connection's requests have come, which its first-head deadline
-/// and its close share.
+/// What a connection's requests tell its first-head deadline and its close.
 #[derive(Default)]
 struct Progress {
-    /// [`SILENT`], [`SETTLED`], or under `http1` [`linger::UNREAD`] or
-    /// [`linger::UPGRADED`].
-    state: AtomicU8,
+    /// Whether the first request head has arrived.
+    seen: AtomicBool,
     /// The wake-up [`unheard`] races its deadline against.
     arrived: Notify,
+    #[cfg(feature = "http1")]
+    exchange: linger::Exchange,
 }
-
-/// No request head has arrived.
-const SILENT: u8 = 0;
-/// A head has arrived, and its body is not known to be left unread.
-const SETTLED: u8 = 1;
 
 impl Progress {
     /// Records a request head. Loaded before stored, so a busy connection
     /// does not write a shared line on every request; only the first head
     /// notifies.
     fn record(&self) {
-        if self.state.load(Ordering::Relaxed) != SETTLED
-            && self.state.swap(SETTLED, Ordering::Relaxed) == SILENT
-        {
+        if !self.seen.load(Ordering::Relaxed) {
+            self.seen.store(true, Ordering::Relaxed);
             // A permit, so a head recorded before `arrived` is polled is
             // still seen.
             self.arrived.notify_one();
         }
     }
 
-    /// Resolves once [`record`](Self::record) has first run.
+    /// Resolves once [`record`](Self::record) has run.
     async fn arrived(&self) {
         self.arrived.notified().await;
     }
@@ -494,31 +488,39 @@ async fn unheard(deadline: Option<Instant>, head: Option<&Progress>) {
 /// Their methods share names but no trait, so one list keeps them alike.
 #[cfg(feature = "http1")]
 macro_rules! tune_http1 {
-    ($http1:expr, $config:expr) => {{
+    ($http1:expr, $config:expr, $progress:expr) => {{
         let http1 = $http1;
         let config = &$config.http1;
+        // Always a timeout, so that every head is waited for on the timer;
+        // without one configured, the timer's never fires.
+        let timeout = config.header_read_timeout;
         http1
             .keep_alive(config.keep_alive)
-            .header_read_timeout(config.header_read_timeout)
+            .header_read_timeout(timeout.unwrap_or_default())
             .max_buf_size(config.max_buffer_size)
-            .timer(TokioTimer::new());
+            .timer(linger::Heads::new($progress, timeout.is_some()));
         http1.max_headers(config.max_headers);
     }};
 }
 
 /// hyper's HTTP/1 driver alone, tuned as `config` says.
 #[cfg(feature = "http1")]
-fn http1(config: &TransportConfig) -> hyper::server::conn::http1::Builder {
+fn http1(
+    config: &TransportConfig,
+    progress: &Arc<Progress>,
+) -> hyper::server::conn::http1::Builder {
     let mut http1 = hyper::server::conn::http1::Builder::new();
-    tune_http1!(&mut http1, config);
+    tune_http1!(&mut http1, config, progress);
     http1
 }
 
 /// hyper-util's driver for either protocol, tuned as `config` says.
-fn builder(config: &TransportConfig) -> auto::Builder<TokioExecutor> {
+fn builder(config: &TransportConfig, progress: &Arc<Progress>) -> auto::Builder<TokioExecutor> {
     let mut builder = auto::Builder::new(TokioExecutor::new());
     #[cfg(feature = "http1")]
-    tune_http1!(&mut builder.http1(), config);
+    tune_http1!(&mut builder.http1(), config, progress);
+    #[cfg(not(feature = "http1"))]
+    let _ = progress;
     #[cfg(feature = "http2")]
     {
         let mut http2 = builder.http2();
@@ -639,7 +641,9 @@ where
     match pinned {
         #[cfg(feature = "http1")]
         Some(Protocol::Http1) => {
-            let connection = http1(&config).serve_connection(io, handler).with_upgrades();
+            let connection = http1(&config, &progress)
+                .serve_connection(io, handler)
+                .with_upgrades();
             drive(
                 connection,
                 hyper::server::conn::http1::UpgradeableConnection::graceful_shutdown,
@@ -651,7 +655,7 @@ where
         }
         #[cfg(feature = "http2")]
         Some(Protocol::Http2) => {
-            let builder = builder(&config).http2_only();
+            let builder = builder(&config, &progress).http2_only();
             let connection = builder.serve_connection(io, handler);
             drive(
                 connection,
@@ -663,7 +667,7 @@ where
             .await
         }
         None => {
-            let builder = builder(&config);
+            let builder = builder(&config, &progress);
             let connection = builder.serve_connection_with_upgrades(io, handler);
             drive(
                 connection,
@@ -799,24 +803,26 @@ pub(in crate::server) mod linger {
         future::Future,
         io::{IoSlice, Result},
         pin::Pin,
-        sync::{Arc, atomic::Ordering},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
         task::{Context, Poll, ready},
-        time::Duration,
+        time::{Duration, Instant},
     };
 
-    use hyper::body::{Body, Frame, Incoming, SizeHint};
+    use hyper::{
+        body::{Body, Frame, Incoming, SizeHint},
+        rt::Timer,
+    };
+    use hyper_util::rt::TokioTimer;
     use tokio::{
         io::{AsyncRead, AsyncWrite, ReadBuf},
         time::Sleep,
     };
 
-    use super::{Progress, SETTLED};
+    use super::Progress;
     use crate::http::{Method, StatusCode, Version, body::BoxError};
-
-    /// The last request's body was dropped before its end.
-    const UNREAD: u8 = 2;
-    /// The connection left HTTP, so its octets are no request's body.
-    const UPGRADED: u8 = 3;
 
     /// How long a connection lingers, and so how much longer it holds its
     /// permit.
@@ -830,18 +836,110 @@ pub(in crate::server) mod linger {
     /// How many octets one read discards at most.
     const CHUNK: usize = 16 * 1024;
 
-    /// Marks its connection when dropped, unless the body ended first. Empty
+    /// Which exchange an HTTP/1 connection is in, and whether that one's body
+    /// was dropped unread: the number doubled, and one more once it was.
+    ///
+    /// A body marks its own exchange or nothing. One that outlives it, held
+    /// by a handler past its response or past an upgrade, names a number the
+    /// connection no longer has.
+    #[derive(Default)]
+    pub(super) struct Exchange(AtomicUsize);
+
+    impl Exchange {
+        /// The exchange a request just read belongs to.
+        fn current(&self) -> usize {
+            self.0.load(Ordering::Relaxed)
+        }
+
+        /// Leaves the exchange, and its mark, behind. Called only on the
+        /// connection's task; a mark set between the load and the store is
+        /// one the store means to discard.
+        fn leave(&self) {
+            let next = (self.0.load(Ordering::Relaxed) | 1).wrapping_add(1);
+            self.0.store(next, Ordering::Relaxed);
+        }
+
+        /// Marks `exchange` unread, where the connection is still in it.
+        fn mark(&self, exchange: usize) {
+            let _ = self.0.compare_exchange(
+                exchange,
+                exchange | 1,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
+
+        fn is_unread(&self) -> bool {
+            self.0.load(Ordering::Acquire) & 1 == 1
+        }
+    }
+
+    /// The timer hyper waits for each request head on, which is how the end
+    /// of an exchange is seen: hyper asks for the next head only once it has
+    /// read the last body to its end, itself where no handler did.
+    pub(super) struct Heads {
+        progress: Arc<Progress>,
+        /// Whether a head that does not arrive in time ends the connection.
+        timed: bool,
+    }
+
+    impl Heads {
+        pub(super) fn new(progress: &Arc<Progress>, timed: bool) -> Self {
+            Self {
+                progress: Arc::clone(progress),
+                timed,
+            }
+        }
+    }
+
+    impl Timer for Heads {
+        fn sleep(&self, duration: Duration) -> Pin<Box<dyn hyper::rt::Sleep>> {
+            TokioTimer::new().sleep(duration)
+        }
+
+        fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn hyper::rt::Sleep>> {
+            self.progress.exchange.leave();
+            if self.timed {
+                TokioTimer::new().sleep_until(deadline)
+            } else {
+                Box::pin(Never)
+            }
+        }
+
+        fn reset(&self, sleep: &mut Pin<Box<dyn hyper::rt::Sleep>>, deadline: Instant) {
+            *sleep = self.sleep_until(deadline);
+        }
+
+        fn now(&self) -> Instant {
+            TokioTimer::new().now()
+        }
+    }
+
+    /// The wait for a head that has no timeout.
+    struct Never;
+
+    impl Future for Never {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<()> {
+            Poll::Pending
+        }
+    }
+
+    impl hyper::rt::Sleep for Never {}
+
+    /// Marks its exchange when dropped, unless the body ended first. Empty
     /// for a request without a body, and for HTTP/2, where a body left unread
     /// ends only its own stream.
     ///
-    /// hyper may still read a small body to its end after this drops, and
-    /// keep the connection; the mark then outlasts its body, until the next
-    /// head, and a close in between lingers until the client's own.
-    struct Unread(Option<Arc<Progress>>);
+    /// hyper may still read a small body to its end after this drops. The
+    /// mark then lasts until hyper asks for the next head, so only a
+    /// connection that closes on this very response lingers for it.
+    struct Unread(Option<(Arc<Progress>, usize)>);
 
-    /// `body`, tracked, and what clears its mark where the answer upgrades the
-    /// connection. Empty for CONNECT, whose success makes every later octet
-    /// the tunnel's and whose content has no meaning (RFC 9110 §9.3.6).
+    /// `body`, tracked, and what leaves its exchange where the answer upgrades
+    /// the connection. Empty for CONNECT, whose success makes every later
+    /// octet the tunnel's and whose content has no meaning (RFC 9110 §9.3.6).
     pub(super) fn track(
         body: Incoming,
         head: &hyper::http::request::Parts,
@@ -852,7 +950,7 @@ pub(in crate::server) mod linger {
             let unread = Unread(None);
             return (Tracked { unread, body }, None);
         }
-        let unread = Unread(Some(Arc::clone(progress)));
+        let unread = Unread(Some((Arc::clone(progress), progress.exchange.current())));
         (
             Tracked { unread, body },
             Some(Upgrade(Arc::clone(progress))),
@@ -861,20 +959,15 @@ pub(in crate::server) mod linger {
 
     impl Drop for Unread {
         fn drop(&mut self) {
-            if let Some(progress) = &self.0 {
-                // Never over `UPGRADED`: a handler may hold the body past it.
-                let _ = progress.state.compare_exchange(
-                    SETTLED,
-                    UNREAD,
-                    Ordering::Release,
-                    Ordering::Relaxed,
-                );
+            if let Some((progress, exchange)) = &self.0 {
+                progress.exchange.mark(*exchange);
             }
         }
     }
 
-    /// The connection whose mark [`settle`] clears where the answer to a
-    /// request with a body upgrades it.
+    /// The connection whose exchange [`settle`] leaves where the answer to a
+    /// request with a body upgrades it. A request without one marks nothing,
+    /// and neither do the bodies of the exchanges before it.
     pub(super) struct Upgrade(Arc<Progress>);
 
     /// Takes an answer's `status` before hyper has it, and so before hyper
@@ -882,7 +975,7 @@ pub(in crate::server) mod linger {
     pub(super) fn settle(upgrade: Option<Upgrade>, status: StatusCode) {
         if let Some(Upgrade(progress)) = upgrade {
             if status == StatusCode::SWITCHING_PROTOCOLS {
-                progress.state.store(UPGRADED, Ordering::Release);
+                progress.exchange.leave();
             }
         }
     }
@@ -990,7 +1083,7 @@ pub(in crate::server) mod linger {
             let this = self.get_mut();
             if this.linger.is_none() {
                 ready!(Pin::new(&mut this.io).poll_shutdown(context))?;
-                if this.progress.state.load(Ordering::Acquire) != UNREAD {
+                if !this.progress.exchange.is_unread() {
                     return Poll::Ready(Ok(()));
                 }
             }
