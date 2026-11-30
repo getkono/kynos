@@ -261,7 +261,8 @@ fn impls(
         }
 
         // The same list as a `const`, so two interceptors claiming one status
-        // is a compile error.
+        // on one operation are refused, at compile time or as the router is
+        // built.
         impl #impl_generics ::kynos::response::ShortCircuit for #name #ty_generics #where_clause {
             const STATUSES: &'static [u16] = #codes;
         }

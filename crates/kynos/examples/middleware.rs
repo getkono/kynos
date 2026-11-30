@@ -160,8 +160,8 @@ struct AdminSecret {
 /// The 401 `RequireSecret` answers with.
 ///
 /// `#[derive(ApiError)]` emits both halves of the declaration from one place:
-/// the responses the document prints, and the `const` the compiler compares
-/// when two interceptors cover one route.
+/// the responses the document prints, and the `const` compared when two
+/// interceptors cover one operation, at compile time or as the router is built.
 #[derive(Debug, thiserror::Error, ApiError)]
 #[error("the shared secret was absent or wrong")]
 #[problem(status = 401)]
