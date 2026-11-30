@@ -153,7 +153,7 @@ impl Waiters {
     fn register(&self, key: u64, waker: &Waker) {
         let mut set = lock(&self.0);
         match set.wakers.get_mut(&key) {
-            Some(known) if known.will_wake(waker) => {}
+            // Keeps the one it holds where the two wake the same task.
             Some(known) => known.clone_from(waker),
             None => {
                 set.wakers.insert(key, waker.clone());
