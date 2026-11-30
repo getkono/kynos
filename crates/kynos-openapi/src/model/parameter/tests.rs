@@ -128,6 +128,7 @@ fn styles_and_locations_are_named_as_a_description_spells_them() {
             location.as_str(),
             "{location:?}"
         );
+        assert_eq!(location.to_string(), location.as_str(), "{location:?}");
     }
 }
 
@@ -374,6 +375,61 @@ fn the_two_forms_of_example_replace_each_other() {
         .with_example(1);
     assert!(inline.named_examples().is_none());
     assert!(inline.example().is_some());
+}
+
+#[test]
+fn a_header_is_shown_one_way_and_answers_only_for_it() {
+    use crate::model::{
+        example::{Example, Examples},
+        parameter::header::Header,
+        reference::RefOr,
+    };
+
+    let header = || Header::new(Schema::of_type(SchemaType::Integer));
+    assert_eq!(header().examples(), None);
+
+    let inline = header()
+        .with_named_example("first", Example::new(1))
+        .with_example(2);
+    assert_eq!(inline.examples(), Some(&Examples::Inline(2.into())));
+    assert_eq!(inline.example(), Some(&2.into()));
+    assert_eq!(inline.named_examples(), None);
+
+    let named = header()
+        .with_example(2)
+        .with_named_example("first", Example::new(1));
+    assert_eq!(named.example(), None);
+    assert_eq!(
+        named
+            .named_examples()
+            .and_then(|examples| examples.get("first")),
+        Some(&RefOr::Item(Example::new(1)))
+    );
+}
+
+/// `allowReserved` sits beside `schema`, so it is read where a description
+/// states it and a content-described parameter has none.
+#[test]
+fn a_parameter_allows_reserved_characters_only_as_its_schema_states() {
+    for (stated, expected) in [
+        (
+            serde_json::json!({ "schema": true, "allowReserved": true }),
+            Some(true),
+        ),
+        (
+            serde_json::json!({ "schema": true, "allowReserved": false }),
+            Some(false),
+        ),
+        (serde_json::json!({ "schema": true }), None),
+        (serde_json::json!({ "content": { "text/plain": {} } }), None),
+    ] {
+        let mut json = stated.clone();
+        json["name"] = "q".into();
+        json["in"] = "query".into();
+        let parameter: Parameter = serde_json::from_value(json).expect("a parameter");
+
+        assert_eq!(parameter.allow_reserved(), expected, "{stated}");
+    }
 }
 
 #[test]
