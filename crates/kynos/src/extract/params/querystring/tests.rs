@@ -53,7 +53,10 @@ struct Bare;
 /// each holds wherever the value's does, and compares the value alone.
 #[test]
 fn a_marker_deriving_nothing_leaves_query_string_its_traits() {
-    use std::cmp::Ordering;
+    use std::{
+        cmp::Ordering,
+        hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
+    };
 
     use super::QueryString;
 
@@ -74,4 +77,6 @@ fn a_marker_deriving_nothing_leaves_query_string_its_traits() {
     );
     let set: std::collections::HashSet<_> = [query, copied, QueryString::new(8)].into();
     assert_eq!(set.len(), 2, "equal values hash alike");
+    let hasher = BuildHasherDefault::<DefaultHasher>::new();
+    assert_eq!(hasher.hash_one(query), hasher.hash_one(7_u64));
 }

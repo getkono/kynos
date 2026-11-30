@@ -48,7 +48,5 @@ where
 
 /// Application state is not part of the contract, so this contributes nothing.
 impl<T> Describe for Inject<T> {
-    fn describe(operation: &mut OperationCx<'_>) {
-        let _ = operation;
-    }
+    fn describe(_: &mut OperationCx<'_>) {}
 }
