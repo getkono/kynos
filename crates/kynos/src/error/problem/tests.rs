@@ -687,6 +687,40 @@ impl crate::error::members::ProblemPolicy for Oversized {
     fn members(_: &crate::error::members::ProblemCx<'_>) {}
 }
 
+/// A refusal declares the type it names, or `about:blank` where it names none,
+/// under the sentence it gives.
+#[test]
+fn a_refusal_declares_the_type_it_names_and_its_sentence() {
+    use crate::{
+        error::problem::{ProblemType, refusal_response},
+        schema::registry::Registry,
+    };
+
+    struct Oversize;
+
+    impl ProblemType for Oversize {
+        const TYPE_URI: Option<&'static str> = Some("https://errors.example.com/oversize");
+    }
+
+    let mut registry = Registry::new();
+    let untyped = refusal_response::<()>(&mut registry, "too large");
+    let typed = refusal_response::<Oversize>(&mut registry, "too large");
+
+    for (response, uri) in [
+        (untyped, "about:blank"),
+        (typed, "https://errors.example.com/oversize"),
+    ] {
+        let response = serde_json::to_value(response).expect("a response serializes");
+        assert_eq!(response["description"], "too large");
+        assert_eq!(
+            response["content"]["application/problem+json"]["schema"]["allOf"][1]["properties"]["type"]
+                ["const"],
+            uri,
+            "{response}"
+        );
+    }
+}
+
 /// A refusal naming `about:blank` is sent under the policy's identity, as one
 /// naming no type is, so it declares that identity too: a body whose `type`
 /// the declared `const` refuses is the drift RFC 9457 section 3.2 rules out.

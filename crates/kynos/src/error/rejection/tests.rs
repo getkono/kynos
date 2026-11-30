@@ -916,6 +916,51 @@ fn a_guard_writes_the_challenge_its_status_owes() {
     assert_eq!(challenges, [HeaderValue::from_static("Bearer")]);
 }
 
+/// The challenge a rejection carries is readable before it is sent: a 401's as
+/// it was set, and a 403's as the scope refusal set it.
+#[test]
+fn a_rejection_says_which_challenge_it_carries() {
+    const CHALLENGE: &str = "Bearer error=\"insufficient_scope\"";
+
+    let unauthenticated = AuthRejection::unauthenticated();
+    assert_eq!(unauthenticated.challenge(), None);
+    assert_eq!(
+        unauthenticated.with_challenge(Some("Basic")).challenge(),
+        Some("Basic")
+    );
+
+    let refused = AuthRejection::Forbidden {
+        type_uri: None,
+        challenge: Some(CHALLENGE),
+    };
+    assert_eq!(refused.challenge(), Some(CHALLENGE));
+}
+
+/// A guard's refusal reads as the error it refused with, and declares what that
+/// error does: described alone, and served with the members the router installs.
+#[test]
+fn a_guards_refusal_speaks_and_declares_as_its_error() {
+    use crate::{
+        error::rejection::GuardRejection, response::Responses, schema::registry::Registry,
+    };
+
+    assert_eq!(
+        GuardRejection::new(AuthRejection::unauthenticated()).to_string(),
+        "authentication is required"
+    );
+
+    let registry = &mut Registry::new();
+    let code = serde_json::from_value(serde_json::json!({ "type": "string" })).expect("a schema");
+    registry.declare_problem_policy(vec![("code".to_owned(), code, true)], |_, _| None);
+
+    let described = <GuardRejection>::responses(registry);
+    assert_eq!(described, AuthRejection::responses(registry));
+    let served = <GuardRejection>::__served_responses(registry);
+    assert_eq!(served, AuthRejection::__served_responses(registry));
+    // The policy's member is on the served form alone.
+    assert_ne!(described, served);
+}
+
 /// An unreachable store's 503 is the `about:blank` problem with the reason
 /// phrase as its title, and no challenge reaches it: an outage asks nothing of
 /// the credential.
