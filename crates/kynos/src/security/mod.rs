@@ -386,6 +386,8 @@ pub trait SecurityScheme: Send + Sync + 'static {
     /// [`Scoped`](auth::Scoped) argument. OAuth 2.0 and OpenID
     /// Connect call them scopes; OpenAPI lets any other scheme list role names
     /// here instead.
+    // Its one mutant is another empty slice, which is this one.
+    #[cfg_attr(test, mutants::skip)]
     #[must_use]
     fn scopes() -> &'static [Self::Scope] {
         &[]
@@ -434,6 +436,8 @@ pub trait SecurityScheme: Send + Sync + 'static {
     /// reads `T` beside the credential; a hand-written
     /// [`Carries`](carrier::Carries) that reads more than its credential
     /// declares it here. The default reads nothing more.
+    // Its one viable mutant is another empty list, which is this one.
+    #[cfg_attr(test, mutants::skip)]
     #[must_use]
     fn reads(registry: &mut Registry) -> Vec<Parameter> {
         let _ = registry;
