@@ -2,6 +2,7 @@ use super::{Document, SpecVersion};
 use crate::model::{
     info::Info,
     parameter::{Parameter, ParameterIn},
+    paths::operation::Operation,
     reference::{Ref, RefOr, UnresolvedRef},
     schema::{Schema, dialect::OAS_DIALECT},
 };
@@ -13,6 +14,7 @@ fn document() -> Document {
 #[test]
 fn a_new_document_declares_its_version() {
     assert_eq!(document().openapi, "3.1.2");
+    assert_eq!(SpecVersion::V3_1.to_string(), "3.1.2");
     assert_eq!(document().spec_version(), Some(SpecVersion::V3_1));
 }
 
@@ -293,4 +295,132 @@ fn a_schema_ref_fails_as_a_parameter_ref_does() {
             "{location}"
         );
     }
+}
+
+/// An operation assembled through its builders.
+fn place_order() -> Operation {
+    use crate::model::{
+        body::{RequestBody, media_type::MediaType},
+        example::Example,
+        response::{Response, Responses},
+        schema::{discriminator::Discriminator, object::SchemaObject},
+    };
+
+    let order = Schema::Object(Box::new(SchemaObject {
+        discriminator: Some(
+            Discriminator::new("kind").with_mapping("bulk", "#/components/schemas/Bulk"),
+        ),
+        ..SchemaObject::default()
+    }));
+    let body = RequestBody::new(
+        "application/json",
+        MediaType::new(order)
+            .with_named_example(
+                "single",
+                Example::new(1)
+                    .with_summary("One order")
+                    .with_description("A single order."),
+            )
+            .with_named_example_ref("bulk", Ref::new("#/components/examples/Bulk")),
+    )
+    .with_description("The order placed");
+
+    Operation::new("placeOrder")
+        .with_summary("Place an order")
+        .with_description("Places one order.")
+        .with_request_body(body)
+        .with_responses(
+            Responses::new().with(201, Response::new("placed").with_extension("x-cost", 2)),
+        )
+        .deprecated()
+}
+
+/// Every builder adds what it names to what is already there, so a document
+/// assembled through them emits all of it.
+#[test]
+fn a_document_assembled_through_its_builders_emits_everything_it_was_given() {
+    use crate::model::{
+        external_docs::ExternalDocumentation,
+        info::{Contact, License},
+        paths::{item::PathItem, method::Method, template::PathTemplate},
+        server::Server,
+        tag::Tag,
+    };
+
+    let info = Info::new("Orders", "1.0.0")
+        .with_summary("Order intake")
+        .with_description("Takes orders.")
+        .with_contact(Contact {
+            name: Some("API Team".to_owned()),
+            ..Contact::default()
+        })
+        .with_license(License::with_url("MIT", "https://example.com/LICENSE"));
+
+    let mut tag = Tag::new("orders");
+    tag.external_docs =
+        Some(ExternalDocumentation::new("https://example.com/docs").with_description("The guide"));
+
+    let mut doc = Document::new(SpecVersion::V3_1, info)
+        .with_server(Server::new("https://eu.example.com").with_description("Europe"))
+        .with_server(Server::new("https://us.example.com"))
+        .with_tag(tag)
+        .with_tag(Tag::new("billing"));
+    doc.paths.insert(
+        &PathTemplate::parse("/orders").expect("a template"),
+        PathItem::new().with_operation(Method::Post, place_order()),
+    );
+
+    assert_eq!(
+        serde_json::to_value(&doc).expect("serializable"),
+        serde_json::json!({
+            "openapi": "3.1.2",
+            "info": {
+                "title": "Orders",
+                "summary": "Order intake",
+                "description": "Takes orders.",
+                "contact": { "name": "API Team" },
+                "license": { "name": "MIT", "url": "https://example.com/LICENSE" },
+                "version": "1.0.0",
+            },
+            "servers": [
+                { "url": "https://eu.example.com", "description": "Europe" },
+                { "url": "https://us.example.com" },
+            ],
+            "paths": { "/orders": { "post": {
+                "summary": "Place an order",
+                "description": "Places one order.",
+                "operationId": "placeOrder",
+                "requestBody": {
+                    "description": "The order placed",
+                    "content": { "application/json": {
+                        "schema": { "discriminator": {
+                            "propertyName": "kind",
+                            "mapping": { "bulk": "#/components/schemas/Bulk" },
+                        } },
+                        "examples": {
+                            "single": {
+                                "summary": "One order",
+                                "description": "A single order.",
+                                "value": 1,
+                            },
+                            "bulk": { "$ref": "#/components/examples/Bulk" },
+                        },
+                    } },
+                    "required": true,
+                },
+                "responses": { "201": { "description": "placed", "x-cost": 2 } },
+                "deprecated": true,
+            } } },
+            "tags": [
+                {
+                    "name": "orders",
+                    "externalDocs": {
+                        "url": "https://example.com/docs",
+                        "description": "The guide",
+                    },
+                },
+                { "name": "billing" },
+            ],
+        })
+    );
 }

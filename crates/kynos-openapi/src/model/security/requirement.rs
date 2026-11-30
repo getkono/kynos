@@ -25,6 +25,9 @@ pub struct SecurityRequirement(pub Map<Vec<String>>);
 
 impl SecurityRequirement {
     /// Creates a requirement permitting anonymous access.
+    // The `Default::default()` mutant is this empty map spelled another way, so
+    // no test can tell the two apart.
+    #[cfg_attr(test, mutants::skip)]
     #[must_use]
     pub fn anonymous() -> Self {
         Self(Map::new())
