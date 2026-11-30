@@ -187,6 +187,12 @@ fn every_field(pieces: &'static [&'static [u8]], length: u32) -> impl Iterator<I
     })
 }
 
+/// The error says what was wrong with the cookie, for the log it ends in.
+#[test]
+fn an_unreadable_cookie_says_why() {
+    assert_eq!(Unreadable.to_string(), "the cookie value is not ASCII");
+}
+
 /// Every field over a closed alphabet of delimiters, names and a non-ASCII
 /// octet reads without panicking, and `jar` and `value_of` agree about it.
 ///
