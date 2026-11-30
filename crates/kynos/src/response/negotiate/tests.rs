@@ -141,6 +141,21 @@ fn at_equal_quality_specificity_then_the_clients_order_decides() {
     assert_eq!(chosen("*/*"), 0);
 }
 
+/// A subtype wildcard matches its own type alone (RFC 9110 section 12.5.1),
+/// so under another type it chooses nothing, rather than everything as `*/*`
+/// does.
+#[test]
+fn a_subtype_wildcard_matches_no_other_type() {
+    let chosen = Accept::<(Text, Binary<Pdf>)>::parse("image/*")
+        .expect("valid Accept header")
+        .choose::<(Text, Binary<Pdf>)>();
+
+    assert!(
+        matches!(chosen, Err(NegotiationRejection::NotAcceptable)),
+        "{chosen:?}"
+    );
+}
+
 #[test]
 fn accept_rejects_zero_quality_and_malformed_values() {
     assert!(
@@ -218,6 +233,31 @@ async fn an_empty_repeated_field_line_is_ignored() {
         .ok();
 
     assert_eq!(chosen, Some(1));
+}
+
+/// Repeated field lines are one list (RFC 9110 section 5.3): a range on either
+/// line counts, and neither runs into the other.
+#[tokio::test]
+async fn repeated_field_lines_are_one_list() {
+    for lines in [
+        ["text/plain;q=0.1", "application/pdf"],
+        ["application/pdf", "text/plain;q=0.1"],
+    ] {
+        let mut parts = http::Request::new(()).into_parts().0;
+        for line in lines {
+            parts
+                .headers
+                .append(header::ACCEPT, HeaderValue::from_static(line));
+        }
+
+        let chosen = Accept::<(Text, Binary<Pdf>)>::from_request_parts(&mut parts, &())
+            .await
+            .expect("a well-formed Accept list")
+            .choose::<(Text, Binary<Pdf>)>()
+            .ok();
+
+        assert_eq!(chosen, Some(1), "{lines:?}");
+    }
 }
 
 /// A media range with no `/` is not a media range.
@@ -490,6 +530,36 @@ async fn negotiation_end_to_end() {
     );
 }
 
+/// The extractor declares its own rejections, so an operation whose return
+/// type names none of them still describes the 400 it answers with.
+#[test]
+fn an_operation_reading_accept_describes_its_rejections() {
+    async fn read(_: Accept<(Text, Binary<Pdf>)>) -> Text {
+        Text(String::new())
+    }
+
+    let router =
+        crate::Router::<()>::new().mount(crate::router::endpoint::builder::EndpointBuilder::<
+            (),
+            _,
+            _,
+        >::new(
+            kynos_openapi::Method::Get,
+            kynos_openapi::PathTemplate::parse("/read").expect("a usable path template"),
+            read,
+        ));
+
+    let document =
+        serde_json::to_value(router.openapi().expect("a describable router")).expect("JSON");
+    let statuses: Vec<&String> = document["paths"]["/read"]["get"]["responses"]
+        .as_object()
+        .expect("a map")
+        .keys()
+        .collect();
+
+    assert_eq!(statuses, ["200", "400", "406"]);
+}
+
 /// Two offers are one media type to `Accept` when their type and subtype
 /// match ignoring case, whatever parameters either carries. `Accept` trims
 /// each half on its own, so whitespace beside the slash separates nothing.
@@ -504,6 +574,8 @@ fn offers_accept_cannot_tell_apart_share_a_media_type() {
         ("text/html; charset=utf-8", " text/html ;level=1"),
         ("text/plain", "text/ plain"),
         ("text /plain", "text/plain"),
+        // No slash, so no range matches either: their `content` keys collide.
+        ("text", " TEXT ; charset=utf-8"),
     ] {
         assert!(same_media_type(left, right), "{left:?} and {right:?}");
     }
@@ -512,6 +584,8 @@ fn offers_accept_cannot_tell_apart_share_a_media_type() {
         ("text/plain", "text/html; charset=utf-8"),
         ("application/json", "application/problem+json"),
         ("text/plain", "application/plain"),
+        ("text", "html"),
+        ("text", "text/plain"),
     ] {
         assert!(!same_media_type(left, right), "{left:?} and {right:?}");
     }

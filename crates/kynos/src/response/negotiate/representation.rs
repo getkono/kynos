@@ -109,18 +109,17 @@ impl<M: MediaType> Representation for Binary<M> {}
 
 /// Refuses, in the constant evaluation calling it, two of `media_types` that
 /// [`same_media_type`] cannot tell apart.
-pub(super) const fn distinct(media_types: &[&str]) {
-    let mut first = 0;
-    while first < media_types.len() {
-        let mut second = first + 1;
-        while second < media_types.len() {
+pub(super) const fn distinct(mut media_types: &[&str]) {
+    while let [first, rest @ ..] = media_types {
+        media_types = rest;
+        let mut later = rest;
+        while let [second, rest @ ..] = later {
+            later = rest;
             assert!(
-                !same_media_type(media_types[first], media_types[second]),
+                !same_media_type(first, second),
                 "`Negotiated` offers two alternatives under one media type"
             );
-            second += 1;
         }
-        first += 1;
     }
 }
 
