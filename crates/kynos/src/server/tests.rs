@@ -8941,6 +8941,45 @@ async fn a_kept_alive_connection_without_a_second_head_is_closed_at_the_header_r
     }
 }
 
+/// A connection whose stop has already begun serves nothing, though a whole
+/// request is buffered for it: the stop is read before the request is.
+#[cfg(feature = "http1")]
+#[tokio::test(start_paused = true)]
+async fn a_request_buffered_under_a_begun_stop_is_not_served() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    for stop in [super::Lifecycle::Draining, super::Lifecycle::Forced] {
+        let (_stop, lifecycle) = tokio::sync::watch::channel(stop);
+        let served = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&served);
+        let document = kynos_openapi::Document::new(
+            kynos_openapi::SpecVersion::V3_1,
+            kynos_openapi::Info::new("Test", "1"),
+        );
+        let counting = crate::router::service::Service::new(document, move |_| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            async { crate::http::Response::new(crate::http::body::Body::empty()) }
+        });
+        let (mut client, io) = tokio::io::duplex(64 * 1024);
+        client
+            .write_all(b"GET / HTTP/1.1\r\nhost: example\r\n\r\n")
+            .await
+            .expect("the request is written");
+        let connection = accepted(io, counting, super::Http1Config::default(), lifecycle);
+        let mut answer = String::new();
+        client
+            .read_to_string(&mut answer)
+            .await
+            .expect("the close is read");
+        connection.await.expect("the connection task joins");
+
+        let served = served.load(Ordering::Relaxed);
+        assert_eq!(served, 0, "{stop:?}: {answer}");
+        assert_eq!(answer, "", "{stop:?}");
+    }
+}
+
 /// A refusal that leaves request body unread still reaches its client: the
 /// connection is half-closed and the body discarded for a bounded while,
 /// rather than closed on octets whose reset erases the response (RFC 9112
