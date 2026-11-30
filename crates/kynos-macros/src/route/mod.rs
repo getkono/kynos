@@ -28,9 +28,14 @@ use crate::route::{
 /// macro and the router from disagreeing, which is what let a method past this
 /// check and into a panic at router construction.
 fn unmountable(method: &str) -> Option<String> {
+    unmountable_in(method, cfg!(feature = "openapi32"))
+}
+
+/// [`unmountable`], for a build with `openapi32` or one without it.
+fn unmountable_in(method: &str, openapi32: bool) -> Option<String> {
     // Checked before the model, whose own `openapi32` could be on through
     // another host dependency while this crate's, which `kynos` sets, is off.
-    if method == "QUERY" && !cfg!(feature = "openapi32") {
+    if method == "QUERY" && !openapi32 {
         return Some(
             "`QUERY` has no Path Item field in OpenAPI 3.1; enable the `openapi32` feature"
                 .to_owned(),
