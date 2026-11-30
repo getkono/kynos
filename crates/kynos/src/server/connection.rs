@@ -9,12 +9,11 @@
 use std::{
     convert::Infallible,
     future::Future,
-    pin::{Pin, pin},
+    pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
-    task::Poll,
 };
 
 use hyper::service::service_fn;
@@ -440,9 +439,6 @@ struct Progress {
     /// [`SILENT`], [`SETTLED`], or under `http1` [`linger::UNREAD`] or
     /// [`linger::UPGRADED`].
     state: AtomicU8,
-    /// Whether an HTTP/2 stream was opened, and so whether there is an idle
-    /// connection to time.
-    multiplexed: AtomicBool,
     /// The wake-up [`unheard`] races its deadline against.
     arrived: Notify,
 }
@@ -582,10 +578,8 @@ where
         // Taken before the handler runs and released with the response body,
         // so a stream is in flight for as long as hyper serves it.
         #[cfg(feature = "http2")]
-        let in_flight = (request.version() == hyper::Version::HTTP_2).then(|| {
-            handler_progress.multiplexed.store(true, Ordering::Relaxed);
-            handler_streams.open()
-        });
+        let in_flight =
+            (request.version() == hyper::Version::HTTP_2).then(|| handler_streams.open());
         let service = Arc::clone(&service);
         // A reference count, not a copy of what the handshake produced.
         let connection_info = connection_info.clone();
@@ -633,7 +627,7 @@ where
     // A connection with no request head is closed by dropping the codec, even
     // mid-drain: nothing is in flight, and hyper's HTTP/2 server cannot finish
     // a graceful shutdown before the preface arrives.
-    let unheard = pin!(unheard(deadline, Some(&progress)));
+    let unheard = unheard(deadline, Some(&progress));
     #[cfg(feature = "http2")]
     let idle = || streams.idle(config.http2.idle_timeout);
     #[cfg(not(feature = "http2"))]
@@ -645,13 +639,12 @@ where
     match pinned {
         #[cfg(feature = "http1")]
         Some(Protocol::Http1) => {
-            let connection = pin!(http1(&config).serve_connection(io, handler).with_upgrades());
+            let connection = http1(&config).serve_connection(io, handler).with_upgrades();
             drive(
                 connection,
                 hyper::server::conn::http1::UpgradeableConnection::graceful_shutdown,
                 lifecycle,
                 unheard,
-                &progress,
                 idle,
             )
             .await
@@ -659,26 +652,24 @@ where
         #[cfg(feature = "http2")]
         Some(Protocol::Http2) => {
             let builder = builder(&config).http2_only();
-            let connection = pin!(builder.serve_connection(io, handler));
+            let connection = builder.serve_connection(io, handler);
             drive(
                 connection,
                 auto::Connection::graceful_shutdown,
                 lifecycle,
                 unheard,
-                &progress,
                 idle,
             )
             .await
         }
         None => {
             let builder = builder(&config);
-            let connection = pin!(builder.serve_connection_with_upgrades(io, handler));
+            let connection = builder.serve_connection_with_upgrades(io, handler);
             drive(
                 connection,
                 auto::UpgradeableConnection::graceful_shutdown,
                 lifecycle,
                 unheard,
-                &progress,
                 idle,
             )
             .await
@@ -690,11 +681,10 @@ where
 /// `lifecycle` reaches `Draining` or it stays quiet for a whole idle period, and it
 /// is dropped once `unheard` resolves or the stop is forced.
 async fn drive<D, E, R>(
-    mut connection: Pin<&mut D>,
+    connection: D,
     drain: impl Fn(Pin<&mut D>),
     mut lifecycle: watch::Receiver<Lifecycle>,
-    mut unheard: Pin<&mut impl Future<Output = ()>>,
-    progress: &Progress,
+    unheard: impl Future<Output = ()>,
     idle: impl Fn() -> R,
 ) -> Result<(), BoxError>
 where
@@ -702,22 +692,14 @@ where
     E: Into<BoxError>,
     R: Future<Output = ()>,
 {
+    tokio::pin!(connection);
+    tokio::pin!(unheard);
     let quiet = idle();
     tokio::pin!(quiet);
-    let begun = *lifecycle.borrow();
-    let mut draining = begun.is_stopping();
-    if begun == Lifecycle::Forced {
-        return Ok(());
-    }
-    if draining {
-        drain(connection.as_mut());
-    }
+    let mut draining = false;
     loop {
         tokio::select! {
             biased;
-            // Before the waits, so a connection that ends on its first poll
-            // registers none of them.
-            result = &mut connection => return result.map_err(Into::into),
             state = wait_until_stopping(&mut lifecycle), if !draining => {
                 if state == Lifecycle::Forced {
                     return Ok(());
@@ -727,18 +709,11 @@ where
                 // A drain gets a whole idle period of its own.
                 quiet.set(idle());
             }
+            result = &mut connection => return result.map_err(Into::into),
             () = &mut unheard => return Err(NO_REQUEST_HEAD.into()),
             // GOAWAY first, still serving streams opened before it was read; a
             // further idle period in the drain means the close never came.
-            // Left unpolled, and so unarmed, until a stream opens, which the
-            // connection's poll above does on this task.
-            () = std::future::poll_fn(|context| {
-                if progress.multiplexed.load(Ordering::Relaxed) {
-                    quiet.as_mut().poll(context)
-                } else {
-                    Poll::Pending
-                }
-            }) => {
+            () = &mut quiet => {
                 if draining {
                     return Err(IDLE.into());
                 }
