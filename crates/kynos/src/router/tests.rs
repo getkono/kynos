@@ -38,6 +38,39 @@ macro_rules! at {
     };
 }
 
+/// A 415 declaring `Accept-Query` keeps its own declaration alone, whatever
+/// case it spells the field in, since RFC 9110 section 5.1 compares field
+/// names without case; one declaring none gains the framework's spelling.
+#[cfg(feature = "openapi32")]
+#[test]
+fn a_query_415_declares_accept_query_once_whatever_its_case() {
+    use kynos_openapi::{Header, Operation, RefOr, RequestBody, Response, Responses, Schema};
+
+    let own = || Header::new(Schema::any()).with_description("the application's");
+    let declared = |response: Response| {
+        let mut operation = Operation::new("search");
+        operation.request_body = Some(RefOr::Item(RequestBody::json(Schema::any())));
+        operation.responses = Responses::new().with(415, response);
+
+        let operation = super::install::declare_accept_query(Method::Query, operation);
+        let Some(RefOr::Item(response)) = operation.responses.responses.get("415") else {
+            panic!("the 415 entry is an item");
+        };
+        response.headers.clone().into_iter().collect::<Vec<_>>()
+    };
+
+    for spelling in ["Accept-Query", "accept-query", "ACCEPT-QUERY"] {
+        assert_eq!(
+            declared(Response::new("refused").with_header(spelling, own())),
+            [(spelling.to_owned(), RefOr::Item(own()))],
+        );
+    }
+
+    let gained = declared(Response::new("refused"));
+    let names: Vec<_> = gained.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["Accept-Query"]);
+}
+
 /// Each way one router absorbs another: under a prefix, and merged.
 fn absorbed(outer: Router<()>, inner: Router<()>, how: &str) -> Router<()> {
     match how {
