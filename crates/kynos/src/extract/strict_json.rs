@@ -394,3 +394,6 @@ impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for Strict<'_, S> {
         self.inner.deserialize(Strict { inner, state })
     }
 }
+
+#[cfg(test)]
+mod tests;
