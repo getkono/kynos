@@ -205,7 +205,7 @@ pub(crate) mod test_client {
     };
 
     /// Room for a head and a few frames each way, as a socket buffer has.
-    const DUPLEX_CAPACITY: usize = 64 * 1024;
+    const DUPLEX_CAPACITY: usize = 65_536;
 
     impl<C> Server<C> {
         /// The service every connection shares, for its description.
@@ -306,7 +306,11 @@ pub(crate) mod test_client {
     /// [`reset`](TestClosed::is_reset): a server that answers an oversized
     /// head and hangs up may do either before the client is done.
     #[cfg(feature = "http1")]
-    async fn stall_on<I>(mut io: I, head: &[u8], started: Instant) -> std::io::Result<TestClosed>
+    pub(in crate::server) async fn stall_on<I>(
+        mut io: I,
+        head: &[u8],
+        started: Instant,
+    ) -> std::io::Result<TestClosed>
     where
         I: AsyncRead + AsyncWrite + Unpin,
     {
