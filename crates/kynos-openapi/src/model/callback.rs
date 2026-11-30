@@ -65,3 +65,6 @@ impl<'de> Deserialize<'de> for Callback {
         Ok(Self { items, extensions })
     }
 }
+
+#[cfg(test)]
+mod tests;

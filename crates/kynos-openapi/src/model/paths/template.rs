@@ -267,9 +267,9 @@ impl PathTemplate {
         while let Some(open) = rest.find('{') {
             out.push_str(&rest[..open]);
             out.push_str("{}");
-            let after_open = &rest[open + 1..];
-            let close = after_open.find('}').expect("parse validated the braces");
-            rest = &after_open[close + 1..];
+            let expression = &rest[open..];
+            let close = expression.find('}').expect("parse validated the braces");
+            rest = &expression[close + 1..];
         }
         out.push_str(rest);
         out

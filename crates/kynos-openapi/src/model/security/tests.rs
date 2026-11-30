@@ -156,3 +156,20 @@ fn an_api_key_is_carried_only_in_a_query_header_or_cookie() {
         );
     }
 }
+
+/// The empty Security Requirement Object admits an anonymous caller; one
+/// naming a scheme does not, whether or not it asks for a scope.
+#[test]
+fn only_the_empty_requirement_is_anonymous() {
+    use crate::model::security::requirement::SecurityRequirement;
+
+    let anonymous = SecurityRequirement::anonymous();
+    assert!(anonymous.is_anonymous());
+    assert_eq!(
+        serde_json::to_value(&anonymous).expect("serializable"),
+        serde_json::json!({})
+    );
+
+    assert!(!SecurityRequirement::scheme("Bearer").is_anonymous());
+    assert!(!anonymous.and("Bearer", ["read"]).is_anonymous());
+}
