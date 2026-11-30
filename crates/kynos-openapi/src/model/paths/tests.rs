@@ -208,6 +208,10 @@ fn the_root_and_a_trailing_slash_are_still_paths() {
 fn a_slash_inside_an_expression_does_not_open_a_segment() {
     let template = PathTemplate::parse("/files/{a/b}").expect("valid");
     assert_eq!(template.variables(), ["a/b"]);
+
+    // Nor are two of them an empty segment.
+    let template = PathTemplate::parse("/files/{a//b}").expect("valid");
+    assert_eq!(template.variables(), ["a//b"]);
 }
 
 #[test]
@@ -252,6 +256,29 @@ fn a_trailing_slash_on_the_prefix_does_not_double_up() {
         template.with_prefix("/v1/").expect("valid").as_str(),
         "/v1/users"
     );
+}
+
+/// An extension keeps a Paths Object from being empty without declaring a
+/// path in it.
+#[test]
+fn an_extension_fills_paths_without_declaring_one() {
+    use crate::model::paths::Paths;
+
+    let mut paths = Paths::new();
+    assert!(paths.is_empty());
+    assert!(!paths.declares_a_path());
+
+    paths.extensions.insert("x-owner", "orders");
+    assert!(!paths.is_empty());
+    assert!(!paths.declares_a_path());
+
+    let mut paths = Paths::new();
+    paths.insert(
+        &PathTemplate::parse("/orders").expect("valid"),
+        PathItem::new(),
+    );
+    assert!(!paths.is_empty());
+    assert!(paths.declares_a_path());
 }
 
 #[test]
