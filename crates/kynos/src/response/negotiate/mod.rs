@@ -249,7 +249,7 @@ impl<C: Sync, T: Send> FromRequestParts<C> for Accept<T> {
 
 impl<T> Describe for Accept<T> {
     fn describe(operation: &mut OperationCx<'_>) {
-        let responses = NegotiationRejection::responses(operation.registry());
+        let responses = NegotiationRejection::__served_responses(operation.registry());
         operation.add_responses(&responses);
     }
 }
