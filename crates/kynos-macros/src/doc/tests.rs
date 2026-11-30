@@ -38,6 +38,20 @@ fn a_doc_comment_keeps_its_markdown_indentation() {
     );
 }
 
+/// Only `#[doc = "..."]` is a doc comment: another attribute's text, such as
+/// the reason a `#[must_use]` gives, is addressed to Rust callers.
+#[test]
+fn another_attributes_text_is_no_documentation() {
+    let input = item(quote! {
+        #[must_use = "a user is only a description"]
+        #[deprecated = "use `Account`"]
+        /// A user.
+        struct User;
+    });
+
+    assert_eq!(doc_string(&input.attrs).as_deref(), Some("A user."));
+}
+
 /// Indentation is removed only where every line shares it: a doc attribute
 /// written without rustdoc's leading space keeps the indentation of the lines
 /// beside it, and the lines one attribute's text spans are lines of their own.
