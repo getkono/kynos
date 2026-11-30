@@ -18,7 +18,7 @@ use std::{
 use kynos::{
     Router,
     error::rejection::AuthRejection,
-    extract::params::header::UnencodableHeader,
+    extract::{body::text::Text, params::header::UnencodableHeader},
     http::etag::ETag,
     http::{Method, StatusCode, header},
     middleware::{
@@ -532,7 +532,7 @@ async fn a_failed_unsafe_method_leaves_the_stored_response_alone() {
 /// method unsafe, its response would invalidate the target.
 #[cfg(feature = "openapi32")]
 #[kynos::query("/reports")]
-async fn search_reports(_: kynos::extract::body::text::Text) -> NoContent {
+async fn search_reports(_: Text) -> NoContent {
     NoContent
 }
 
@@ -589,9 +589,7 @@ async fn a_query_leaves_the_stored_response_in_place() {
 /// call.
 #[cfg(feature = "openapi32")]
 #[kynos::query("/numbered")]
-async fn search_numbered(
-    _: kynos::extract::body::text::Text,
-) -> WithHeaders<Json<Report>, CacheControl> {
+async fn search_numbered(_: Text) -> WithHeaders<Json<Report>, CacheControl> {
     let id = CALLS.fetch_add(1, Ordering::SeqCst);
     WithHeaders::new(
         Json(Report {
@@ -1271,6 +1269,41 @@ async fn a_body_of_exactly_the_bound_is_stored() {
         is_empty(&under),
         "a body one octet past the bound was stored"
     );
+}
+
+/// What a cache given no bound stores at most.
+const MEBIBYTE: usize = 1_048_576;
+
+#[kynos::get("/sized/at")]
+async fn at_the_default() -> WithHeaders<Text, CacheControl> {
+    WithHeaders::new(Text("a".repeat(MEBIBYTE)), CacheControl)
+}
+
+#[kynos::get("/sized/past")]
+async fn past_the_default() -> WithHeaders<Text, CacheControl> {
+    WithHeaders::new(Text("a".repeat(MEBIBYTE + 1)), CacheControl)
+}
+
+/// A cache given no bound stores a body of up to one mebibyte, and forwards a
+/// longer one unstored.
+#[tokio::test]
+async fn a_cache_stores_up_to_one_mebibyte_unless_told_otherwise() {
+    for (path, length, kept) in [
+        ("/sized/at", MEBIBYTE, true),
+        ("/sized/past", MEBIBYTE + 1, false),
+    ] {
+        let store = Stored::default();
+        let service = Router::<()>::new()
+            .mount(kynos::routes![at_the_default, past_the_default])
+            .intercept(Cache::new(store.clone()))
+            .build(())
+            .expect("a describable router");
+
+        let reply = get(&service, path).call().await;
+
+        assert_eq!(reply.body.len(), length);
+        assert_eq!(!is_empty(&store), kept, "{length} octets");
+    }
 }
 
 /// A representation whose read fails part-way is neither stored nor forwarded
