@@ -2518,6 +2518,15 @@ fn a_body_deadline_refusal_prints_compares_and_clones_its_fields() {
     );
 
     let too_large = BodySizeExceeded::<Bare>::new(16);
+    assert_eq!(
+        BodyRefused::<Bare, Bare>::TooLarge(too_large),
+        BodyRefused::TooLarge(too_large)
+    );
+    assert_ne!(
+        BodyRefused::<Bare, Bare>::TooLarge(too_large),
+        BodyRefused::TooLarge(BodySizeExceeded::new(17)),
+        "the limit is not compared"
+    );
     let refused = BodyRefused::<Bare, Bare>::TooSlow(too_slow);
     assert_eq!(
         format!("{refused:?}"),
