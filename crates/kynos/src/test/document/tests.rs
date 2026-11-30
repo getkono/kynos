@@ -43,8 +43,10 @@ fn a_relative_path_is_read_against_the_manifest_directory() {
         resolve(Path::new("../spec/openapi.json"), manifest),
         Path::new("/work/app/../spec/openapi.json")
     );
-    assert_eq!(resolve(Path::new(PATH), manifest), Path::new(PATH));
-    assert_eq!(resolve(Path::new(PATH), None), Path::new(PATH));
+    // Not `PATH`, which has no drive and so is not absolute on Windows.
+    let absolute = Path::new(env!("CARGO_MANIFEST_DIR")).join("openapi.json");
+    assert_eq!(resolve(&absolute, manifest), absolute);
+    assert_eq!(resolve(&absolute, None), absolute);
 }
 
 /// Without the manifest directory a relative path has no base, so it is

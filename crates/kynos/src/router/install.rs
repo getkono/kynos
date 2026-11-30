@@ -164,8 +164,9 @@ pub(super) fn record_accept_query<C>(
 /// 2.1) declared there when it is a `QUERY`.
 ///
 /// Only on a 415 the operation already declares, never minted: the header
-/// rides on the body extractor's refusal. Not `required`, since a 415 for a
-/// content coding carries none.
+/// rides on the body extractor's refusal. A declaration already there, in any
+/// case, is kept alone. Not `required`, since a 415 for a content coding
+/// carries none.
 #[cfg(feature = "openapi32")]
 pub(super) fn declare_accept_query(
     method: kynos_openapi::Method,
@@ -180,11 +181,10 @@ pub(super) fn declare_accept_query(
         return operation;
     };
 
-    let example = value.to_str().unwrap_or_default().to_owned();
-    response
-        .headers
-        .entry("Accept-Query".to_owned())
-        .or_insert_with(|| {
+    if !crate::response::headers::declares(response, "Accept-Query") {
+        let example = value.to_str().unwrap_or_default().to_owned();
+        response.headers.insert(
+            "Accept-Query".to_owned(),
             RefOr::Item(
                 kynos_openapi::Header::new(kynos_openapi::Schema::of_type(
                     kynos_openapi::model::schema::types::SchemaType::String,
@@ -195,8 +195,9 @@ pub(super) fn declare_accept_query(
                      `Content-Type` is not one of them.",
                 )
                 .with_example(example),
-            )
-        });
+            ),
+        );
+    }
     operation
 }
 
