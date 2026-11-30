@@ -1,13 +1,9 @@
-use kynos_openapi::{Document, Info, Opaque, OpaqueReason, Operation, PathItem, SpecVersion};
+use kynos_openapi::{Document, Info, Opaque, OpaqueReason, PathItem, SpecVersion};
 
 use super::Service;
 
-/// One operation, carrying nothing a marker could collide with.
-fn operation() -> Box<Operation> {
-    Box::default()
-}
-
-/// `flag_opaque` marks every operation a Path Item can hold, slot by slot.
+/// `flag_opaque` marks every operation a Path Item can hold, slot by slot,
+/// each one carrying nothing a marker could collide with.
 ///
 /// The destructure is exhaustive, so a slot added to `PathItem` stops this
 /// compiling until it is either asserted here or named as holding no
@@ -20,16 +16,16 @@ fn flagging_marks_every_operation_slot_a_path_item_has() {
     document.paths.items.insert(
         "/things".to_owned(),
         PathItem {
-            get: Some(operation()),
-            put: Some(operation()),
-            post: Some(operation()),
-            delete: Some(operation()),
-            options: Some(operation()),
-            head: Some(operation()),
-            patch: Some(operation()),
-            trace: Some(operation()),
+            get: Some(Box::default()),
+            put: Some(Box::default()),
+            post: Some(Box::default()),
+            delete: Some(Box::default()),
+            options: Some(Box::default()),
+            head: Some(Box::default()),
+            patch: Some(Box::default()),
+            trace: Some(Box::default()),
             #[cfg(feature = "openapi32")]
-            query: Some(operation()),
+            query: Some(Box::default()),
             #[cfg(feature = "openapi32")]
             additional_operations: [("COPY".to_owned(), Box::default())].into_iter().collect(),
             ..PathItem::default()

@@ -140,8 +140,7 @@ pub trait Endpoint<C>: Send + Sync + 'static {
     /// answers it from [`describe_head`](builder::EndpointBuilder::describe_head),
     /// and any other endpoint describes only itself.
     #[doc(hidden)]
-    fn __described_head(&self, case: OperationIdCase) -> Option<Cow<'static, str>> {
-        let _ = case;
+    fn __described_head(&self, _case: OperationIdCase) -> Option<Cow<'static, str>> {
         None
     }
 
