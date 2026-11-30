@@ -939,7 +939,7 @@ fn reserved_names_everywhere() -> Document {
         "components": {
             "x-oai-components": 1,
             "schemas": {"Order": {
-                "x-oas-schema": 1,
+                "x-oas-schema": 1, "x-oaith": 1, "vendorKeyword": 1,
                 "discriminator": {"propertyName": "kind", "x-oai-discriminator": 1},
                 "properties": {"lines": {"x-oai-property": 1, "xml": {"x-oai-xml": 1}}}
             }},
@@ -1515,6 +1515,58 @@ fn an_encoding_key_is_judged_only_where_every_declaring_keyword_was_read() {
     );
 
     assert_eq!(located_errors(&document), vec![]);
+}
+
+/// Each keyword that could declare a property unseen leaves the encoding
+/// unjudged on its own, with no other such keyword beside it.
+#[test]
+fn an_encoding_key_is_not_judged_beside_any_one_keyword_left_unread() {
+    use crate::model::{
+        body::{encoding::Encoding, media_type::MediaType},
+        schema::object::SchemaObject,
+    };
+
+    let branch = || object_with(&["file"]);
+    let unread = [
+        SchemaObject {
+            any_of: Some(vec![branch()]),
+            ..Default::default()
+        },
+        SchemaObject {
+            one_of: Some(vec![branch()]),
+            ..Default::default()
+        },
+        SchemaObject {
+            if_schema: Some(Box::new(branch())),
+            ..Default::default()
+        },
+        SchemaObject {
+            then_schema: Some(Box::new(branch())),
+            ..Default::default()
+        },
+        SchemaObject {
+            else_schema: Some(Box::new(branch())),
+            ..Default::default()
+        },
+        SchemaObject {
+            dependent_schemas: [("kind".to_owned(), branch())].into_iter().collect(),
+            ..Default::default()
+        },
+        SchemaObject {
+            dynamic_ref: Some("#node".to_owned()),
+            ..Default::default()
+        },
+    ];
+    for schema in unread {
+        let described = format!("{schema:?}");
+        let content = MediaType::new(Schema::Object(Box::new(schema)))
+            .with_encoding("file", Encoding::new("text/plain"));
+        assert_eq!(
+            located_errors(&document_with_upload("multipart/form-data", content)),
+            vec![],
+            "{described}"
+        );
+    }
 }
 
 /// `prefixEncoding` and `itemEncoding` need `itemSchema` or an array

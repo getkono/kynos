@@ -93,6 +93,9 @@ impl<'de> Deserialize<'de> for DuplicateKeys {
 impl<'de> Visitor<'de> for DuplicateKeys {
     type Value = Self;
 
+    // Not mutated: the one reader is `from_str`, and this visitor takes every
+    // value JSON holds, so serde never asks what was expected.
+    #[cfg_attr(test, mutants::skip)]
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("JSON")
     }

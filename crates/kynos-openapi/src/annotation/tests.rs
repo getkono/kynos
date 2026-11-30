@@ -76,6 +76,31 @@ fn absorbing_unions_unrecognized_fields_and_keeps_the_first_value() {
     );
 }
 
+/// A field a later Kynos wrote is kept and can be read, under the name it was
+/// written by, on a marker and on a route alike.
+#[test]
+fn an_unrecognized_field_is_readable() {
+    let marker: Opaque = serde_json::from_value(json!({
+        "reasons": ["untyped-layer"],
+        "since": "outer"
+    }))
+    .expect("a marker from a later version");
+    let mut route = serde_json::to_value(OpaqueRoute::new(
+        "/files/{*rest}",
+        OpaqueReason::UntypedHandler,
+    ))
+    .expect("serializable");
+    route["since"] = json!("outer");
+    let route: OpaqueRoute = serde_json::from_value(route).expect("a route from a later version");
+
+    for kept in [marker.unrecognized(), route.unrecognized()] {
+        assert_eq!(
+            serde_json::to_value(kept).expect("serializable"),
+            json!({ "since": "outer" })
+        );
+    }
+}
+
 #[test]
 fn applying_a_marker_merges_with_one_already_present() {
     let mut operation = Operation::new("listOrders");

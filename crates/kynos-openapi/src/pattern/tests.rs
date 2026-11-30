@@ -148,6 +148,19 @@ fn a_control_escape_without_a_letter_is_refused_at_the_escape() {
     }
 }
 
+/// Only `[\b]` is told of BACKSPACE and only `\c` of a control escape: any
+/// other escape neither dialect reads is refused as no regular expression.
+#[test]
+fn an_escape_neither_dialect_reads_is_refused_as_no_regular_expression() {
+    for pattern in [r"[\B]", r"[\A]", r"\y", r"\yJ"] {
+        let reason = translate(pattern).expect_err(pattern);
+        assert!(
+            reason.starts_with("this is not a regular expression: ") && !reason.contains(r"`\c`"),
+            "`{pattern}`: {reason:?}"
+        );
+    }
+}
+
 #[test]
 fn a_pattern_the_dialects_read_apart_is_refused() {
     for (pattern, expects) in refusals() {
