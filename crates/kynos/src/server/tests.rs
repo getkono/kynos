@@ -1407,6 +1407,24 @@ async fn a_name_is_bound_once_per_address_it_resolves_to() {
     }
 }
 
+/// An address is shown as it was given, in each form it is given in, which is
+/// what a failure to bind or resolve names it by.
+#[test]
+fn an_address_is_shown_as_it_was_given() {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use crate::server::address::BindAddress;
+
+    for (address, shown) in [
+        (BindAddress::from((Ipv4Addr::LOCALHOST, 80)), "127.0.0.1:80"),
+        (BindAddress::from((Ipv6Addr::LOCALHOST, 80)), "[::1]:80"),
+        (BindAddress::from("localhost:80"), "localhost:80"),
+        (BindAddress::from(("localhost", 80)), "localhost:80"),
+    ] {
+        assert_eq!(address.to_string(), shown);
+    }
+}
+
 /// A name that does not resolve is refused as itself, before anything binds,
 /// in either form a name takes: one string, or a host and a port. Both are
 /// refused before any resolver is asked, so the outcome does not depend on
@@ -2352,6 +2370,44 @@ async fn an_abandoned_wait_leaves_no_waker() {
     assert_eq!(shutdown.waiting(), 0, "a dropped wait deregisters");
 }
 
+/// A wait moved to another task is woken there: the waker it is registered
+/// under is the one it was last polled with.
+#[test]
+fn a_wait_is_woken_by_the_waker_it_was_last_polled_with() {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::{Context, Wake, Waker},
+    };
+
+    #[derive(Default)]
+    struct Woken(AtomicUsize);
+
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let (fire, fired) = tokio::sync::oneshot::channel::<()>();
+    let shutdown = crate::server::shutdown::Shutdown::on(async move {
+        let _ = fired.await;
+    });
+    let mut wait = Box::pin(shutdown.begun());
+    let [first, second] = [(); 2].map(|()| Arc::new(Woken::default()));
+    for woken in [&first, &second] {
+        let waker = Waker::from(Arc::clone(woken));
+        let polled = wait.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(polled.is_pending());
+    }
+
+    fire.send(()).expect("the trigger waits");
+    assert_eq!(first.0.load(Ordering::Relaxed), 0);
+    assert_eq!(second.0.load(Ordering::Relaxed), 1);
+}
+
 /// A clone awaited with no server drives the trigger itself, a waiter dropped
 /// mid-wait hands the trigger to the next, and a begun trigger answers a
 /// clone made later at once.
@@ -2820,6 +2876,27 @@ async fn a_spawned_server_reports_a_failing_shutdown_trigger() {
     assert_eq!(source.to_string(), "no signal for you");
 }
 
+/// A panic while serving reaches whoever shuts the server down, rather than
+/// reading as a stop that was asked for.
+#[tokio::test]
+async fn a_spawned_servers_panic_reaches_whoever_shuts_it_down() {
+    let running = crate::server::Server::new(test_service())
+        .bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .graceful_shutdown(crate::server::shutdown::Shutdown::on(async {
+            panic!("the trigger failed")
+        }))
+        .prepare()
+        .await
+        .expect("loopback listener binds")
+        .spawn();
+
+    let error = tokio::spawn(running.shutdown())
+        .await
+        .expect_err("the panic is resumed");
+    let payload = error.into_panic();
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"the trigger failed"));
+}
+
 /// A server listening on Unix domain sockets alone has no TCP address for
 /// its handle to name.
 #[cfg(unix)]
@@ -3067,6 +3144,29 @@ async fn a_listener_that_stops_accepting_drains_what_it_accepted() {
         ),
         "{error:?}"
     );
+}
+
+/// The deregistration delay is a signal's: a server that can accept nothing
+/// has no reason to hold its load balancer's traffic, and ends at once.
+#[cfg(all(target_os = "linux", feature = "http1"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_listener_that_stops_accepting_waits_out_no_deregistration_delay() {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .expect("loopback listener binds");
+    let handle = listener.try_clone().expect("listener duplicates");
+    let server = tokio::spawn(
+        crate::server::Server::new(test_service())
+            .listener(listener)
+            .deregistration_delay(std::time::Duration::from_secs(3600))
+            .serve(),
+    );
+
+    break_listener(&handle);
+    tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .expect("a failed listener drains at once")
+        .expect("server task joins")
+        .expect_err("the failed listener is reported");
 }
 
 #[cfg(all(target_os = "linux", feature = "http1"))]
@@ -8257,8 +8357,12 @@ mod proxy_protocol {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
     use crate::{
+        extract::connection::TransportAddress,
         http::forwarded::{ProxyHeader, TrustedProxies},
-        server::proxy_protocol::{Header, Malformed, Parsed, parse},
+        server::{
+            accept::Peer,
+            proxy_protocol::{Header, Malformed, Parsed, parse, receive},
+        },
     };
 
     const V2_SIGNATURE: &[u8] = b"\r\n\r\n\0\r\nQUIT\n";
@@ -8316,6 +8420,12 @@ mod proxy_protocol {
         connection.extend_from_slice(b"GET / HTTP/1.1\r\n");
         assert_eq!(
             parse(&connection),
+            Ok(Parsed::Complete(expected, header.len())),
+            "{header:?}"
+        );
+        // Read at its last byte, so a peer that then waits is not waited for.
+        assert_eq!(
+            parse(header),
             Ok(Parsed::Complete(expected, header.len())),
             "{header:?}"
         );
@@ -8392,6 +8502,7 @@ mod proxy_protocol {
             b"PROXY TCP4 203.0.113.7 192.0.2.2 65536 443\r\n",
             b"PROXY TCP4 203.0.113.7 192.0.2.2 4711 -1\r\n",
             b"PROXY TCP4 203.0.113.7 192.0.2.2  443\r\n",
+            b"PROXY TCP4 203.0.113.7 192.0.2.2 004711 443\r\n",
             b"PROXY TCP4 203.0.113.07 192.0.2.2 4711 443\r\n",
             b"PROXY TCP4 2001:db8::1 ::1 50000 443\r\n",
             b"PROXY TCP6 203.0.113.7 192.0.2.2 4711 443\r\n",
@@ -8484,6 +8595,138 @@ mod proxy_protocol {
         assert_eq!(parse(b""), Ok(Parsed::Partial));
         assert_eq!(parse(b"P"), Ok(Parsed::Partial));
         assert_eq!(parse(b"\r\n\r\n\0"), Ok(Parsed::Partial));
+    }
+
+    /// A stream holding what its peer already sent, which counts
+    /// its reads and records each call a writer makes on it.
+    struct Recording {
+        unread: Vec<u8>,
+        reads: usize,
+        vectored: bool,
+        calls: Vec<&'static str>,
+    }
+
+    impl Recording {
+        fn new(unread: Vec<u8>, vectored: bool) -> Self {
+            Self {
+                unread,
+                reads: 0,
+                vectored,
+                calls: Vec::new(),
+            }
+        }
+    }
+
+    impl tokio::io::AsyncRead for Recording {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.reads += 1;
+            let taken = self.unread.len().min(buf.remaining());
+            buf.put_slice(&self.unread[..taken]);
+            self.unread.drain(..taken);
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl tokio::io::AsyncWrite for Recording {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.calls.push("write");
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_write_vectored(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buffers: &[std::io::IoSlice<'_>],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.calls.push("write_vectored");
+            std::task::Poll::Ready(Ok(buffers.iter().map(|buffer| buffer.len()).sum()))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            self.vectored
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.calls.push("flush");
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.calls.push("shutdown");
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The longest header is read in few reads, each with room for as much
+    /// again as came before, and the reader never holds more of the connection
+    /// than that header could take.
+    #[tokio::test]
+    async fn the_longest_header_is_read_in_few_bounded_reads() {
+        let header = v2(0, 0x00, &vec![0; usize::from(u16::MAX)]);
+        // Enough behind it that the reader could take too much.
+        let mut sent = header.clone();
+        sent.resize(4 * header.len(), b'x');
+        let mut io = Recording::new(sent, true);
+
+        let (read, mut rewound) = receive(&mut io).await.expect("a whole header");
+        assert_eq!(read, Header::Local);
+        let mut unread = [0; 1];
+        let held = tokio::io::AsyncReadExt::read(&mut rewound, &mut unread);
+        held.await.expect("the rest is readable");
+
+        // 128 bytes doubled to 64 KiB is nine steps, and the tail one more.
+        assert!(io.reads <= 13, "{} reads", io.reads);
+        assert!(
+            io.unread.len() >= 3 * header.len() - 1,
+            "{} octets past the header were taken",
+            3 * header.len() - io.unread.len()
+        );
+    }
+
+    /// What a header was read off is written to as it was before: each call
+    /// reaches the stream, and whether it gathers writes is its own answer.
+    #[tokio::test]
+    async fn a_stream_is_written_through_its_header() {
+        use tokio::io::{AsyncWrite as _, AsyncWriteExt as _};
+
+        for vectored in [true, false] {
+            let mut io = Recording::new(v2(0, 0x00, &[]), vectored);
+            let (_, mut rewound) = receive(&mut io).await.expect("a whole header");
+            assert_eq!(rewound.is_write_vectored(), vectored);
+
+            assert_eq!(rewound.write(b"four").await.expect("a write"), 4);
+            let parts = [b"two", b"too"].map(|part| std::io::IoSlice::new(part));
+            let written = rewound.write_vectored(&parts).await;
+            assert_eq!(written.expect("a vectored write"), 6);
+            rewound.flush().await.expect("a flush");
+            rewound.shutdown().await.expect("a shutdown");
+
+            assert_eq!(io.calls, ["write", "write_vectored", "flush", "shutdown"]);
+        }
+    }
+
+    /// A peer whose header was read owes none, whoever it named.
+    #[test]
+    fn a_peer_whose_header_was_read_owes_none() {
+        for header in [Header::Local, Header::Relayed(client_v4())] {
+            let mut peer = Peer::from(TransportAddress::from(client_v6()));
+            peer.proxied = true;
+            assert!(!peer.relayed(header).proxied, "{header:?}");
+        }
     }
 
     /// A peer is trusted to send a header exactly where the policy believes
