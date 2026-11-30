@@ -850,11 +850,11 @@ pub(in crate::server) mod linger {
         if body.is_end_stream() || head.version >= Version::HTTP_2 || head.method == Method::CONNECT
         {
             let unread = Unread(None);
-            return (Tracked { body, unread }, None);
+            return (Tracked { unread, body }, None);
         }
         let unread = Unread(Some(Arc::clone(progress)));
         (
-            Tracked { body, unread },
+            Tracked { unread, body },
             Some(Upgrade(Arc::clone(progress))),
         )
     }
@@ -889,8 +889,10 @@ pub(in crate::server) mod linger {
 
     /// A request body that says whether it was read to its end.
     pub(super) struct Tracked {
-        body: Incoming,
+        /// First, and so dropped first: dropping the body wakes hyper, which
+        /// may close the connection on another thread before this one goes on.
         unread: Unread,
+        body: Incoming,
     }
 
     impl Tracked {
