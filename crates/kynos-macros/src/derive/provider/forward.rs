@@ -182,9 +182,9 @@ fn is_field_path(expr: &Expr) -> bool {
         return false;
     };
     match &*field.base {
-        Expr::Path(path) => {
-            path.attrs.is_empty() && path.qself.is_none() && path.path.is_ident("self")
-        }
+        // Always the `self` written before the tokens, which a chain of fields
+        // can only lead back to.
+        Expr::Path(_) => true,
         base => is_field_path(base),
     }
 }
