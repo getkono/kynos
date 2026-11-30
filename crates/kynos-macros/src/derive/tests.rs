@@ -7334,6 +7334,12 @@ mod api_error {
         );
     }
 
+    /// Everything the derive writes for `declaration`.
+    fn expansion(declaration: proc_macro2::TokenStream) -> String {
+        let input = syn::parse2(declaration).expect("an item");
+        expand_inner(&input).expect("a derivable error").to_string()
+    }
+
     /// The body of the `into_response` the derive writes for `declaration`.
     fn into_response(declaration: proc_macro2::TokenStream) -> String {
         let input = syn::parse2(declaration).expect("an item");
@@ -7410,6 +7416,60 @@ mod api_error {
         assert!(!plain.contains("match self"), "{plain}");
         assert!(grouped.contains("write_headers"), "{grouped}");
         assert!(delayed.contains("write_retry_after"), "{delayed}");
+    }
+
+    /// A `base` naming a constant is joined from that constant, and only the
+    /// bare word `default` from the crate's own: a type's associated `default`
+    /// is a constant like any other.
+    #[test]
+    fn a_base_is_joined_from_the_constant_it_names() {
+        let constant = expansion(quote::quote!(
+            #[problem(status = 404, base = crate::PROBLEM_BASE, slug = "missing")]
+            struct NotFound;
+        ));
+        let associated = expansion(quote::quote!(
+            #[problem(status = 404, base = <Site>::default, slug = "missing")]
+            struct NotFound;
+        ));
+        let default = expansion(quote::quote!(
+            #[problem(status = 404, base = default, slug = "missing")]
+            struct NotFound;
+        ));
+
+        let joined = |base: &str| format!("__KYNOS_PROBLEM_BASE : & str = {base} ;");
+        for (body, base) in [
+            (&constant, "crate :: PROBLEM_BASE"),
+            (&associated, "< Site > :: default"),
+        ] {
+            assert!(body.contains(&joined(base)), "{body}");
+            assert!(!default.contains(&joined(base)), "{default}");
+        }
+        assert!(!default.contains(&joined("default")), "{default}");
+    }
+
+    /// A problem carries a label only where a member can break out of it: an
+    /// unused one is a warning in the user's crate.
+    #[test]
+    fn a_problem_is_labelled_only_where_a_member_breaks_out_of_it() {
+        let plain = expansion(quote::quote!(
+            #[problem(status = 404)]
+            struct NotFound;
+        ));
+        let constant = expansion(quote::quote!(
+            #[problem(status = 404, extension(retryable = true))]
+            struct NotFound;
+        ));
+        let field = expansion(quote::quote!(
+            #[problem(status = 404)]
+            struct NotFound {
+                #[problem(extension)]
+                id: u32,
+            }
+        ));
+
+        assert!(!plain.contains("'__kynos_problem"), "{plain}");
+        assert!(constant.contains("'__kynos_problem : {"), "{constant}");
+        assert!(field.contains("'__kynos_problem : {"), "{field}");
     }
 
     /// The rows refusing a key written twice and a key outside the grammar,

@@ -287,6 +287,9 @@ fn an_exclusion_names_an_extension_a_path_or_a_file() {
 #[test]
 fn an_unchanged_file_keeps_the_tag_every_build_gave_it() {
     assert_eq!(fnv1a(b""), 0xaf63_bd4c_8601_b7df);
-    // FNV-1a's published value for `foobar` is 0x85944171f73967e8.
+    // FNV-1a's published value for `b` is 0xaf63df4c8601f1a5, which shares a
+    // bit with the length, as the one for `foobar`, 0x85944171f73967e8, does
+    // not.
+    assert_eq!(fnv1a(b"b"), 0x08a6_1307_b54d_99ac);
     assert_eq!(fnv1a(b"foobar"), 0x3453_22a7_168b_996a);
 }
