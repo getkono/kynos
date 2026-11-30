@@ -2,7 +2,8 @@
 
 use kynos_openapi::{Method, PathTemplate};
 
-use super::{Target, UnresolvedLink};
+use super::{Resolver, Target, UnresolvedLink};
+use crate::router::operation::OperationIdCase;
 
 /// What `#[kynos::get("/{id}")] async fn get_user(..)` declares.
 const GET_USER: Target = Target {
@@ -70,4 +71,22 @@ fn a_prefix_variable_is_refused() {
             path: "/tenants/{tenant}/users/{id}".to_owned(),
         })
     );
+}
+
+/// A router builds a link table only where some operation links.
+#[test]
+fn targets_are_empty_until_an_operation_links() {
+    let path = template("/users/{id}");
+    let resolved = |links: &[Target]| {
+        let mut resolver = Resolver::default();
+        resolver.record("get_user", Method::Get, &path, &[]);
+        resolver.record("create_user", Method::Post, &path, links);
+        resolver
+            .resolve(OperationIdCase::AsWritten)
+            .expect("the target is mounted")
+            .is_empty()
+    };
+
+    assert!(resolved(&[]));
+    assert!(!resolved(&[GET_USER]));
 }

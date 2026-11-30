@@ -78,3 +78,9 @@ fn the_field_it_reads_is_the_field_it_declares() {
     // parameter Kynos declares.
     assert_eq!(declared, vec![(LAST_EVENT_ID, None)]);
 }
+
+#[test]
+fn the_id_is_borrowed_as_it_was_sent() {
+    assert_eq!(LastEventId(Some("42".to_owned())).as_deref(), Some("42"));
+    assert_eq!(LastEventId(None).as_deref(), None);
+}
