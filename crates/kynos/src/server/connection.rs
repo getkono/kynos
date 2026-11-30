@@ -1188,11 +1188,11 @@ impl<I: AsyncRead + Unpin> AsyncRead for FirstByte<I> {
         context: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        // Loaded before stored: every read but one finds nothing held back.
-        if let Some(first) = self.first {
-            if buf.remaining() > 0 {
+        if let Some(first) = self.first.take() {
+            if buf.remaining() == 0 {
+                self.first = Some(first);
+            } else {
                 buf.put_slice(&[first]);
-                self.first = None;
             }
             return std::task::Poll::Ready(Ok(()));
         }
