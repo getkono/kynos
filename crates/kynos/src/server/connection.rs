@@ -14,6 +14,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    task::Poll,
 };
 
 use hyper::service::service_fn;
@@ -701,10 +702,16 @@ where
     let quiet = idle();
     tokio::pin!(quiet);
     let mut draining = false;
+    let stop = lifecycle.clone();
     loop {
         tokio::select! {
             biased;
-            state = wait_until_stopping(&mut lifecycle), if !draining => {
+            // First on every poll, and read rather than waited on: a read
+            // spends no cooperative budget, so none can hide the stop.
+            state = std::future::poll_fn(|_| match begun_stop(&stop) {
+                Some(state) if !draining => Poll::Ready(state),
+                _ => Poll::Pending,
+            }) => {
                 if state == Lifecycle::Forced {
                     return Ok(());
                 }
@@ -714,6 +721,9 @@ where
                 quiet.set(idle());
             }
             result = &mut connection => return result.map_err(Into::into),
+            // Only the wake-up, which the read above acts on. Registered once
+            // the connection is waiting, so one that ends at once never is.
+            _ = wait_until_stopping(&mut lifecycle), if !draining => {}
             () = &mut unheard => return Err(NO_REQUEST_HEAD.into()),
             // GOAWAY first, still serving streams opened before it was read; a
             // further idle period in the drain means the close never came.
@@ -726,6 +736,18 @@ where
                 quiet.set(idle());
             }
         }
+    }
+}
+
+/// What [`wait_until_stopping`] would resolve to at once, if it would.
+fn begun_stop(lifecycle: &watch::Receiver<Lifecycle>) -> Option<Lifecycle> {
+    let state = *lifecycle.borrow();
+    if state.is_stopping() {
+        Some(state)
+    } else if lifecycle.has_changed().is_err() {
+        Some(Lifecycle::Forced)
+    } else {
+        None
     }
 }
 
