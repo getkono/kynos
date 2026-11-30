@@ -758,6 +758,9 @@ pub trait Observer<C>: Send + Sync + 'static {
     ///
     /// Does nothing unless implemented, so an observer that only reads
     /// responses implements [`on_response`](Observer::on_response) alone.
+    // Its one mutant is an empty body, which is what this body amounts to; the
+    // defaults below are skipped for the same reason.
+    #[cfg_attr(test, mutants::skip)]
     fn on_request(&self, request: &Request, route: Option<Route<'_>>, context: &C) {
         let _ = (request, route, context);
     }
@@ -780,6 +783,8 @@ pub trait Observer<C>: Send + Sync + 'static {
     ///
     /// Called from the drop of the request's future, on whatever task held
     /// it: record and return, never block or await.
+    // Equivalent, as `on_request`'s is.
+    #[cfg_attr(test, mutants::skip)]
     fn on_abandoned(&self, abandonment: &Abandonment<'_>, context: &C) {
         let _ = (abandonment, context);
     }
@@ -794,6 +799,8 @@ pub trait Observer<C>: Send + Sync + 'static {
     ///
     /// Called from whatever task reads or drops the body: record and return,
     /// never block or await.
+    // Equivalent, as `on_request`'s is.
+    #[cfg_attr(test, mutants::skip)]
     fn on_complete(&self, route: Option<Route<'_>>, completion: &Completion, context: &C) {
         let _ = (route, completion, context);
     }
@@ -814,6 +821,8 @@ pub trait Observer<C>: Send + Sync + 'static {
     /// a body whose own drop panics is still reported, once. Called from the
     /// drop on whatever task last held the body: record and return, never
     /// block or await.
+    // Equivalent, as `on_request`'s is.
+    #[cfg_attr(test, mutants::skip)]
     fn on_disconnect(&self, route: Option<Route<'_>>, elapsed: std::time::Duration, context: &C) {
         let _ = (route, elapsed, context);
     }
@@ -830,6 +839,8 @@ pub trait Observer<C>: Send + Sync + 'static {
     /// [`on_abandoned`](Observer::on_abandoned) reports as the request it
     /// cost, or one whose 500 an outer interceptor replaced with a short
     /// circuit of its own.
+    // Equivalent, as `on_request`'s is.
+    #[cfg_attr(test, mutants::skip)]
     fn on_panic(
         &self,
         payload: &(dyn std::any::Any + Send),
