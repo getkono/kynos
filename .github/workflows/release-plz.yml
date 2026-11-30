@@ -70,8 +70,36 @@ jobs:
       - *checkout
       - *setup
       - name: Run release-plz
+        id: release-plz
         uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
         with:
           command: release-pr
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Release-plz leaves `fuzz/Cargo.lock` behind (`docs/releasing.md`). What
+      # this executes is master's; from the release branch it reads manifests
+      # and lockfiles only, and it hands no token to what reads them.
+      - name: Resolve the fuzz lockfile
+        id: fuzz-lock
+        if: steps.release-plz.outputs.prs_created == 'true'
+        # The runner evaluates `env` before `if`, so `pr` is empty here once an
+        # earlier step failed. An empty branch name is refused.
+        env:
+          BRANCH: ${{ fromJSON(steps.release-plz.outputs.pr || '{}').head_branch }}
+        run: mise run fuzz:lock:release
+      # Through the API, so no credential goes on disk and the author is
+      # `github-actions[bot]`, whose commits release-plz overwrites rather than
+      # closing the pull request to keep. `gh` fails on a GraphQL error.
+      - name: Commit the fuzz lockfile
+        if: steps.fuzz-lock.outputs.request != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REQUEST: ${{ steps.fuzz-lock.outputs.request }}
+        run: |
+          oid="$(gh api graphql --input "$REQUEST" \
+            --jq '.data.createCommitOnBranch.commit.oid // empty')"
+          if [ -z "$oid" ]; then
+            echo "GitHub reported no commit of fuzz/Cargo.lock" >&2
+            exit 1
+          fi
+          echo "Committed fuzz/Cargo.lock as $oid"

@@ -351,10 +351,14 @@ tools = { python = "3.11.16" }
 run = "python3 scripts/tooling.py"
 
 [tasks."tooling:test"]
-description = "Test the rules the tooling gate holds the repository to"
-# A helper no longer called leaves the gate green.
+description = "Test the tooling gate's rules, and what commits a release's fuzz lockfile"
+# A helper no longer called leaves the gate green. The second script otherwise
+# runs only on master, where a fault in it shows after a merge.
 tools = { python = "3.11.16" }
-run = "python3 scripts/tooling_test.py"
+run = [
+  "python3 scripts/tooling_test.py",
+  "python3 scripts/release_fuzz_lock_test.py",
+]
 
 [tasks."docs:check"]
 description = "Build documentation with warnings denied"
@@ -761,7 +765,27 @@ done
 [tasks."fuzz:check"]
 description = "Build every fuzz target and replay its committed corpus"
 # The only build of `fuzz/`; `-runs=0` replays the committed corpus only.
-run = "mise run fuzz --replay"
+# `cargo fuzz` passes no `--locked`, so a stale `fuzz/Cargo.lock` would be
+# rewritten and pass; the graph is resolved locked first. docs/releasing.md
+# has why a release makes it stale.
+run = '''
+set -eu
+if ! cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null; then
+  echo "fuzz:check: if fuzz/Cargo.lock is stale, run \`mise run fuzz:lock\` and commit it" >&2
+  exit 1
+fi
+mise run fuzz --replay
+'''
+
+[tasks."fuzz:lock"]
+description = "Bring fuzz/Cargo.lock up to the workspace, moving nothing else"
+run = "cargo update --workspace --manifest-path fuzz/Cargo.toml"
+
+[tasks."fuzz:lock:release"]
+description = "Prepare the commit that brings a release branch's fuzz/Cargo.lock to its version"
+# `release-plz.yml` runs it, and sends the request it prepares.
+tools = { python = "3.11.16" }
+run = "python3 scripts/release_fuzz_lock.py"
 
 [tasks.check]
 description = "Run formatting, linting, and tests"
