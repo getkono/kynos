@@ -67,6 +67,14 @@ releases under. Nothing else here is normative for implementation work.
    Re-run the job, which rebuilds the branch. If it fails again, push what
    `mise run fuzz:lock` writes to the branch as the last step before merging,
    since a later push to `master` discards it with the pull request.
+
+   A check belongs to one commit, and neither release-plz's refresh nor this
+   commit starts any, so each leaves the pull request without the checks the
+   ruleset requires until a human asks again, as in step 2. A stale head is
+   therefore held twice: it has no checks, and asking for them fails
+   `Comprehensive`. Only an administrator's bypass merges it. The next release
+   pull request then brings the file up to date, and until then `fuzz:check`
+   fails on `master`.
 5. **Merging it publishes.** `release-plz-release` publishes `kynos-openapi`,
    then `kynos-macros`, then `kynos` — an order release-plz derives from the
    dependency graph, waiting for each to appear in the index before starting the

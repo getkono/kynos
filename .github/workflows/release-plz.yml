@@ -82,8 +82,10 @@ jobs:
       - name: Resolve the fuzz lockfile
         id: fuzz-lock
         if: steps.release-plz.outputs.prs_created == 'true'
+        # The runner evaluates `env` before `if`, so `pr` is empty here once an
+        # earlier step failed. An empty branch name is refused.
         env:
-          BRANCH: ${{ fromJSON(steps.release-plz.outputs.pr).head_branch }}
+          BRANCH: ${{ fromJSON(steps.release-plz.outputs.pr || '{}').head_branch }}
         run: mise run fuzz:lock:release
       # Through the API, so no credential goes on disk and the author is
       # `github-actions[bot]`, whose commits release-plz overwrites rather than
