@@ -1,10 +1,11 @@
 //! What each interceptor writes onto a response, against what it declared.
 //!
 //! One reason: `Adds` and `NAMES` are the whole of an interceptor's promise
-//! about response headers, and the compiler checks that two interceptors do not
-//! *collide* on a name — never that either sets the names it claimed, and never
-//! that it sets nothing else. Both halves are asserted here, over a live
-//! service, because both are how a response and its description come apart.
+//! about response headers. Two interceptors on one operation that *collide* on
+//! a name are refused, at compile time or as the router is built — but neither
+//! check sees whether either sets the names it claimed, nor whether it sets
+//! nothing else. Both halves are asserted here, over a live service, because
+//! both are how a response and its description come apart.
 //!
 //! This does not assert `describe` directly. `middleware/erased.rs` restates
 //! the associated types and asserting it back would compare the mechanism to
