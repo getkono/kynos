@@ -52,6 +52,8 @@ pub trait RequestContent: Describe {
     /// one that does reads it from the type it decodes, so the 422 it declares
     /// names what it sends.
     #[must_use]
+    // Equivalent: the one mutant returns `vec![]`, which is `Vec::new()`.
+    #[cfg_attr(test, mutants::skip)]
     fn constraint_problems() -> Vec<crate::schema::constraints::ConstraintProblem> {
         Vec::new()
     }

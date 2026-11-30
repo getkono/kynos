@@ -76,6 +76,8 @@ pub trait PathParams: Sized {
     /// `#[derive(PathParams)]` replaces this; the default names none, which is
     /// right for a group holding no value to a bound.
     #[must_use]
+    // Equivalent: the one mutant returns `vec![]`, which is `Vec::new()`.
+    #[cfg_attr(test, mutants::skip)]
     fn constraint_problems() -> Vec<crate::schema::constraints::ConstraintProblem> {
         Vec::new()
     }
