@@ -2219,6 +2219,7 @@ impl<'a, C> TestRequest<'a, C> {
         #[cfg(not(feature = "server"))]
         let idle = None;
         let jar = self.cookie_field();
+        let sent = format!("body {:?} headers {:?}", self.body, self.headers);
         let body = match (self.body, self.content_length) {
             (RequestBody::Whole(bytes), None) => Body::from_bytes(bytes),
             (body, remaining) => Body::from_body(Framed {
@@ -2249,8 +2250,22 @@ impl<'a, C> TestRequest<'a, C> {
             .answer(request, self.peer, idle)
             .await
             .unwrap_or_else(|error| {
+                let mut chain = String::new();
+                let mut next: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+                while let Some(link) = next {
+                    let io = link.downcast_ref::<std::io::Error>();
+                    let code = io.and_then(std::io::Error::raw_os_error);
+                    let kind = io.map(std::io::Error::kind);
+                    let shown = format!("\n  DIAG1514 {link:?} / {link} / {kind:?} os {code:?}");
+                    chain.push_str(&shown);
+                    // `io::Error::source` skips the error it wraps.
+                    next = match io.and_then(std::io::Error::get_ref) {
+                        Some(inner) => Some(inner),
+                        None => link.source(),
+                    };
+                }
                 panic!(
-                    "{} {}: no response arrived: {error}",
+                    "{} {}: no response arrived: {error}\n  DIAG1514 {sent}{chain}",
                     self.method, self.path
                 )
             });

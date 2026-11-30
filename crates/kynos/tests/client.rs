@@ -1492,3 +1492,87 @@ async fn an_operation_without_a_body_is_refused() {
         .assert_body_rejections(|| client.head("/probe"))
         .await;
 }
+
+/// Diagnostic for #1514, never merged: what a raw client reads once its write
+/// of an over-limit body failed. Always panics, so the job log shows it.
+#[cfg(feature = "server")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn diag_1514_raw_client() {
+    use std::{
+        io::{Read, Write},
+        net::{SocketAddr, TcpStream},
+        time::Duration,
+    };
+
+    fn read_out(mut stream: &TcpStream) -> String {
+        let (mut got, mut buffer) = (Vec::new(), vec![0; 65536]);
+        let end = loop {
+            match stream.read(&mut buffer) {
+                Ok(0) => break "EOF".to_owned(),
+                Ok(count) => got.extend_from_slice(&buffer[..count]),
+                Err(error) => break format!("{:?} os {:?}", error.kind(), error.raw_os_error()),
+            }
+        };
+        let head = String::from_utf8_lossy(&got[..got.len().min(40)]).into_owned();
+        format!("{} octets {head:?} then {end}", got.len())
+    }
+
+    fn run(address: SocketAddr, label: &str, endless: bool, concurrent: bool) -> String {
+        let mut stream = TcpStream::connect(address).expect("connects");
+        let limit = Some(Duration::from_secs(5));
+        stream.set_read_timeout(limit).expect("a read timeout");
+        stream.set_write_timeout(limit).expect("a write timeout");
+        let framing = if endless {
+            "Transfer-Encoding: chunked"
+        } else {
+            "Content-Length: 5242880"
+        };
+        let head = format!(
+            "POST /reports HTTP/1.1\r\nHost: x\r\nX-Tenant: acme\r\n\
+             Content-Type: application/json\r\n{framing}\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes()).expect("writes the head");
+        let reader = concurrent.then(|| {
+            let stream = stream.try_clone().expect("clones");
+            std::thread::spawn(move || read_out(&stream))
+        });
+        let spaces = vec![b' '; 65536];
+        let chunk = if endless {
+            [b"10000\r\n", &spaces[..], b"\r\n"].concat()
+        } else {
+            spaces
+        };
+        let cap = if endless { 1 << 29 } else { 5 << 20 };
+        let (mut sent, mut failed) = (0, None);
+        while sent < cap && failed.is_none() {
+            match stream.write_all(&chunk) {
+                Ok(()) => sent += chunk.len(),
+                Err(error) => failed = Some((error.kind(), error.raw_os_error())),
+            }
+        }
+        if failed.is_none() {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let read = match reader {
+            Some(reader) => reader.join().expect("the reader ends"),
+            None => read_out(&stream),
+        };
+        format!("DIAG1514 {label}: wrote {sent}, write error {failed:?}; read {read}")
+    }
+
+    let running = spawned(kynos::server::Server::new(reports(None))).await;
+    let address = running.local_addrs()[0];
+    let mut lines = Vec::new();
+    for _ in 0..3 {
+        for (label, endless, concurrent) in [
+            ("endless, read after the write", true, false),
+            ("5 MiB, read after the write", false, false),
+            ("endless, read alongside", true, true),
+            ("5 MiB, read alongside", false, true),
+        ] {
+            let ran = tokio::task::spawn_blocking(move || run(address, label, endless, concurrent));
+            lines.push(ran.await.expect("a run"));
+        }
+    }
+    panic!("DIAG1514, always a failure:\n{}", lines.join("\n"));
+}
