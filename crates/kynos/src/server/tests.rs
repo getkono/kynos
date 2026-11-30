@@ -8791,3 +8791,118 @@ fn a_shutdown_triggers_waits_are_send() {
     assert_send(shutdown.begun());
     assert_send(shutdown.forced());
 }
+
+/// A refusal that leaves request body unread still reaches its client: the
+/// connection is half-closed and the body discarded for a bounded while,
+/// rather than closed on octets whose reset erases the response (RFC 9112
+/// §9.6).
+#[cfg(feature = "http1")]
+mod lingering {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::documentation_peer;
+    use crate::{
+        http::{self, body::Body},
+        router::service::Service,
+        server::Server,
+    };
+
+    /// Past what the sockets of either end buffer by default, so a client
+    /// that does not read cannot write it all to a server that stopped
+    /// reading.
+    const BODY: usize = 5 << 20;
+
+    /// The head of a request whose body is `length` octets long.
+    fn head(length: usize) -> String {
+        format!("POST / HTTP/1.1\r\nhost: example\r\ncontent-length: {length}\r\n\r\n")
+    }
+
+    /// Answers every request with `status`, its body unread.
+    fn answering(status: http::StatusCode) -> Service<()> {
+        let document = kynos_openapi::Document::new(
+            kynos_openapi::SpecVersion::V3_1,
+            kynos_openapi::Info::new("Test", "1"),
+        );
+        Service::new(document, move |_| async move {
+            let mut response = http::Response::new(Body::empty());
+            *response.status_mut() = status;
+            response
+        })
+    }
+
+    /// Refuses every request, its body unread.
+    fn refusing() -> Service<()> {
+        answering(http::StatusCode::PAYLOAD_TOO_LARGE)
+    }
+
+    /// A finite body is written whole to a connection that answered it early,
+    /// and the answer is then read to its end.
+    #[tokio::test]
+    async fn a_refused_body_is_written_whole_and_its_refusal_read() {
+        let (mut client, io) = tokio::io::duplex(64 * 1024);
+        let connection = tokio::spawn(
+            Server::new(refusing())
+                .serve_io(io, documentation_peer())
+                .expect("the default configuration is accepted"),
+        );
+
+        client
+            .write_all(head(BODY).as_bytes())
+            .await
+            .expect("the head is written");
+        client
+            .write_all(&vec![b' '; BODY])
+            .await
+            .expect("the body is written whole");
+        let mut response = String::new();
+        client
+            .read_to_string(&mut response)
+            .await
+            .expect("the response is read");
+
+        assert!(response.starts_with("HTTP/1.1 413 "), "{response}");
+        drop(client);
+        connection
+            .await
+            .expect("the connection task joins")
+            .expect("the connection ends cleanly");
+    }
+
+    /// The same over a real socket, from a client that reads only once it has
+    /// written: no write fails, and the socket holds no error after.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_body_over_a_socket_meets_no_reset() {
+        use std::io::{Read as _, Write as _};
+
+        let running = Server::new(refusing())
+            .bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .prepare()
+            .await
+            .expect("loopback listener binds")
+            .spawn();
+        let address = running.local_addrs()[0];
+
+        let client = tokio::task::spawn_blocking(move || {
+            let mut stream = std::net::TcpStream::connect(address).expect("the server accepts");
+            stream
+                .write_all(head(BODY).as_bytes())
+                .expect("the head is written");
+            stream
+                .write_all(&vec![b' '; BODY])
+                .expect("the body is written whole");
+            let mut response = String::new();
+            stream
+                .read_to_string(&mut response)
+                .expect("the response is read");
+            (response, stream.take_error().expect("the error is read"))
+        });
+        let (response, error) = client.await.expect("the blocking client joins");
+
+        assert!(response.starts_with("HTTP/1.1 413 "), "{response}");
+        assert!(error.is_none(), "{error:?}");
+        running
+            .shutdown()
+            .await
+            .expect("an idle server drains cleanly");
+    }
+}
