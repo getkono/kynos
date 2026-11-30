@@ -10,7 +10,7 @@ use std::{
 };
 
 use kynos_openapi::{
-    Schema as OpenApiSchema, SchemaObject,
+    ComponentName, Schema as OpenApiSchema, SchemaObject,
     model::schema::types::{SchemaType, TypeSet},
 };
 
@@ -922,10 +922,30 @@ fn a_type_serde_reads_by_name_can_be_flattened_into_a_closed_object() {
     closed_flattenable::<Arc<Audit>>();
 }
 
-/// `Box<T>` and `Arc<T>` are `T` on the wire, so they must not mint a second
-/// component name for the same schema.
+/// `Box<T>`, `Arc<T>`, `&T` and `Cow<T>` are `T` on the wire, so they must not
+/// mint a second component name for the same schema, nor lose the one it has.
 #[test]
 fn transparent_wrappers_share_the_inner_component_name() {
+    #[derive(Clone)]
+    struct Named;
+
+    impl Schema for Named {
+        fn schema(_: &mut Registry) -> OpenApiSchema {
+            OpenApiSchema::of_type(SchemaType::Object)
+        }
+
+        fn name() -> Option<ComponentName> {
+            ComponentName::new("Named").ok()
+        }
+    }
+
+    let name = <Named as Schema>::name();
+    assert!(name.is_some());
+    assert_eq!(<Box<Named> as Schema>::name(), name);
+    assert_eq!(<Arc<Named> as Schema>::name(), name);
+    assert_eq!(<&Named as Schema>::name(), name);
+    assert_eq!(<Cow<'_, Named> as Schema>::name(), name);
+
     assert_eq!(<Box<u32> as Schema>::name(), <u32 as Schema>::name());
     assert_eq!(<Arc<u32> as Schema>::name(), <u32 as Schema>::name());
 }
@@ -950,7 +970,7 @@ mod shapes {
         model::schema::types::{SchemaType, TypeSet},
     };
 
-    use crate::schema::{MapKey, impls::testing};
+    use crate::schema::{MapKey, constraints::Constraints, impls::testing};
 
     #[test]
     fn nullability_widens_a_simple_type_in_place() {
@@ -986,6 +1006,62 @@ mod shapes {
         let object = widened.as_object().expect("keywords");
         assert_eq!(object.ty, None);
         assert_eq!(object.any_of.as_ref().map(Vec::len), Some(2));
+    }
+
+    /// A `$ref` beside keywords of its own is still a reference: a `type`
+    /// written there does not make the target nullable.
+    #[test]
+    fn nullability_wraps_a_reference_stating_a_type_of_its_own() {
+        let OpenApiSchema::Object(mut reference) = OpenApiSchema::component("User") else {
+            panic!("a reference is keywords");
+        };
+        reference.ty = Some(TypeSet::One(SchemaType::Object));
+        let schema = OpenApiSchema::Object(reference);
+
+        let widened = testing::nullable(schema.clone());
+        let object = widened.as_object().expect("keywords");
+        assert_eq!(object.reference, None);
+        assert_eq!(
+            object.any_of,
+            Some(vec![schema, OpenApiSchema::of_type(SchemaType::Null)])
+        );
+    }
+
+    /// Promoting a boolean schema to keywords keeps what it admits: anything
+    /// for `true`, and nothing for `false`.
+    #[test]
+    fn a_boolean_schema_admits_the_same_once_it_is_keywords() {
+        let promoted = |admits| testing::with_object(OpenApiSchema::Bool(admits), |_| {});
+
+        assert_eq!(promoted(true), OpenApiSchema::default());
+        let nothing = promoted(false);
+        assert_eq!(
+            nothing.as_object().expect("keywords").not.as_deref(),
+            Some(&OpenApiSchema::Bool(true))
+        );
+    }
+
+    /// Constraining only ever narrows: an empty set leaves a schema as it is,
+    /// and no set admits an instance where `false` admitted none.
+    #[test]
+    fn constraints_leave_a_schema_they_cannot_narrow() {
+        let empty = Constraints::new();
+        let bounded = Constraints::new().minimum(1.0);
+
+        for schema in [
+            OpenApiSchema::Bool(true),
+            OpenApiSchema::Bool(false),
+            OpenApiSchema::of_type(SchemaType::Integer),
+        ] {
+            assert_eq!(empty.apply(schema.clone()), schema);
+        }
+        assert_eq!(
+            bounded.apply(OpenApiSchema::Bool(false)),
+            OpenApiSchema::Bool(false)
+        );
+
+        let narrowed = bounded.apply(OpenApiSchema::Bool(true));
+        assert_eq!(narrowed.as_object().expect("keywords").minimum, Some(1.0));
     }
 
     /// A plain `String` key constrains nothing, so `propertyNames` would say no

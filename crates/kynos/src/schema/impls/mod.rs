@@ -34,7 +34,10 @@ fn formatted(ty: SchemaType, format: &str) -> OpenApiSchema {
 ///
 /// The boolean case is unreachable from callers here; handling it keeps the
 /// helper total.
-fn with_object(schema: OpenApiSchema, edit: impl FnOnce(&mut SchemaObject)) -> OpenApiSchema {
+pub(crate) fn with_object(
+    schema: OpenApiSchema,
+    edit: impl FnOnce(&mut SchemaObject),
+) -> OpenApiSchema {
     let mut object = match schema {
         OpenApiSchema::Object(object) => object,
         OpenApiSchema::Bool(true) => Box::new(SchemaObject::default()),
@@ -61,5 +64,5 @@ fn integer(format: &str, minimum: Option<f64>, maximum: Option<f64>) -> OpenApiS
 /// [`Registry::resolve`](crate::schema::registry::Registry::resolve) answers.
 #[cfg(test)]
 pub(crate) mod testing {
-    pub(crate) use super::wrapper::nullable;
+    pub(crate) use super::{with_object, wrapper::nullable};
 }

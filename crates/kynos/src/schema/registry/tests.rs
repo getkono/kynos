@@ -1,10 +1,13 @@
 use kynos_openapi::{
-    ComponentName, Schema as OpenApiSchema, SchemaObject,
+    ComponentName, Schema as OpenApiSchema, SchemaObject, SecurityScheme,
     model::schema::types::{SchemaType, TypeSet},
 };
 
 use super::{InstantiationNameRefusal, Registry, SchemaConflict};
-use crate::schema::{NamedInstantiation, Schema};
+use crate::{
+    middleware::contribution::ContributionConflict,
+    schema::{NamedInstantiation, Schema},
+};
 
 /// An object schema with one property, which is all these fixtures need to
 /// tell two bodies apart.
@@ -439,6 +442,36 @@ fn a_named_instantiation_replaces_the_mangled_name_everywhere() {
         panic!("`LinePage` is an object component: {components:?}");
     };
     assert_eq!(page.description.as_deref(), Some("One page of lines."));
+}
+
+/// A scheme declared again as it was is no conflict. Another under its name is
+/// one, reported once however often it is declared, and the first claim is the
+/// one kept.
+#[test]
+fn a_contested_security_scheme_is_one_conflict_and_the_first_is_kept() {
+    let name = || ComponentName::new("login").expect("a legal component name");
+    let basic = || SecurityScheme::basic();
+    let mut registry = Registry::new();
+
+    registry.declare_security_scheme(name(), basic());
+    registry.declare_security_scheme(name(), basic());
+    assert_eq!(registry.scheme_conflicts(), []);
+
+    for _ in 0..2 {
+        registry.declare_security_scheme(name(), SecurityScheme::bearer(None));
+    }
+    assert_eq!(
+        registry.scheme_conflicts(),
+        [ContributionConflict::SecurityScheme { name: name() }]
+    );
+    assert_eq!(
+        registry
+            .into_components()
+            .security_schemes
+            .get("login")
+            .and_then(|scheme| scheme.as_item()),
+        Some(&basic())
+    );
 }
 
 /// Registering one name twice, as two merged routers each declaring it do, is
