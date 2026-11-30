@@ -8792,6 +8792,89 @@ fn a_shutdown_triggers_waits_are_send() {
     assert_send(shutdown.forced());
 }
 
+/// Serves `io` as a listener's connection, under a stop the caller signals.
+#[cfg(feature = "http1")]
+fn accepted(
+    io: tokio::io::DuplexStream,
+    service: crate::router::service::Service<()>,
+    http1: super::Http1Config,
+    lifecycle: tokio::sync::watch::Receiver<super::Lifecycle>,
+) -> tokio::task::JoinHandle<()> {
+    let config = super::TransportConfig {
+        http1,
+        #[cfg(feature = "http2")]
+        http2: super::Http2Config::default(),
+        #[cfg(feature = "tls")]
+        tls: None,
+        shutdown_timeout: std::time::Duration::from_secs(25),
+        max_connections: std::num::NonZeroUsize::new(1).expect("one is non-zero"),
+        request_body_idle_timeout: Some(std::time::Duration::from_secs(30)),
+    };
+    let address = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 80));
+    tokio::spawn(crate::server::connection::serve_connection(
+        io,
+        crate::extract::connection::TransportAddress::from(address).into(),
+        address.into(),
+        std::sync::Arc::new(service),
+        config,
+        lifecycle,
+    ))
+}
+
+/// A stop is seen by a connection whose own work spends tokio's cooperative
+/// budget on every poll, so a saturated pipeline cannot outlast the drain.
+#[cfg(feature = "http1")]
+#[tokio::test(start_paused = true)]
+async fn a_stop_is_seen_though_every_poll_spends_the_budget() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    const PIPELINED: usize = 200;
+    /// The request whose handler begins the drain, mid-poll.
+    const STOPPING: usize = 3;
+
+    let (stop, lifecycle) = tokio::sync::watch::channel(super::Lifecycle::Running);
+    let served = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&served);
+    let document = kynos_openapi::Document::new(
+        kynos_openapi::SpecVersion::V3_1,
+        kynos_openapi::Info::new("Test", "1"),
+    );
+    let exhausting = crate::router::service::Service::new(document, move |_| {
+        if counted.fetch_add(1, Ordering::Relaxed) + 1 == STOPPING {
+            stop.send_replace(super::Lifecycle::Draining);
+        }
+        async {
+            // Past the 128 a poll is given, so each spends all of its own
+            // while a request is still buffered.
+            for _ in 0..200 {
+                tokio::task::consume_budget().await;
+            }
+            crate::http::Response::new(crate::http::body::Body::empty())
+        }
+    });
+    let (mut client, io) = tokio::io::duplex(64 * 1024);
+    client
+        .write_all(
+            "GET / HTTP/1.1\r\nhost: example\r\n\r\n"
+                .repeat(PIPELINED)
+                .as_bytes(),
+        )
+        .await
+        .expect("the pipeline is written");
+    let connection = accepted(io, exhausting, super::Http1Config::default(), lifecycle);
+    let mut responses = Vec::new();
+    client
+        .read_to_end(&mut responses)
+        .await
+        .expect("the responses are read");
+    drop(client);
+    connection.await.expect("the connection task joins");
+
+    let served = served.load(Ordering::Relaxed);
+    assert!(served <= STOPPING + 1, "{served} requests were served");
+}
+
 /// A refusal that leaves request body unread still reaches its client: the
 /// connection is half-closed and the body discarded for a bounded while,
 /// rather than closed on octets whose reset erases the response (RFC 9112
