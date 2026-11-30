@@ -57,6 +57,8 @@ fn is_eq<T: Eq>() {}
 /// bounded on it: each holds over `Bare`, and compares the content alone.
 #[test]
 fn a_marker_deriving_nothing_leaves_binary_and_text_as_their_traits() {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+
     use crate::extract::body::text_as::TextAs;
 
     let bytes = Binary::<Bare>::new(&b"ab"[..]);
@@ -78,6 +80,22 @@ fn a_marker_deriving_nothing_leaves_binary_and_text_as_their_traits() {
     );
     let set: std::collections::HashSet<_> = [text.clone(), text, TextAs::<Bare>::new("b")].into();
     assert_eq!(set.len(), 2, "equal texts hash alike");
+    let hasher = BuildHasherDefault::<DefaultHasher>::new();
+    assert_eq!(
+        hasher.hash_one(TextAs::<Bare>::new("a")),
+        hasher.hash_one("a")
+    );
+}
+
+/// `Encoded` compares the value alone, whatever the codec.
+#[test]
+fn a_codec_deriving_nothing_leaves_encoded_its_equality() {
+    use crate::extract::body::codec::Encoded;
+
+    let body = Encoded::<Bare, u64>::new(7);
+    assert_eq!(body.clone(), body);
+    assert_ne!(body, Encoded::<Bare, u64>::new(8));
+    is_eq::<Encoded<Bare, u64>>();
 }
 
 /// `JsonAs` holds each trait wherever its value does, whatever the marker.
@@ -224,6 +242,12 @@ fn a_declared_parameter_governs_the_value_a_request_carries() {
         (
             "application/vnd.x; version=2",
             "application/vnd.x; version=3",
+            false,
+        ),
+        // Only a charset's value is known to ignore case.
+        (
+            "application/vnd.x; profile=a",
+            "application/vnd.x; profile=A",
             false,
         ),
         // A `;` inside a quoted value separates nothing (RFC 9110 section 5.6.6).
@@ -404,6 +428,203 @@ mod a_body_describes_the_media_type_it_reads {
             Registry::default().resolve::<u32>(),
         );
     }
+}
+
+/// A body declares the problem its type names for a broken bound at the 422 it
+/// sends it with, whichever codec reads it.
+mod a_body_declares_the_problem_its_type_names {
+    use kynos_openapi::RefOr;
+
+    use crate::{
+        extract::{
+            body::{
+                OneOf,
+                codec::{BodyCodec, DecodeError, Encoded},
+                text::Text,
+            },
+            describe::{Describe, RequestContent},
+        },
+        router::operation::OperationCx,
+        schema::{Schema, constraints::ConstraintProblem, registry::Registry},
+    };
+
+    const NAMED: ConstraintProblem = ConstraintProblem::of_type("https://errors.example.com/named");
+
+    const OTHER: ConstraintProblem = ConstraintProblem::of_type("https://errors.example.com/other");
+
+    struct Named;
+
+    impl Schema for Named {
+        const CONSTRAINT_PROBLEM: Option<ConstraintProblem> = Some(NAMED);
+
+        fn schema(_: &mut Registry) -> kynos_openapi::Schema {
+            kynos_openapi::Schema::any()
+        }
+    }
+
+    struct Other;
+
+    impl Schema for Other {
+        const CONSTRAINT_PROBLEM: Option<ConstraintProblem> = Some(OTHER);
+
+        fn schema(_: &mut Registry) -> kynos_openapi::Schema {
+            kynos_openapi::Schema::any()
+        }
+    }
+
+    /// Described alone, so neither conversion is reached.
+    struct Opaque<const ID: u8>;
+
+    impl<const ID: u8, T> BodyCodec<T> for Opaque<ID> {
+        const MEDIA_TYPE: &'static str = match ID {
+            0 => "application/vnd.example.named",
+            _ => "application/vnd.example.other",
+        };
+
+        fn decode(_: &bytes::Bytes) -> Result<T, DecodeError> {
+            unreachable!("nothing is decoded")
+        }
+
+        fn encode(_: &T, _: &mut impl std::io::Write) -> std::io::Result<()> {
+            unreachable!("nothing is encoded")
+        }
+    }
+
+    type NamedBody = Encoded<Opaque<0>, Named>;
+    type OtherBody = Encoded<Opaque<1>, Other>;
+
+    /// The `type` of each problem describing `T` declares at 422.
+    fn declared<T: Describe + RequestContent>() -> Vec<String> {
+        let mut registry = Registry::default();
+        let mut operation = OperationCx::new(&mut registry);
+        T::describe(&mut operation);
+
+        let responses = operation.finish().responses.responses;
+        let response = responses
+            .get("422")
+            .and_then(RefOr::as_item)
+            .expect("an inline 422");
+        let response = serde_json::to_value(response).expect("a response serializes");
+        let schema = &response["content"]["application/problem+json"]["schema"];
+        schema["oneOf"]
+            .as_array()
+            .map_or_else(|| std::slice::from_ref(schema), Vec::as_slice)
+            .iter()
+            .filter_map(|branch| branch["allOf"][1]["properties"]["type"]["const"].as_str())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn through_a_codec_the_application_brings() {
+        assert_eq!(declared::<NamedBody>(), [NAMED.type_uri]);
+    }
+
+    /// Either side may be the one sent, so each declares its own.
+    #[test]
+    fn through_each_alternative() {
+        assert_eq!(declared::<OneOf<NamedBody, Text>>(), [NAMED.type_uri]);
+        assert_eq!(declared::<OneOf<Text, NamedBody>>(), [NAMED.type_uri]);
+        assert_eq!(
+            declared::<OneOf<NamedBody, OtherBody>>(),
+            [NAMED.type_uri, OTHER.type_uri]
+        );
+    }
+
+    #[cfg(feature = "form")]
+    #[test]
+    fn through_a_form() {
+        use crate::extract::body::form::Form;
+
+        assert_eq!(declared::<Form<Named>>(), [NAMED.type_uri]);
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn through_json_under_a_declared_media_type() {
+        use crate::extract::body::json_as::JsonAs;
+
+        struct Vendor;
+
+        impl crate::http::media::MediaType for Vendor {
+            const MEDIA_TYPE: &'static str = "application/vnd.example+json";
+        }
+
+        assert_eq!(declared::<JsonAs<Vendor, Named>>(), [NAMED.type_uri]);
+    }
+
+    #[cfg(all(feature = "json", feature = "openapi32"))]
+    #[test]
+    fn through_a_stream_of_records() {
+        use crate::extract::body::json_lines::{JsonLines, JsonSeq, records::Records};
+
+        assert_eq!(declared::<JsonLines<Records<Named>>>(), [NAMED.type_uri]);
+        assert_eq!(declared::<JsonSeq<Records<Named>>>(), [NAMED.type_uri]);
+    }
+
+    #[cfg(feature = "multipart")]
+    #[test]
+    fn through_multipart() {
+        use crate::extract::body::multipart::MultipartForm;
+
+        assert_eq!(declared::<MultipartForm<Named>>(), [NAMED.type_uri]);
+    }
+
+    #[cfg(feature = "protobuf")]
+    #[test]
+    fn through_protobuf() {
+        use crate::extract::body::protobuf::Protobuf;
+
+        assert_eq!(declared::<Protobuf<Named>>(), [NAMED.type_uri]);
+    }
+}
+
+/// A `OneOf` beside another body is offered what either of its sides is, so a
+/// nested pair is selected for both its media types.
+#[tokio::test]
+async fn a_nested_one_of_is_selected_for_either_of_its_sides() {
+    use crate::{
+        extract::body::{OneOf, codec::Encoded, text::Text},
+        http::{HeaderValue, body::Body, header},
+    };
+
+    // Distinguished only by its media type, so decoding it succeeds.
+    struct Third;
+
+    impl crate::extract::body::codec::BodyCodec<u64> for Third {
+        const MEDIA_TYPE: &'static str = "application/vnd.example.third";
+
+        fn decode(_: &bytes::Bytes) -> Result<u64, crate::extract::body::codec::DecodeError> {
+            Ok(3)
+        }
+
+        fn encode(_: &u64, _: &mut impl std::io::Write) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    type Nested = OneOf<OneOf<Text, Binary<Png>>, Encoded<Third, u64>>;
+
+    let read = async |content_type: &'static str| {
+        let mut request = Request::new(Body::from_bytes(bytes::Bytes::from_static(b"ab")));
+        request
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+        extract::<Nested>(request).await
+    };
+
+    assert!(matches!(
+        read("text/plain").await,
+        Ok(OneOf::Left(OneOf::Left(_)))
+    ));
+    assert!(matches!(
+        read("image/png").await,
+        Ok(OneOf::Left(OneOf::Right(_)))
+    ));
+    assert!(matches!(
+        read("application/vnd.example.third").await,
+        Ok(OneOf::Right(_))
+    ));
 }
 
 /// A `String` field taking over its part's octets must not take over the rest
@@ -1067,6 +1288,34 @@ mod a_part_is_admitted_before_it_is_read {
             matches!(rejection, Err(BodyRejection::TooLarge { limit: SMALL })),
             "{rejection:?}"
         );
+    }
+
+    /// A part's last chunk crosses its bound by one octet, so no later chunk
+    /// can be refused in its place, whether the part has two chunks or three.
+    /// The closing delimiter shares that chunk's frame, since one of its own
+    /// is another chunk, and `multer` polls more than once for a part's head,
+    /// so empty frames keep the first chunk out of what it reads there.
+    #[tokio::test]
+    async fn a_bound_is_refused_at_the_chunk_that_crosses_it() {
+        const LAST: &str = "e\r\n--x--\r\n";
+
+        for chunks in [&["abcd", LAST][..], &["ab", "cd", LAST]] {
+            let empty = part("small", "");
+            let head = empty.strip_suffix("\r\n").expect("the part's end");
+            let body = Body::from_stream(Chunks {
+                chunks: std::iter::once(head)
+                    .chain([""; 8])
+                    .chain(chunks.iter().copied())
+                    .map(|frame| bytes::Bytes::copy_from_slice(frame.as_bytes()))
+                    .collect(),
+                ready: false,
+            });
+            let rejection = read(body).await;
+            assert!(
+                matches!(rejection, Err(BodyRejection::TooLarge { limit: SMALL })),
+                "{chunks:?}: {rejection:?}"
+            );
+        }
     }
 }
 

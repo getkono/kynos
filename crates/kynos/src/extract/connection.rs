@@ -592,9 +592,7 @@ impl<C: Sync> FromRequestParts<C> for MatchedPath {
 }
 
 impl Describe for MatchedPath {
-    fn describe(operation: &mut OperationCx<'_>) {
-        let _ = operation;
-    }
+    fn describe(_: &mut OperationCx<'_>) {}
 }
 
 /// Where the request came from, as far as
@@ -620,9 +618,7 @@ impl<C: Sync> FromRequestParts<C> for crate::http::forwarded::Forwarded {
 }
 
 impl Describe for crate::http::forwarded::Forwarded {
-    fn describe(operation: &mut OperationCx<'_>) {
-        let _ = operation;
-    }
+    fn describe(_: &mut OperationCx<'_>) {}
 }
 
 /// Fails only on a connection with no IP peer: a service with no socket under
@@ -643,9 +639,7 @@ impl<C: Sync> FromRequestParts<C> for ConnectInfo {
 }
 
 impl Describe for ConnectInfo {
-    fn describe(operation: &mut OperationCx<'_>) {
-        let _ = operation;
-    }
+    fn describe(_: &mut OperationCx<'_>) {}
 }
 
 /// Infallible: a service with no socket under it reports the in-process
@@ -663,9 +657,7 @@ impl<C: Sync> FromRequestParts<C> for Connection {
 }
 
 impl Describe for Connection {
-    fn describe(operation: &mut OperationCx<'_>) {
-        let _ = operation;
-    }
+    fn describe(_: &mut OperationCx<'_>) {}
 }
 
 #[cfg(test)]

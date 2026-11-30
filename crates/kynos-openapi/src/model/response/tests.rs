@@ -178,6 +178,17 @@ fn a_malformed_status_key_is_a_parse_error() {
 }
 
 #[test]
+fn responses_that_are_not_a_map_are_refused_by_what_they_should_have_been() {
+    let error = serde_json::from_value::<Responses>(serde_json::json!(["ok"]))
+        .expect_err("a Responses Object is a map");
+
+    assert_eq!(
+        error.to_string(),
+        "invalid type: sequence, expected a map of status patterns to responses"
+    );
+}
+
+#[test]
 fn extensions_survive_a_round_trip() {
     let parsed: Responses =
         serde_json::from_str(r#"{"200":{"description":"ok"},"x-note":"hi"}"#).expect("ok");
@@ -543,6 +554,35 @@ fn a_third_side_publishing_one_type_extends_the_branch_kept() {
     assert_eq!(narrowing.get("required"), None, "{schema}");
 }
 
+/// A member that is an `anyOf` and something more is one choice of the union,
+/// not a list to extend: the keyword beside its `anyOf` binds its own choices
+/// and none the other side brings.
+#[test]
+fn a_member_constraining_its_choice_joins_the_union_whole() {
+    let constrained = serde_json::json!({
+        "anyOf": [{ "type": "string" }, { "type": "null" }],
+        "minLength": 2,
+    });
+    let side = |member: serde_json::Value| {
+        let member = serde_json::from_value(member).expect("a schema");
+        Responses::new().with(
+            422,
+            problem(
+                "Invalid",
+                branch_with("about:blank", &[("code", member, false)]),
+            ),
+        )
+    };
+
+    let mut base = side(constrained.clone());
+    base.union_from(&side(serde_json::json!({ "type": "integer" })));
+
+    assert_eq!(
+        declared(&base, 422)["allOf"][1]["properties"]["code"],
+        serde_json::json!({ "anyOf": [constrained, { "type": "integer" }] })
+    );
+}
+
 /// A bare `$ref` matches every problem document, so it is already the union —
 /// whichever side carries it. Narrowing to the other side would declare less
 /// than the operation can send.
@@ -667,6 +707,26 @@ fn a_side_whose_branches_overlap_is_not_the_union() {
             choice(vec![component(), branch("https://errors.example.test/b")]),
         ),
     ));
+
+    assert_eq!(
+        published(&declared(&base, 400)),
+        vec!["https://errors.example.test/a".to_owned()]
+    );
+}
+
+/// JSON Schema 2020-12 applies a `$ref`'s siblings alongside it, so one with a
+/// constraint beside it admits less than the component it names.
+#[test]
+fn a_side_constraining_its_ref_is_not_the_union() {
+    let constrained = Schema::Object(Box::new(SchemaObject {
+        required: Some(vec!["code".to_owned()]),
+        ..component().as_object().expect("a `$ref`").clone()
+    }));
+    let mut base = Responses::new().with(
+        400,
+        narrowed("Bad Request", "https://errors.example.test/a"),
+    );
+    base.union_from(&Responses::new().with(400, problem("coded", constrained)));
 
     assert_eq!(
         published(&declared(&base, 400)),
