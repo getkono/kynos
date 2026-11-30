@@ -141,7 +141,7 @@ pub trait HeaderParams: Sized {
     /// the group reads none of it, since a header a handler sends is not
     /// checked.
     #[must_use]
-    // Equivalent: the one mutant returns `vec![]`, which is `Vec::new()`.
+    // Equivalent: the viable mutant's `vec![]` is `Vec::new()`; the other does not compile.
     #[cfg_attr(test, mutants::skip)]
     fn constraint_problems() -> Vec<crate::schema::constraints::ConstraintProblem> {
         Vec::new()
