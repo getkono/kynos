@@ -6,8 +6,16 @@
 //! runtime's read and write halves are named here and nowhere else outside the
 //! accept loop, the PROXY protocol reader and that method's bound.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::{convert::Infallible, future::Future, pin::Pin, sync::Arc};
+use std::{
+    convert::Infallible,
+    future::Future,
+    pin::{Pin, pin},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
+    task::Poll,
+};
 
 use hyper::service::service_fn;
 use hyper_util::{
@@ -425,28 +433,40 @@ fn first_head_deadline_from_now(config: &TransportConfig) -> Option<Instant> {
     first_head_deadline(config, Instant::now())
 }
 
-/// Whether a connection's first request head has arrived, and the wake-up
-/// [`unheard`] races its deadline against.
+/// How far a connection's requests have come, which its first-head deadline
+/// and its close share.
 #[derive(Default)]
-struct HeadSeen {
-    seen: AtomicBool,
+struct Progress {
+    /// [`SILENT`], [`SETTLED`], or under `http1` [`linger::UNREAD`] or
+    /// [`linger::UPGRADED`].
+    state: AtomicU8,
+    /// Whether an HTTP/2 stream was opened, and so whether there is an idle
+    /// connection to time.
+    multiplexed: AtomicBool,
+    /// The wake-up [`unheard`] races its deadline against.
     arrived: Notify,
 }
 
-impl HeadSeen {
+/// No request head has arrived.
+const SILENT: u8 = 0;
+/// A head has arrived, and its body is not known to be left unread.
+const SETTLED: u8 = 1;
+
+impl Progress {
     /// Records a request head. Loaded before stored, so a busy connection
     /// does not write a shared line on every request; only the first head
     /// notifies.
     fn record(&self) {
-        if !self.seen.load(Ordering::Relaxed) {
-            self.seen.store(true, Ordering::Relaxed);
+        if self.state.load(Ordering::Relaxed) != SETTLED
+            && self.state.swap(SETTLED, Ordering::Relaxed) == SILENT
+        {
             // A permit, so a head recorded before `arrived` is polled is
             // still seen.
             self.arrived.notify_one();
         }
     }
 
-    /// Resolves once [`record`](Self::record) has run.
+    /// Resolves once [`record`](Self::record) has first run.
     async fn arrived(&self) {
         self.arrived.notified().await;
     }
@@ -456,7 +476,7 @@ impl HeadSeen {
 /// first, and never otherwise: past its first head, a connection is governed
 /// by hyper's own timers. The deadline's timer is dropped as the head
 /// arrives, so it is not left registered for a paused clock to advance to.
-async fn unheard(deadline: Option<Instant>, head: Option<&HeadSeen>) {
+async fn unheard(deadline: Option<Instant>, head: Option<&Progress>) {
     if let Some(deadline) = deadline {
         let arrived = async {
             match head {
@@ -549,41 +569,42 @@ where
 {
     // Pin the protocol ALPN settled rather than sniffing it again from the
     // wire; a connection without ALPN (every plaintext one) is sniffed.
-    let pinned = match connection_info.alpn_protocol() {
-        #[cfg(feature = "http2")]
-        Some(alpn) if alpn == crate::server::protocol::ALPN_HTTP2 => Some(Protocol::Http2),
-        #[cfg(feature = "http1")]
-        Some(alpn) if alpn == crate::server::protocol::ALPN_HTTP1_1 => Some(Protocol::Http1),
-        _ => None,
-    };
+    let pinned = Protocol::negotiated(&connection_info);
 
-    // Recorded by the first request head.
-    let head_seen = deadline.map(|_| Arc::new(HeadSeen::default()));
-    let handler_head_seen = head_seen.clone();
+    let progress = Arc::new(Progress::default());
+    let handler_progress = Arc::clone(&progress);
     #[cfg(feature = "http2")]
     let streams = Arc::new(Streams::default());
     #[cfg(feature = "http2")]
     let handler_streams = Arc::clone(&streams);
     let handler = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
-        if let Some(head_seen) = &handler_head_seen {
-            head_seen.record();
-        }
+        handler_progress.record();
         // Taken before the handler runs and released with the response body,
         // so a stream is in flight for as long as hyper serves it.
         #[cfg(feature = "http2")]
-        let in_flight =
-            (request.version() == hyper::Version::HTTP_2).then(|| handler_streams.open());
+        let in_flight = (request.version() == hyper::Version::HTTP_2).then(|| {
+            handler_progress.multiplexed.store(true, Ordering::Relaxed);
+            handler_streams.open()
+        });
         let service = Arc::clone(&service);
         // A reference count, not a copy of what the handshake produced.
         let connection_info = connection_info.clone();
+        // Outside the future, which would hold a second copy of each piece.
+        let (mut parts, body) = request.into_parts();
+        parts.extensions.insert(connection_info);
+        #[cfg(feature = "http1")]
+        let (body, upgrade) = linger::track(body, &parts, &handler_progress);
+        #[cfg(feature = "http1")]
+        let erase = linger::Tracked::erased;
+        #[cfg(not(feature = "http1"))]
+        let erase = crate::http::body::Body::from_incoming;
+        let limit = config.request_body_idle_timeout;
+        let (body, stall) = request_body::bounded(body, limit, parts.version, erase);
+        let request = crate::http::Request::from_parts(parts, body);
         async move {
-            let (mut parts, body) = request.into_parts();
-            parts.extensions.insert(connection_info);
-            let erase = crate::http::body::Body::from_incoming;
-            let limit = config.request_body_idle_timeout;
-            let (body, stall) = request_body::bounded(body, limit, parts.version, erase);
-            let response = service.call(crate::http::Request::from_parts(parts, body));
-            let response = request_body::answer(response.await, stall);
+            let response = request_body::answer(service.call(request).await, stall);
+            #[cfg(feature = "http1")]
+            linger::settle(upgrade, response.status());
             #[cfg(feature = "http2")]
             let response = response.map(|body| Counted {
                 body,
@@ -605,12 +626,14 @@ where
         }
         None => FirstByte { first: None, io },
     };
+    #[cfg(feature = "http1")]
+    let io = linger::Lingering::new(io, Arc::clone(&progress));
     let io = TokioIo::new(io);
 
     // A connection with no request head is closed by dropping the codec, even
     // mid-drain: nothing is in flight, and hyper's HTTP/2 server cannot finish
     // a graceful shutdown before the preface arrives.
-    let unheard = unheard(deadline, head_seen.as_deref());
+    let unheard = pin!(unheard(deadline, Some(&progress)));
     #[cfg(feature = "http2")]
     let idle = || streams.idle(config.http2.idle_timeout);
     #[cfg(not(feature = "http2"))]
@@ -622,12 +645,13 @@ where
     match pinned {
         #[cfg(feature = "http1")]
         Some(Protocol::Http1) => {
-            let connection = http1(&config).serve_connection(io, handler).with_upgrades();
+            let connection = pin!(http1(&config).serve_connection(io, handler).with_upgrades());
             drive(
                 connection,
                 hyper::server::conn::http1::UpgradeableConnection::graceful_shutdown,
                 lifecycle,
                 unheard,
+                &progress,
                 idle,
             )
             .await
@@ -635,24 +659,26 @@ where
         #[cfg(feature = "http2")]
         Some(Protocol::Http2) => {
             let builder = builder(&config).http2_only();
-            let connection = builder.serve_connection(io, handler);
+            let connection = pin!(builder.serve_connection(io, handler));
             drive(
                 connection,
                 auto::Connection::graceful_shutdown,
                 lifecycle,
                 unheard,
+                &progress,
                 idle,
             )
             .await
         }
         None => {
             let builder = builder(&config);
-            let connection = builder.serve_connection_with_upgrades(io, handler);
+            let connection = pin!(builder.serve_connection_with_upgrades(io, handler));
             drive(
                 connection,
                 auto::UpgradeableConnection::graceful_shutdown,
                 lifecycle,
                 unheard,
+                &progress,
                 idle,
             )
             .await
@@ -664,10 +690,11 @@ where
 /// `lifecycle` reaches `Draining` or it stays quiet for a whole idle period, and it
 /// is dropped once `unheard` resolves or the stop is forced.
 async fn drive<D, E, R>(
-    connection: D,
+    mut connection: Pin<&mut D>,
     drain: impl Fn(Pin<&mut D>),
     mut lifecycle: watch::Receiver<Lifecycle>,
-    unheard: impl Future<Output = ()>,
+    mut unheard: Pin<&mut impl Future<Output = ()>>,
+    progress: &Progress,
     idle: impl Fn() -> R,
 ) -> Result<(), BoxError>
 where
@@ -675,14 +702,22 @@ where
     E: Into<BoxError>,
     R: Future<Output = ()>,
 {
-    tokio::pin!(connection);
-    tokio::pin!(unheard);
     let quiet = idle();
     tokio::pin!(quiet);
-    let mut draining = false;
+    let begun = *lifecycle.borrow();
+    let mut draining = begun.is_stopping();
+    if begun == Lifecycle::Forced {
+        return Ok(());
+    }
+    if draining {
+        drain(connection.as_mut());
+    }
     loop {
         tokio::select! {
             biased;
+            // Before the waits, so a connection that ends on its first poll
+            // registers none of them.
+            result = &mut connection => return result.map_err(Into::into),
             state = wait_until_stopping(&mut lifecycle), if !draining => {
                 if state == Lifecycle::Forced {
                     return Ok(());
@@ -692,11 +727,18 @@ where
                 // A drain gets a whole idle period of its own.
                 quiet.set(idle());
             }
-            result = &mut connection => return result.map_err(Into::into),
             () = &mut unheard => return Err(NO_REQUEST_HEAD.into()),
             // GOAWAY first, still serving streams opened before it was read; a
             // further idle period in the drain means the close never came.
-            () = &mut quiet => {
+            // Left unpolled, and so unarmed, until a stream opens, which the
+            // connection's poll above does on this task.
+            () = std::future::poll_fn(|context| {
+                if progress.multiplexed.load(Ordering::Relaxed) {
+                    quiet.as_mut().poll(context)
+                } else {
+                    Poll::Pending
+                }
+            }) => {
                 if draining {
                     return Err(IDLE.into());
                 }
@@ -756,6 +798,269 @@ enum Protocol {
     Http2,
 }
 
+impl Protocol {
+    /// The protocol ALPN settled on `connection`, if it settled one.
+    fn negotiated(connection: &Connection) -> Option<Self> {
+        match connection.alpn_protocol() {
+            #[cfg(feature = "http2")]
+            Some(alpn) if alpn == crate::server::protocol::ALPN_HTTP2 => Some(Self::Http2),
+            #[cfg(feature = "http1")]
+            Some(alpn) if alpn == crate::server::protocol::ALPN_HTTP1_1 => Some(Self::Http1),
+            _ => None,
+        }
+    }
+}
+
+/// The staged close of an HTTP/1 connection that ends with request body
+/// unread (RFC 9112 §9.6).
+///
+/// A close over octets nobody read is answered with a reset, which erases the
+/// response from the client's receive buffer where it was not yet read, as
+/// Windows does. So such a connection is half-closed, and what still arrives
+/// is discarded until the client closes too or a bound is reached.
+#[cfg(feature = "http1")]
+pub(in crate::server) mod linger {
+    use std::{
+        future::Future,
+        io::{IoSlice, Result},
+        pin::Pin,
+        sync::{Arc, atomic::Ordering},
+        task::{Context, Poll, ready},
+        time::Duration,
+    };
+
+    use hyper::body::{Body, Frame, Incoming, SizeHint};
+    use tokio::{
+        io::{AsyncRead, AsyncWrite, ReadBuf},
+        time::Sleep,
+    };
+
+    use super::{Progress, SETTLED};
+    use crate::http::{Method, StatusCode, Version, body::BoxError};
+
+    /// The last request's body was dropped before its end.
+    const UNREAD: u8 = 2;
+    /// The connection left HTTP, so its octets are no request's body.
+    const UPGRADED: u8 = 3;
+
+    /// How long a connection lingers, and so how much longer it holds its
+    /// permit.
+    pub(in crate::server) const LINGER: Duration = Duration::from_secs(2);
+
+    /// How many octets a lingering connection discards. Past them it stops
+    /// reading but does not close, so the client still has the rest of
+    /// [`LINGER`] to read the response before a reset could erase it.
+    pub(in crate::server) const DISCARDED: usize = 8 * 1024 * 1024;
+
+    /// How many octets one read discards at most.
+    const CHUNK: usize = 16 * 1024;
+
+    /// Marks its connection when dropped, unless the body ended first. Empty
+    /// for a request without a body, and for HTTP/2, where a body left unread
+    /// ends only its own stream.
+    ///
+    /// hyper may still read a small body to its end after this drops, and
+    /// keep the connection; the mark then outlasts its body, until the next
+    /// head, and a close in between lingers until the client's own.
+    struct Unread(Option<Arc<Progress>>);
+
+    /// `body`, tracked, and what clears its mark where the answer upgrades the
+    /// connection. Empty for CONNECT, whose success makes every later octet
+    /// the tunnel's and whose content has no meaning (RFC 9110 §9.3.6).
+    pub(super) fn track(
+        body: Incoming,
+        head: &hyper::http::request::Parts,
+        progress: &Arc<Progress>,
+    ) -> (Tracked, Option<Upgrade>) {
+        if body.is_end_stream() || head.version >= Version::HTTP_2 || head.method == Method::CONNECT
+        {
+            let unread = Unread(None);
+            return (Tracked { body, unread }, None);
+        }
+        let unread = Unread(Some(Arc::clone(progress)));
+        (
+            Tracked { body, unread },
+            Some(Upgrade(Arc::clone(progress))),
+        )
+    }
+
+    impl Drop for Unread {
+        fn drop(&mut self) {
+            if let Some(progress) = &self.0 {
+                // Never over `UPGRADED`: a handler may hold the body past it.
+                let _ = progress.state.compare_exchange(
+                    SETTLED,
+                    UNREAD,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
+            }
+        }
+    }
+
+    /// The connection whose mark [`settle`] clears where the answer to a
+    /// request with a body upgrades it.
+    pub(super) struct Upgrade(Arc<Progress>);
+
+    /// Takes an answer's `status` before hyper has it, and so before hyper
+    /// hands over the stream that status upgrades.
+    pub(super) fn settle(upgrade: Option<Upgrade>, status: StatusCode) {
+        if let Some(Upgrade(progress)) = upgrade {
+            if status == StatusCode::SWITCHING_PROTOCOLS {
+                progress.state.store(UPGRADED, Ordering::Release);
+            }
+        }
+    }
+
+    /// A request body that says whether it was read to its end.
+    pub(super) struct Tracked {
+        body: Incoming,
+        unread: Unread,
+    }
+
+    impl Tracked {
+        /// Erased, and unwrapped where there is nothing to track.
+        pub(super) fn erased(self) -> crate::http::body::Body {
+            match self.unread.0 {
+                None => crate::http::body::Body::from_incoming(self.body),
+                Some(_) => crate::http::body::Body::from_body(self),
+            }
+        }
+    }
+
+    impl Body for Tracked {
+        type Data = bytes::Bytes;
+        type Error = BoxError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+        ) -> Poll<Option<std::result::Result<Frame<Self::Data>, BoxError>>> {
+            let polled = ready!(Pin::new(&mut self.body).poll_frame(context));
+            // A reader of a declared length stops at its last octet, without
+            // the poll that reports the end.
+            if polled.is_none() || self.body.is_end_stream() {
+                self.unread.0 = None;
+            }
+            Poll::Ready(polled.map(|frame| frame.map_err(Into::into)))
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.body.is_end_stream()
+        }
+
+        fn size_hint(&self) -> SizeHint {
+            self.body.size_hint()
+        }
+    }
+
+    /// A stream whose shutdown lingers where its connection leaves request
+    /// body unread.
+    pub(super) struct Lingering<I> {
+        io: I,
+        progress: Arc<Progress>,
+        /// Present once the write side is shut down, so that is done once
+        /// however often the shutdown is polled.
+        linger: Option<Box<Linger>>,
+    }
+
+    impl<I> Lingering<I> {
+        pub(super) fn new(io: I, progress: Arc<Progress>) -> Self {
+            Self {
+                io,
+                progress,
+                linger: None,
+            }
+        }
+    }
+
+    impl<I: AsyncRead + Unpin> AsyncRead for Lingering<I> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<Result<()>> {
+            Pin::new(&mut self.io).poll_read(context, buf)
+        }
+    }
+
+    impl<I: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Lingering<I> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<Result<usize>> {
+            Pin::new(&mut self.io).poll_write(context, buf)
+        }
+
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            buffers: &[IoSlice<'_>],
+        ) -> Poll<Result<usize>> {
+            Pin::new(&mut self.io).poll_write_vectored(context, buffers)
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            self.io.is_write_vectored()
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Result<()>> {
+            Pin::new(&mut self.io).poll_flush(context)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Result<()>> {
+            let this = self.get_mut();
+            if this.linger.is_none() {
+                ready!(Pin::new(&mut this.io).poll_shutdown(context))?;
+                if this.progress.state.load(Ordering::Acquire) != UNREAD {
+                    return Poll::Ready(Ok(()));
+                }
+            }
+            let linger = this.linger.get_or_insert_with(|| Box::new(Linger::begin()));
+            linger.poll(&mut this.io, context).map(Ok)
+        }
+    }
+
+    /// A close waiting for its client's.
+    struct Linger {
+        deadline: Pin<Box<Sleep>>,
+        /// How many more octets it reads.
+        left: usize,
+        discarded: Vec<u8>,
+    }
+
+    impl Linger {
+        fn begin() -> Self {
+            Self {
+                deadline: Box::pin(tokio::time::sleep(LINGER)),
+                left: DISCARDED,
+                discarded: vec![0; CHUNK],
+            }
+        }
+
+        /// Ready once the client closed, a read failed, or the deadline
+        /// passed.
+        fn poll<I>(&mut self, io: &mut I, context: &mut Context<'_>) -> Poll<()>
+        where
+            I: AsyncRead + Unpin,
+        {
+            if self.deadline.as_mut().poll(context).is_ready() {
+                return Poll::Ready(());
+            }
+            while self.left > 0 {
+                let room = self.left.min(CHUNK);
+                let mut buf = ReadBuf::new(&mut self.discarded[..room]);
+                match ready!(Pin::new(&mut *io).poll_read(context, &mut buf)) {
+                    Ok(()) if !buf.filled().is_empty() => self.left -= buf.filled().len(),
+                    _ => return Poll::Ready(()),
+                }
+            }
+            Poll::Pending
+        }
+    }
+}
+
 /// Waits for the client to send one byte, or for the drain to begin or
 /// `deadline` to pass first. The deregistration delay is no drain: a
 /// connection accepted through it is served.
@@ -813,11 +1118,11 @@ impl<I: AsyncRead + Unpin> AsyncRead for FirstByte<I> {
         context: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        if let Some(first) = self.first.take() {
-            if buf.remaining() == 0 {
-                self.first = Some(first);
-            } else {
+        // Loaded before stored: every read but one finds nothing held back.
+        if let Some(first) = self.first {
+            if buf.remaining() > 0 {
                 buf.put_slice(&[first]);
+                self.first = None;
             }
             return std::task::Poll::Ready(Ok(()));
         }

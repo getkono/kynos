@@ -8804,7 +8804,10 @@ mod lingering {
     use crate::{
         http::{self, body::Body},
         router::service::Service,
-        server::Server,
+        server::{
+            Server,
+            connection::linger::{DISCARDED, LINGER},
+        },
     };
 
     /// Past what the sockets of either end buffer by default, so a client
@@ -8904,5 +8907,297 @@ mod lingering {
             .shutdown()
             .await
             .expect("an idle server drains cleanly");
+    }
+
+    /// `service` serving one end of a duplex, and the client's end of it.
+    fn serving(
+        service: Service<()>,
+    ) -> (
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+    ) {
+        let (client, io) = tokio::io::duplex(64 * 1024);
+        let connection = Server::new(service)
+            .serve_io(io, documentation_peer())
+            .expect("the default configuration is accepted");
+        (client, tokio::spawn(connection))
+    }
+
+    /// A client that neither sends the body nor closes is let go at the
+    /// bound: its response ended at once, and the permit it holds at two
+    /// seconds.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_client_is_lingered_for_until_the_bound() {
+        let started = tokio::time::Instant::now();
+        let (mut client, connection) = serving(refusing());
+        client
+            .write_all(head(BODY).as_bytes())
+            .await
+            .expect("the head is written");
+        let mut response = String::new();
+        client
+            .read_to_string(&mut response)
+            .await
+            .expect("the response is read");
+        assert!(response.starts_with("HTTP/1.1 413 "), "{response}");
+        assert!(started.elapsed().is_zero(), "{:?}", started.elapsed());
+
+        connection
+            .await
+            .expect("the connection task joins")
+            .expect("the connection ends cleanly");
+        let held = started.elapsed();
+        assert!(
+            (LINGER..LINGER + LINGER / 100).contains(&held),
+            "held for {held:?}"
+        );
+    }
+
+    /// A client that never stops writing has no more than the octet bound
+    /// read, and is held off rather than reset until the time bound.
+    #[tokio::test(start_paused = true)]
+    async fn an_endless_body_is_read_to_the_bound_and_then_held_off() {
+        let started = tokio::time::Instant::now();
+        let (mut client, _connection) = serving(refusing());
+        client
+            .write_all(b"POST / HTTP/1.1\r\nhost: example\r\ntransfer-encoding: chunked\r\n\r\n")
+            .await
+            .expect("the head is written");
+        let chunk = [&b"1000\r\n"[..], &[b' '; 0x1000], b"\r\n"].concat();
+        let mut written = 0;
+        while let Ok(wrote @ 1..) = client.write(&chunk).await {
+            written += wrote;
+        }
+
+        assert!(
+            (LINGER..LINGER + LINGER / 100).contains(&started.elapsed()),
+            "reset after {:?}",
+            started.elapsed()
+        );
+        // What the duplex still holds, and what hyper read before it refused.
+        let slack = 64 * 1024 + 417_792;
+        assert!(
+            (DISCARDED..=DISCARDED + slack).contains(&written),
+            "{written} octets were taken"
+        );
+    }
+
+    /// A connection that read its request whole closes at once, whichever way
+    /// the body was framed and though its client stays open.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_whose_body_was_read_does_not_linger() {
+        for body in [
+            "\r\n",
+            "content-length: 2\r\n\r\nok",
+            "transfer-encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+        ] {
+            let document = kynos_openapi::Document::new(
+                kynos_openapi::SpecVersion::V3_1,
+                kynos_openapi::Info::new("Test", "1"),
+            );
+            let reading = Service::new(document, |request: http::Request| async move {
+                use http_body_util::BodyExt as _;
+
+                let body = request.into_body().collect().await;
+                http::Response::new(Body::from_bytes(body.expect("the body is read").to_bytes()))
+            });
+            let started = tokio::time::Instant::now();
+            let (mut client, connection) = serving(reading);
+            client
+                .write_all(
+                    format!("POST / HTTP/1.1\r\nhost: example\r\nconnection: close\r\n{body}")
+                        .as_bytes(),
+                )
+                .await
+                .expect("the request is written");
+
+            connection
+                .await
+                .expect("the connection task joins")
+                .expect("the connection ends cleanly");
+            assert!(started.elapsed().is_zero(), "{body:?} lingered");
+            drop(client);
+        }
+    }
+
+    /// The mark is the last request's: a later request with no body clears
+    /// the one a body hyper drained itself left.
+    #[tokio::test(start_paused = true)]
+    async fn a_later_request_clears_the_mark_of_a_drained_body() {
+        let started = tokio::time::Instant::now();
+        let (mut client, connection) = serving(refusing());
+        client
+            .write_all(
+                b"POST / HTTP/1.1\r\nhost: example\r\ncontent-length: 2\r\n\r\nok\
+                  GET / HTTP/1.1\r\nhost: example\r\nconnection: close\r\n\r\n",
+            )
+            .await
+            .expect("both requests are written");
+        let mut responses = String::new();
+        client
+            .read_to_string(&mut responses)
+            .await
+            .expect("the responses are read");
+        assert_eq!(responses.matches("HTTP/1.1 413 ").count(), 2, "{responses}");
+
+        connection
+            .await
+            .expect("the connection task joins")
+            .expect("the connection ends cleanly");
+        assert!(started.elapsed().is_zero(), "{:?}", started.elapsed());
+    }
+
+    /// An upgraded stream's shutdown leaves what its peer sends to whoever
+    /// took the stream, though the request that upgraded it left body unread,
+    /// whether that body is dropped before the answer or after it.
+    #[tokio::test(start_paused = true)]
+    async fn an_upgraded_stream_is_not_discarded() {
+        for kept in [false, true] {
+            let document = kynos_openapi::Document::new(
+                kynos_openapi::SpecVersion::V3_1,
+                kynos_openapi::Info::new("Test", "1"),
+            );
+            let (ended, received) = tokio::sync::oneshot::channel();
+            let ended = std::sync::Mutex::new(Some(ended));
+            let upgrading = Service::new(document, move |mut request: http::Request| {
+                let ended = ended.lock().expect("one request").take().expect("one");
+                async move {
+                    let upgrade = hyper::upgrade::on(&mut request);
+                    let body = kept.then(|| request.into_body());
+                    tokio::spawn(async move {
+                        let upgraded = upgrade.await.expect("the connection upgrades");
+                        drop(body);
+                        let mut io = hyper_util::rt::TokioIo::new(upgraded);
+                        io.shutdown().await.expect("the write side closes");
+                        let mut late = Vec::new();
+                        io.read_to_end(&mut late).await.expect("the rest is read");
+                        let _ = ended.send(late);
+                    });
+                    let mut response = http::Response::new(Body::empty());
+                    *response.status_mut() = http::StatusCode::SWITCHING_PROTOCOLS;
+                    response.headers_mut().insert(
+                        http::header::CONNECTION,
+                        http::HeaderValue::from_static("upgrade"),
+                    );
+                    response
+                        .headers_mut()
+                        .insert(http::header::UPGRADE, http::HeaderValue::from_static("x"));
+                    response
+                }
+            });
+            let (mut client, _connection) = serving(upgrading);
+            client
+                .write_all(
+                    b"POST / HTTP/1.1\r\nhost: example\r\nconnection: upgrade\r\nupgrade: x\r\n\
+                      content-length: 2\r\n\r\n",
+                )
+                .await
+                .expect("the head is written");
+            if kept {
+                // hyper hands over no stream while it still owes a body that
+                // a handler holds, so a held one is buffered whole.
+                client.write_all(b"ok").await.expect("the body is written");
+            }
+            let mut response = String::new();
+            client
+                .read_to_string(&mut response)
+                .await
+                .expect("the response is read to the shutdown");
+            assert!(response.starts_with("HTTP/1.1 101 "), "{response}");
+            client.write_all(b"late").await.expect("the stream is open");
+            drop(client);
+
+            let late = received.await.expect("the upgraded stream is read");
+            assert_eq!(late, b"late", "the body was kept: {kept}");
+        }
+    }
+
+    /// A forced stop does not wait for a lingering connection, and a drain
+    /// that its client ends in time does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_ends_a_lingering_connection_as_it_ends_any_other() {
+        use crate::server::lifecycle::Stopped;
+
+        for (timeout, stopped) in [
+            (std::time::Duration::ZERO, Stopped::TimedOut),
+            (std::time::Duration::from_secs(60), Stopped::Drained),
+        ] {
+            let running = Server::new(refusing())
+                .bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .shutdown_timeout(timeout)
+                .prepare()
+                .await
+                .expect("loopback listener binds")
+                .spawn();
+            let mut client = tokio::net::TcpStream::connect(running.local_addrs()[0])
+                .await
+                .expect("the server accepts");
+            client
+                .write_all(head(BODY).as_bytes())
+                .await
+                .expect("the head is written");
+            // To the half-close: from here the connection only lingers.
+            let mut response = String::new();
+            client
+                .read_to_string(&mut response)
+                .await
+                .expect("the response is read");
+
+            let stopping = std::time::Instant::now();
+            let stop = running.shutdown();
+            let outcome = if timeout.is_zero() {
+                stop.await
+            } else {
+                drop(client);
+                stop.await
+            };
+            assert_eq!(outcome.expect("the stop was asked for"), stopped);
+            assert!(stopping.elapsed() < LINGER, "{:?}", stopping.elapsed());
+        }
+    }
+
+    /// Over TLS the discarding is of records rather than segments, and the
+    /// refusal is read behind a body written whole.
+    #[cfg(feature = "tls")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_body_over_tls_is_written_whole_and_its_refusal_read() {
+        use tokio_rustls::rustls::pki_types::ServerName;
+
+        // Both drivers: pinned by ALPN, and sniffed without it.
+        for protocols in [&[&b"http/1.1"[..]][..], &[]] {
+            let (address, authority, shutdown, server) = super::tls_server(refusing()).await;
+            let stream = tokio::net::TcpStream::connect(address)
+                .await
+                .expect("the server accepts");
+            let mut client = super::alpn_connector(authority.as_bytes(), protocols)
+                .connect(
+                    ServerName::try_from("localhost").expect("valid DNS name"),
+                    stream,
+                )
+                .await
+                .expect("the handshake succeeds");
+            client
+                .write_all(head(BODY).as_bytes())
+                .await
+                .expect("the head is written");
+            client
+                .write_all(&vec![b' '; BODY])
+                .await
+                .expect("the body is written whole");
+            client.flush().await.expect("the body is flushed");
+            let mut response = String::new();
+            client
+                .read_to_string(&mut response)
+                .await
+                .expect("the response is read to its close_notify");
+            assert!(response.starts_with("HTTP/1.1 413 "), "{response}");
+
+            drop(client);
+            let _ = shutdown.send(());
+            server
+                .await
+                .expect("the server task joins")
+                .expect("the server exits cleanly");
+        }
     }
 }
