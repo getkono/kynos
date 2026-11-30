@@ -1,12 +1,16 @@
 use std::convert::Infallible;
 
 use super::{
-    Both, Cons, Declared, Flatten, InterceptorList, header_names_disjoint, statuses_disjoint,
+    Both, Cons, Declared, Flatten, InterceptorList, When, header_names_disjoint, statuses_disjoint,
+    unscoped,
 };
 use crate::{
     http::Request,
     middleware::{Continued, Interceptor, Next, catch_panic::Propagate},
-    router::{error::Overlap, group::Group},
+    router::{
+        error::Overlap,
+        group::{Group, SafeMethods},
+    },
 };
 
 /// An interceptor that collides with nothing, one distinct type per `N`.
@@ -126,6 +130,22 @@ fn the_checks_are_usable_in_const_context() {
         assert!(statuses_disjoint(&[413], &[504]));
         assert!(!header_names_disjoint(&["x-a"], &["X-A"]));
     }
+}
+
+/// What every mount site of an interceptor value forces while the program is
+/// compiled: the value covers every method it is mounted over.
+#[test]
+fn an_interceptor_covering_every_method_is_mounted_as_a_value() {
+    const { unscoped::<(), Noop<0>>() }
+}
+
+/// Run here rather than at compile time, where it would fail the build: one
+/// that claims fewer methods is refused, or the collision check would compare
+/// it with less than it runs beside.
+#[test]
+#[should_panic(expected = "an interceptor covers every operation it is mounted over")]
+fn an_interceptor_claiming_fewer_methods_is_refused_as_a_value() {
+    unscoped::<(), When<SafeMethods, Noop<0>>>();
 }
 
 /// An empty stack folds away rather than accumulating.
