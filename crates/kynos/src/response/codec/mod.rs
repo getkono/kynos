@@ -92,6 +92,10 @@ const STACK_OCTETS: usize = 1024;
 ///
 /// No hint carried between responses: the first response costs what the
 /// thousandth does, which is the property the counting harness holds.
+///
+/// `repr(C)` keeps `stack` first, so its address is the writer's own; rustc's
+/// order puts `spilled` there, and a write then computes `stack`'s.
+#[repr(C)]
 struct BodyWriter {
     stack: [u8; STACK_OCTETS],
     /// Octets on the stack; `STACK_OCTETS` once spilled, so the stack's
@@ -142,6 +146,8 @@ impl BodyWriter {
 // is tested first and in the form `Vec` tests it, so a spilled body's piece
 // costs the one comparison `Vec<u8>`'s own writer makes rather than a second
 // one ahead of it; an unspilled body's heap has no room, so it falls through.
+// What it falls through to is marked unlikely, though a small body always takes
+// it, so it is laid out after the heap's path and stays inline.
 impl std::io::Write for BodyWriter {
     #[inline]
     fn write(&mut self, octets: &[u8]) -> std::io::Result<usize> {
@@ -153,11 +159,14 @@ impl std::io::Write for BodyWriter {
     fn write_all(&mut self, octets: &[u8]) -> std::io::Result<()> {
         if self.spilled.capacity() - self.spilled.len() >= octets.len() {
             self.spilled.extend_from_slice(octets);
-        } else if let Some(free) = self.stack.get_mut(self.len..self.len + octets.len()) {
-            free.copy_from_slice(octets);
-            self.len += octets.len();
         } else {
-            self.grow(octets);
+            unlikely();
+            if let Some(free) = self.stack.get_mut(self.len..self.len + octets.len()) {
+                free.copy_from_slice(octets);
+                self.len += octets.len();
+            } else {
+                self.grow(octets);
+            }
         }
         Ok(())
     }
@@ -167,3 +176,8 @@ impl std::io::Write for BodyWriter {
         Ok(())
     }
 }
+
+/// Marks the branch that calls it as the one laid out last.
+#[cold]
+#[inline]
+fn unlikely() {}

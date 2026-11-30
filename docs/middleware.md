@@ -284,8 +284,10 @@ cache revalidation anyway, since `If-None-Match` takes the weak comparison.
 Why the encoder does not simply re-tag per coding — `"rev-42-gzip"` beside
 `"rev-42"` — which would be sound and would keep strong validators: the only
 sanctioned way to write a response header is the `Adds` group, and declaring
-`etag` there would make `Compression` and `Cache::deriving_etags` a compile
-error on a stack that is otherwise correct. A ranged, content-coded
+`etag` there would make `Compression` beside `Cache::deriving_etags` a refused
+pair, by the compiler or by the build as
+[the rule above](#why-the-declaration-is-the-signature) divides them, on a stack
+that is otherwise correct. A ranged, content-coded
 representation ([#30](https://github.com/getkono/kynos/issues/30)) was resolved
 where the range and the coding are both known instead: an asset set stores each
 coding and mints a strong validator per stored coding, rather than one being
