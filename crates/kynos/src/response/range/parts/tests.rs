@@ -293,6 +293,19 @@ fn an_ignored_field_is_still_the_whole_representation() {
     assert_eq!(field(&response, &header::CONTENT_RANGE), None);
 }
 
+/// Section 15.5.17: a field read and understood, none of whose ranges is
+/// satisfiable, is a 416 stating the complete length, rather than a multipart
+/// body of no parts.
+#[test]
+fn a_field_with_no_satisfiable_range_is_refused() {
+    assert_eq!(
+        served("bytes=10-, 50-60").map(|served| served.selected().clone()),
+        Err(crate::error::rejection::RangeRejection::NotSatisfiable {
+            complete_length: 10
+        })
+    );
+}
+
 /// Several parts are a `multipart/byteranges` 206 with no `Content-Range`
 /// of its own.
 ///
@@ -301,10 +314,10 @@ fn an_ignored_field_is_still_the_whole_representation() {
 /// will be sent in each part instead).*
 #[test]
 fn a_multipart_body_names_no_part_in_its_own_header_section() {
-    let response = served("bytes=0-1, 8-9")
-        .expect("a satisfiable field")
-        .into_response();
+    let served = served("bytes=0-1, 8-9").expect("a satisfiable field");
+    assert_eq!(served.selected().status(), StatusCode::PARTIAL_CONTENT);
 
+    let response = served.into_response();
     assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(field(&response, &header::CONTENT_RANGE), None);
     assert_eq!(
