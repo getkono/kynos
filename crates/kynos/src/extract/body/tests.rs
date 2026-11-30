@@ -1292,15 +1292,20 @@ mod a_part_is_admitted_before_it_is_read {
 
     /// A part's last chunk crosses its bound by one octet, so no later chunk
     /// can be refused in its place, whether the part has two chunks or three.
+    /// The closing delimiter shares that chunk's frame, since one of its own
+    /// is another chunk, and `multer` polls more than once for a part's head,
+    /// so empty frames keep the first chunk out of what it reads there.
     #[tokio::test]
     async fn a_bound_is_refused_at_the_chunk_that_crosses_it() {
-        for chunks in [&["abcd", "e"][..], &["ab", "cd", "e"]] {
+        const LAST: &str = "e\r\n--x--\r\n";
+
+        for chunks in [&["abcd", LAST][..], &["ab", "cd", LAST]] {
             let empty = part("small", "");
             let head = empty.strip_suffix("\r\n").expect("the part's end");
             let body = Body::from_stream(Chunks {
                 chunks: std::iter::once(head)
+                    .chain([""; 8])
                     .chain(chunks.iter().copied())
-                    .chain(["\r\n--x--\r\n"])
                     .map(|frame| bytes::Bytes::copy_from_slice(frame.as_bytes()))
                     .collect(),
                 ready: false,
