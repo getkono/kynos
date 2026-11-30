@@ -4,10 +4,14 @@ use crate::{
         problem::{names_retry_after, union, union_len},
         uri::{
             decode_path_value, decode_query_component, encode_ext_value, encode_query_component,
-            endpoint_uri_with_path, query_pairs,
+            endpoint_uri, endpoint_uri_with_path, endpoint_uri_with_query, query_pairs,
         },
     },
-    extract::params::path::{EncodePath, Named, PathInput, PathParams},
+    extract::params::{
+        path::{EncodePath, Named, PathInput, PathParams},
+        query::{EncodeQuery, QueryParams},
+    },
+    schema::registry::Registry,
 };
 
 /// A status repeated within one part, as a hand-written `ShortCircuit` may
@@ -75,6 +79,40 @@ fn one_path_value_refuses_a_template_of_two_variables() {
     let _ = endpoint_uri_with_path("/a/{x}/{y}", &["x", "y"], &7_u32);
 }
 
+/// A value that is a whole dot segment is refused, naming what it renders.
+#[test]
+#[should_panic(expected = "which renders `{name}` as `.`, so no URI")]
+fn a_lone_dot_is_refused_by_what_it_renders() {
+    let _ = endpoint_uri_with_path("/files/{name}", &["name"], &".".to_owned());
+}
+
+/// A query group written by hand, holding what it encodes to.
+struct Search(&'static str);
+
+impl QueryParams for Search {
+    fn parameters(_: &mut Registry) -> Vec<kynos_openapi::Parameter> {
+        Vec::new()
+    }
+}
+
+impl EncodeQuery for Search {
+    fn encode(&self) -> String {
+        self.0.to_owned()
+    }
+}
+
+/// An endpoint with no path parameter addresses its template as written, with
+/// the query after a `?` where there is one.
+#[test]
+fn an_endpoint_without_path_parameters_addresses_its_template() {
+    assert_eq!(endpoint_uri("/reports/all"), "/reports/all");
+    assert_eq!(
+        endpoint_uri_with_query("/reports", &Search("q=a%20b&page=2")),
+        "/reports?q=a%20b&page=2"
+    );
+    assert_eq!(endpoint_uri_with_query("/reports", &Search("")), "/reports");
+}
+
 const PATH: &str = "/tenants/{tenant}/members/{id}";
 const VARIABLES: &[&str] = &["tenant", "id"];
 
@@ -90,8 +128,12 @@ fn path_parameter_names_compare_in_const_context() {
         path_parameter_mismatch("G", PATH, &["tenant", "id"], VARIABLES).is_none();
     const DIFFERS: bool =
         path_parameter_mismatch("G", PATH, &["id", "tenant"], VARIABLES).is_some();
+    // As long as the variable it is not, so only its text tells them apart.
+    const DIFFERS_IN_TEXT: bool =
+        path_parameter_mismatch("G", PATH, &["tenant", "ix"], VARIABLES).is_some();
     assert!(std::hint::black_box(MATCHES));
     assert!(std::hint::black_box(DIFFERS));
+    assert!(std::hint::black_box(DIFFERS_IN_TEXT));
 }
 
 #[test]
@@ -493,6 +535,8 @@ fn the_in_place_utf8_check_names_the_escape_that_began_the_sequence() {
         ("k=%C3%A9%E2%82", 8),
         ("k=%E2%82a", 2),
         ("k=%C3%26", 2),
+        // Refused at the first escape, however many follow it.
+        ("k=%FF%FF%FF%FF%FF", 2),
     ];
 
     for (text, offset) in cases {
@@ -558,6 +602,44 @@ async fn a_reply_body_that_cannot_be_serialized_answers_500() {
             "detail": "the response body could not be serialized",
         })
     );
+}
+
+/// A held response passes on the other failures it describes and nothing else:
+/// not another success, and not its entry at the declared status, which is the
+/// variant's own even where that is a failure.
+#[test]
+fn a_held_response_passes_on_only_its_other_failures() {
+    use kynos_openapi::model::response::{Response, Responses};
+
+    struct Held;
+
+    impl crate::response::Responses for Held {
+        fn responses(_: &mut Registry) -> Responses {
+            [200, 202, 302, 404, 409, 503]
+                .into_iter()
+                .fold(Responses::new(), |responses, status| {
+                    responses.with(status, Response::new(status.to_string()))
+                })
+        }
+    }
+
+    for (status, passed) in [(202, &["404", "409", "503"][..]), (409, &["404", "503"])] {
+        let (mut responses, mut failures) = (Responses::new(), Responses::new());
+        crate::__private::reply::describe::<Held>(
+            &mut Registry::new(),
+            &mut responses,
+            &mut failures,
+            status,
+            None,
+            "fallback",
+        );
+
+        assert_eq!(
+            responses.responses.keys().collect::<Vec<_>>(),
+            [&status.to_string()]
+        );
+        assert_eq!(failures.responses.keys().collect::<Vec<_>>(), passed);
+    }
 }
 
 /// Two problem entries on one status, the failure also declaring a header the
