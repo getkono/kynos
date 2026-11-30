@@ -8892,6 +8892,55 @@ async fn a_connection_whose_server_is_gone_ends() {
     assert!(started.elapsed().is_zero(), "{:?}", started.elapsed());
 }
 
+/// A kept-alive connection is held to the header-read timeout from the end of
+/// the exchange before: idle, or stalled inside its second head, whose octets
+/// buy it no more time.
+#[cfg(feature = "http1")]
+#[tokio::test(start_paused = true)]
+async fn a_kept_alive_connection_without_a_second_head_is_closed_at_the_header_read_timeout() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(7);
+    /// The wait before the first request, which sets the first-head deadline
+    /// apart from this one, and the wait before the stalled head.
+    const PAUSE: std::time::Duration = std::time::Duration::from_secs(3);
+
+    for second in ["", "GET / HTTP/1.1\r\nhost: exa"] {
+        let (_stop, lifecycle) = tokio::sync::watch::channel(super::Lifecycle::Running);
+        let (mut client, io) = tokio::io::duplex(64 * 1024);
+        let http1 = super::Http1Config::default().header_read_timeout(Some(TIMEOUT));
+        let connection = accepted(io, test_service(), http1, lifecycle);
+        tokio::time::sleep(PAUSE).await;
+        client
+            .write_all(b"GET / HTTP/1.1\r\nhost: example\r\n\r\n")
+            .await
+            .expect("the first request is written");
+        let mut answer = Vec::new();
+        while !answer.ends_with(b"\r\n\r\nok") {
+            answer.push(client.read_u8().await.expect("the response is read"));
+        }
+
+        let idle = tokio::time::Instant::now();
+        tokio::time::sleep(PAUSE).await;
+        client
+            .write_all(second.as_bytes())
+            .await
+            .expect("the second head is begun");
+        let mut rest = Vec::new();
+        // On the paused clock, so a connection held for good fails at once.
+        tokio::time::timeout(TIMEOUT * 100, client.read_to_end(&mut rest))
+            .await
+            .unwrap_or_else(|_| panic!("{second:?}: still held after {:?}", idle.elapsed()))
+            .expect("the close is read");
+        let held = idle.elapsed();
+        assert!(
+            (TIMEOUT..TIMEOUT + TIMEOUT / 100).contains(&held),
+            "{second:?}: closed after {held:?}"
+        );
+        connection.await.expect("the connection task joins");
+    }
+}
+
 /// A refusal that leaves request body unread still reaches its client: the
 /// connection is half-closed and the body discarded for a bounded while,
 /// rather than closed on octets whose reset erases the response (RFC 9112
