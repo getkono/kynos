@@ -19,7 +19,7 @@ use std::{
 
 use hyper::service::service_fn;
 use hyper_util::{
-    rt::{TokioExecutor, TokioIo, TokioTimer},
+    rt::{TokioExecutor, TokioIo},
     server::conn::auto,
 };
 use tokio::{
@@ -531,7 +531,7 @@ fn builder(config: &TransportConfig, progress: &Arc<Progress>) -> auto::Builder<
             .max_send_buf_size(config.http2.max_send_buffer_size)
             .max_pending_accept_reset_streams(config.http2.max_pending_accept_reset_streams)
             .max_local_error_reset_streams(config.http2.max_local_error_reset_streams)
-            .timer(TokioTimer::new());
+            .timer(hyper_util::rt::TokioTimer::new());
         match config.http2.flow_control {
             Http2FlowControl::Fixed {
                 initial_stream_window_size,
