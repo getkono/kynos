@@ -687,6 +687,22 @@ A flake is an isolation bug. Retrying one hides the bug and keeps the suite
 green, which is why `retries = 0` is in the config rather than left to a flag
 someone might pass.
 
+The commit-gate suites run hk, so loading its configuration is held to the same
+rule. [`hk.pkl`](../hk.pkl) amends the copy of hk's schema under
+[`.config/hk`](../.config/hk) rather than the release's `package://` URL. hk
+1.53.0 evaluates that URL with its built-in evaluator (`pklr` 1.2.0), which
+downloads the package into memory, checks only the HTTP status, and unzips it:
+a 200 carrying less than a whole zip ends hk with `zip error: invalid Zip
+archive: Could not find EOCD`. It keeps no zip on disk, so there is no cached
+one to race on or to find corrupt. hk does cache the evaluated result, but keys
+a configuration amending a URL by its path as well as its content, so a fresh
+clone, a CI runner and every fixture each made the request.
+[`commit_gates_test.py`](../scripts/commit_gates_test.py) installs the hooks
+against a server giving that answer and asserts it was never asked. `mise run
+references:verify` holds the copy to its digests, to the hk version `mise.toml`
+pins, and to being what `hk.pkl` amends, since hk ignores an `amends` naming no
+file.
+
 ## Mutation testing
 
 Coverage says a line ran. A mutant says whether anything would notice it being

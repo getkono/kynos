@@ -323,6 +323,12 @@ if [ -z "$pinned" ] || [ "$pinned" != "$vendored" ] || [ ! -f "hk@$pinned" ]; th
   echo "mise.toml pins hk '$pinned' but .config/hk vendors the configuration of hk '$vendored'; move both together" >&2
   exit 1
 fi
+
+# hk ignores an `amends` naming no file rather than failing on it.
+if ! grep -qxF 'amends ".config/hk/Config.pkl"' ../../hk.pkl || [ ! -f Config.pkl ]; then
+  echo "hk.pkl does not amend the vendored .config/hk/Config.pkl" >&2
+  exit 1
+fi
 '''
 
 [tasks."containment:check"]

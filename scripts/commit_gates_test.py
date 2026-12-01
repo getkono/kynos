@@ -273,11 +273,11 @@ class AfterAPushEvent(RangeTestCase):
 class ThePrePushHook(RangeTestCase):
     """A real `git push`, refused or published by the hook `hooks:install` writes.
 
-    The fixture carries this repository's `hk.pkl` verbatim and the
-    `commits:gates` and `hooks:install` tasks as `mise.toml` declares them, and
-    installs its hooks by running the latter, so a hook left uninstalled,
-    pointed at another task, or reading `HEAD` rather than the refs git names
-    turns a case below the wrong colour.
+    The fixture carries this repository's `hk.pkl` verbatim, the configuration
+    under `.config/hk` it amends, and the `commits:gates` and `hooks:install`
+    tasks as `mise.toml` declares them, and installs its hooks by running the
+    latter, so a hook left uninstalled, pointed at another task, or reading
+    `HEAD` rather than the refs git names turns a case below the wrong colour.
     """
 
     def populate(self):
@@ -292,9 +292,13 @@ class ThePrePushHook(RangeTestCase):
             )
         self.write("mise.toml", "".join(stanzas))
         shutil.copy(ROOT / "hk.pkl", self.repository / "hk.pkl")
+        shutil.copytree(ROOT / ".config/hk", self.repository / ".config/hk")
         self.write("scripts/commit_gates.py", (ROOT / "scripts/commit_gates.py").read_text())
         # Discovery stops here, so no `mise.toml` above the fixture merges in.
         self.env["MISE_CEILING_PATHS"] = str(self.directory)
+        # hk keys a configuration with no remote part by content alone, so the
+        # developer's cache would answer for the fixture's.
+        self.env["HK_CACHE_DIR"] = str(self.directory / "hk-cache")
         self.assertPassed(self.install())
 
     def install(self, **extra):
@@ -399,7 +403,8 @@ class ThePrePushHook(RangeTestCase):
     def test_install_loads_the_hook_configuration_without_a_request(self):
         # Whatever the configuration names by URL is answered with 200 and a
         # body that is no zip, which hk dies on. An empty cache, because hk
-        # evaluates nothing it already holds.
+        # evaluates nothing it already holds and `populate`'s install filled
+        # the fixture's.
         requested = []
 
         class Truncating(http.server.BaseHTTPRequestHandler):
@@ -417,11 +422,20 @@ class ThePrePushHook(RangeTestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
         run = self.install(
-            HK_CACHE_DIR=str(self.directory / "hk-cache"),
+            HK_CACHE_DIR=str(self.directory / "hk-cache-empty"),
             HK_PKL_HTTP_REWRITE=f"https://=http://127.0.0.1:{server.server_port}/",
         )
         self.assertEqual(requested, [], f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}")
         self.assertPassed(run)
+
+    def test_install_loads_the_vendored_configuration(self):
+        # hk ignores an `amends` naming no file, and would run on without the
+        # schema's defaults; the case above is green through that too.
+        config = self.repository / ".config/hk/Config.pkl"
+        config.write_text(config.read_text() + "\nnot pkl {\n")
+        run = self.install()
+        self.assertNotEqual(run.returncode, 0, run.stdout)
+        self.assertIn("Failed to load configuration", run.stderr)
 
     def test_install_refuses_to_replace_a_hook_it_did_not_write(self):
         hook = self.repository / ".git" / "hooks" / "pre-push"

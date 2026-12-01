@@ -1,4 +1,7 @@
-amends "package://github.com/jdx/hk/releases/download/v1.53.0/hk@1.53.0#/Config.pkl"
+// Vendored, so loading this file makes no request (docs/testing.md,
+// Hermeticity). The copy moves with `mise.toml`'s hk pin, and
+// `references:verify` holds the two together.
+amends ".config/hk/Config.pkl"
 
 default_branch = "master"
 
