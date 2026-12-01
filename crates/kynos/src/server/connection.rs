@@ -860,7 +860,7 @@ pub(in crate::server) mod linger {
     pub(in crate::server) const DISCARDED: usize = 8 * 1024 * 1024;
 
     /// How many octets one read discards at most.
-    const CHUNK: usize = 16 * 1024;
+    const CHUNK: usize = 16_384;
 
     /// Which exchange an HTTP/1 connection is in, and whether that one's body
     /// was dropped unread: the number doubled, and one more once it was.
@@ -930,10 +930,6 @@ pub(in crate::server) mod linger {
             } else {
                 Box::pin(Never)
             }
-        }
-
-        fn reset(&self, sleep: &mut Pin<Box<dyn hyper::rt::Sleep>>, deadline: Instant) {
-            *sleep = self.sleep_until(deadline);
         }
 
         fn now(&self) -> Instant {
