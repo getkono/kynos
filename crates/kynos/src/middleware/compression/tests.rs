@@ -876,7 +876,7 @@ mod pacing {
     use bytes::Bytes;
 
     use crate::middleware::{
-        compression::codec::{Coding, Levels, YIELD_ABOVE, drain, encode},
+        compression::codec::{Coding, DrainError, Levels, YIELD_ABOVE, drain, encode},
         decompression::Decompression,
     };
 
@@ -967,17 +967,15 @@ mod pacing {
         assert!(polls > 1, "a longer body ran in one poll");
     }
 
-    /// A drain yields once it has produced more than `yield_after` octets, so
-    /// an output of exactly that many ends in the poll that starts it.
+    /// A drain's cap is what it may produce: an output of exactly that many
+    /// octets is whole, and one octet past it is refused.
     #[test]
-    fn a_drain_yields_only_past_the_octets_it_was_given() {
-        for (yield_after, polls) in [(0, 2), (1_023, 2), (1_024, 1)] {
-            let source = [b'a'; 1_024];
-            let (drained, taken) = polled(drain(&source[..], None, 0, yield_after));
+    fn a_drain_produces_up_to_its_cap_and_no_more() {
+        let source = [b'a'; 1_024];
+        let capped = |cap| polled(drain(&source[..], Some(cap), 0, usize::MAX)).0;
 
-            assert_eq!(drained.expect("a read of memory"), &source[..]);
-            assert_eq!(taken, polls, "yielding after {yield_after}");
-        }
+        assert_eq!(capped(1_024).expect("an output at its cap"), &source[..]);
+        assert!(matches!(capped(1_023), Err(DrainError::PastCap)));
     }
 
     /// A decode is paced by what it produces, since what arrived can be any
