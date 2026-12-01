@@ -342,6 +342,29 @@ fn the_default_texts_name_nothing_a_client_cannot_see() {
     }
 }
 
+/// A client reading the two operations' defaults alone can tell the page it
+/// opens from the document it fetches.
+#[test]
+fn the_default_texts_say_which_operation_serves_the_page_and_which_the_document() {
+    let document = Router::<()>::new()
+        .docs(Docs::scalar())
+        .openapi()
+        .expect("a describable router");
+
+    for (path, about, at_length) in [
+        ("/docs", "API reference", "page a human opens"),
+        ("/openapi.json", "API's own description", "This document"),
+    ] {
+        let [_, summary, description] = described_at(&document, path);
+        for (text, said) in [(summary, about), (description, at_length)] {
+            assert!(
+                text.is_some_and(|text| text.contains(said)),
+                "{path}: {text:?} lacks {said:?}"
+            );
+        }
+    }
+}
+
 /// The `operationId`, `summary` and `description` of the `GET` at `path`.
 fn described_at<'d>(document: &'d kynos_openapi::Document, path: &str) -> [Option<&'d str>; 3] {
     let operation = get_at(document, path);
