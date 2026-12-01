@@ -2456,8 +2456,11 @@ impl TestClosed {
     /// an orderly close after reading the head: a TCP reset, or a write it
     /// refused because it had already hung up. A server closing at its
     /// header-read deadline has read the whole head, so it closes in order
-    /// and this is `false`; one that answers an oversized head and hangs up
-    /// with the rest of it unread makes it `true`.
+    /// and this is `false`. One that answers an oversized head and hangs up
+    /// with the rest of it unread makes it `true`, except through
+    /// [`through_server`](TestClient::through_server) where that rest fits
+    /// the 64 KiB its in-memory connection holds: nothing resets one of
+    /// those, and with every write taken the close is an orderly one.
     #[must_use]
     pub fn is_reset(&self) -> bool {
         self.reset

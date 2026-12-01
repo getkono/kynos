@@ -198,6 +198,8 @@ fn peer_credentials(stream: &tokio::net::UnixStream) -> Option<PeerCredentials> 
         target_os = "aix",
     ))
 ))]
+// Uncompiled on each kernel the suite runs on, so its mutants read as missed.
+#[cfg_attr(test, mutants::skip)]
 fn peer_credentials(_stream: &tokio::net::UnixStream) -> Option<PeerCredentials> {
     None
 }

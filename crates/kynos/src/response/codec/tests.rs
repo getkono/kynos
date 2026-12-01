@@ -96,6 +96,24 @@ fn a_spilled_body_never_writes_into_the_stack_again() {
     assert_eq!(writer.finish(), pieces.concat());
 }
 
+/// A codec may call `write` as well as `write_all`, and loop on what it
+/// returns: every octet is taken at once, on the stack and once spilled.
+#[test]
+fn the_body_writer_takes_every_octet_of_a_write() {
+    use std::io::Write as _;
+
+    let pieces: [&[u8]; 3] = [b"abc", &[b'd'; 2000], b"efg"];
+    let mut writer = super::BodyWriter::new();
+    for piece in pieces {
+        assert_eq!(
+            writer.write(piece).expect("a write into memory succeeds"),
+            piece.len()
+        );
+    }
+
+    assert_eq!(writer.finish(), pieces.concat());
+}
+
 /// An application's format, a decimal tally that refuses to encode zero,
 /// which stands in for a value the format cannot carry.
 struct Tally;
@@ -262,6 +280,47 @@ async fn declared_text_states_its_type_and_a_charset_once() {
         media_type(&response),
         format!("{}; charset=utf-8", Long::MEDIA_TYPE)
     );
+}
+
+/// A declared text type is built with its charset at compile time whenever the
+/// two fit in 128 octets, the full room included, so a response shares a
+/// static field value rather than allocating one.
+#[test]
+fn declared_text_that_fits_its_room_is_built_at_compile_time() {
+    use crate::{extract::body::text_as::TextAs, http::media::MediaType};
+
+    struct Csv;
+
+    impl MediaType for Csv {
+        const MEDIA_TYPE: &'static str = "text/csv";
+    }
+
+    /// 113 octets, which the 15 of `; charset=utf-8` bring to 128.
+    struct Full;
+
+    impl MediaType for Full {
+        const MEDIA_TYPE: &'static str = "text/vnd.example.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\
+                                          aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\
+                                          aaaaaaaaaaaaaaaa";
+    }
+
+    /// One octet longer than [`Full`].
+    struct Over;
+
+    impl MediaType for Over {
+        const MEDIA_TYPE: &'static str = "text/vnd.example.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\
+                                          aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\
+                                          aaaaaaaaaaaaaaaaa";
+    }
+
+    assert_eq!((Full::MEDIA_TYPE.len(), Over::MEDIA_TYPE.len()), (113, 114));
+
+    assert_eq!(TextAs::<Csv>::CONTENT_TYPE, Some("text/csv; charset=utf-8"));
+    assert_eq!(
+        TextAs::<Full>::CONTENT_TYPE,
+        Some(format!("{}; charset=utf-8", Full::MEDIA_TYPE).as_str())
+    );
+    assert_eq!(TextAs::<Over>::CONTENT_TYPE, None);
 }
 
 #[tokio::test]

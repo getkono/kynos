@@ -24,6 +24,19 @@ mod a_location_takes_every_spelling {
         );
     }
 
+    /// Every way back out is the reference as it was written, borrowed or
+    /// owned.
+    #[test]
+    fn the_reference_is_read_back_as_written() {
+        for location in [
+            Location::from_static("/users/42?as=a%20b"),
+            Location::try_from(String::from("/users/42?as=a%20b")).expect("a field value"),
+        ] {
+            assert_eq!(location.to_string(), "/users/42?as=a%20b");
+            assert_eq!(location.into_inner(), "/users/42?as=a%20b");
+        }
+    }
+
     #[test]
     fn a_typed_uri_reaches_a_created_response() {
         let uri: crate::http::Uri = "/users/42".parse().expect("a valid reference");
