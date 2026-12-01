@@ -293,12 +293,15 @@ class ThePrePushHook(RangeTestCase):
         self.write("scripts/commit_gates.py", (ROOT / "scripts/commit_gates.py").read_text())
         # Discovery stops here, so no `mise.toml` above the fixture merges in.
         self.env["MISE_CEILING_PATHS"] = str(self.directory)
-        subprocess.run(
+        self.assertPassed(self.install())
+
+    def install(self, **extra):
+        return subprocess.run(
             ["mise", "run", "--quiet", "hooks:install"],
             cwd=self.repository,
-            env=self.env,
+            env={**self.env, **extra},
             capture_output=True,
-            check=True,
+            text=True,
         )
 
     def push(self, *refspecs):
@@ -394,13 +397,7 @@ class ThePrePushHook(RangeTestCase):
     def test_install_refuses_to_replace_a_hook_it_did_not_write(self):
         hook = self.repository / ".git" / "hooks" / "pre-push"
         hook.write_text("#!/bin/sh\nexit 0\n")
-        run = subprocess.run(
-            ["mise", "run", "--quiet", "hooks:install"],
-            cwd=self.repository,
-            env=self.env,
-            capture_output=True,
-            text=True,
-        )
+        run = self.install()
         self.assertNotEqual(run.returncode, 0, run.stdout)
         self.assertIn("is not this repository's hook", run.stderr)
         self.assertEqual(hook.read_text(), "#!/bin/sh\nexit 0\n")
