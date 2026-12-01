@@ -11,7 +11,7 @@ fn count(tokens: &proc_macro2::TokenStream) -> usize {
 /// Every spelling chrono reaches a field by, nested or not, is one marker.
 #[test]
 fn a_chrono_type_is_marked_once_wherever_it_is_written() {
-    let marked: [Type; 8] = [
+    let marked: [Type; 14] = [
         parse_quote!(chrono::NaiveDate),
         parse_quote!(chrono04::TimeDelta),
         parse_quote!(NaiveDateTime),
@@ -20,6 +20,16 @@ fn a_chrono_type_is_marked_once_wherever_it_is_written() {
         parse_quote!(::chrono::DateTime<::chrono::FixedOffset>),
         parse_quote!(Query<Vec<&'static [NaiveDate]>>),
         parse_quote!(<Wrapper<NaiveDate> as Trait>::Output),
+        parse_quote!((NaiveDate)),
+        Type::Group(syn::TypeGroup {
+            attrs: Vec::new(),
+            group_token: syn::token::Group::default(),
+            elem: parse_quote!(NaiveDate),
+        }),
+        parse_quote!([NaiveDate; 4]),
+        parse_quote!(*const NaiveDate),
+        parse_quote!((u8, NaiveDate)),
+        parse_quote!(Stream<Item = NaiveDate>),
     ];
     for ty in &marked {
         let tokens = type_markers(ty);

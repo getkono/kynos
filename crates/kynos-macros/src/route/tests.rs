@@ -1054,11 +1054,23 @@ mod routes {
 mod operation_method {
     use quote::quote;
 
-    use crate::route::{split_method, unmountable};
+    use crate::route::{split_method, unmountable, unmountable_in};
 
     #[test]
     fn query_is_mountable_exactly_under_openapi32() {
         assert_eq!(unmountable("QUERY").is_none(), cfg!(feature = "openapi32"));
+    }
+
+    /// A build without `openapi32` refuses `QUERY` whatever the model beside
+    /// it was built with, and no method 3.1 has a field for.
+    #[test]
+    fn a_three_one_build_refuses_query_alone() {
+        let refusal = unmountable_in("QUERY", false).expect("3.1 has no field for `QUERY`");
+        assert!(
+            refusal.contains("has no Path Item field in OpenAPI 3.1"),
+            "{refusal}"
+        );
+        assert_eq!(unmountable_in("GET", false), None);
     }
 
     /// One row per `syn::Error::new` site in `mod.rs`, counted below.

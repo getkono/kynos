@@ -63,6 +63,15 @@ async fn a_unix_connection_has_no_ip_peer_for_connect_info() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn peer_credentials_report_each_id_they_were_given() {
+    let credentials = super::PeerCredentials::new(1000, 2000);
+    assert_eq!((credentials.uid(), credentials.gid()), (1000, 2000));
+    assert_eq!(credentials.pid(), None);
+    assert_eq!(credentials.with_pid(3000).pid(), Some(3000));
+}
+
 /// A pathname address survives the record, so a handler can tell which socket
 /// file a connection was accepted on.
 #[cfg(unix)]

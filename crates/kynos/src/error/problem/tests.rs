@@ -181,6 +181,29 @@ fn a_constant_names_the_type_of_its_value() {
     );
 }
 
+/// A set of values is unioned with a constant as another constant is: one value
+/// between them is that value's `const`, several are one `enum`, and the type
+/// they share is kept either way.
+#[test]
+fn a_set_of_values_is_unioned_with_a_constant() {
+    let set = |values: &[&str]| -> kynos_openapi::Schema {
+        serde_json::from_value(serde_json::json!({ "type": "string", "enum": values }))
+            .expect("a schema")
+    };
+    let first = [("code", constant(serde_json::json!("a")), true)];
+    let same = [("code", set(&["a"]), true)];
+    let others = [("code", set(&["b", "a", "c"]), true)];
+
+    assert_eq!(
+        members_of(&[&first, &same])["code"],
+        serde_json::json!({ "type": "string", "const": "a" })
+    );
+    assert_eq!(
+        members_of(&[&first, &others])["code"],
+        serde_json::json!({ "type": "string", "enum": ["a", "b", "c"] })
+    );
+}
+
 /// A `oneOf` whose branches repeat a `const` is satisfied by two of them at
 /// once, which is exactly what `oneOf` forbids. Two failures publishing one
 /// type therefore declare one branch — while the description, which is prose
@@ -489,6 +512,121 @@ fn instance_is_written_when_given_and_an_empty_title_is_not() {
     );
 }
 
+/// A serializer answering a map with the length it was told to expect, as its
+/// error, and refusing everything else.
+struct StatedLength;
+
+/// What [`StatedLength`] answers.
+#[derive(Debug, PartialEq, Eq)]
+struct Stated(Option<usize>);
+
+impl std::fmt::Display for Stated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a map of length {:?}", self.0)
+    }
+}
+
+impl std::error::Error for Stated {}
+
+impl serde::ser::Error for Stated {
+    fn custom<T: std::fmt::Display>(message: T) -> Self {
+        panic!("{message}")
+    }
+}
+
+/// The methods of a `Serializer` a problem, being a map, never calls.
+macro_rules! never_called {
+    ($($method:ident $(<$generic:ident>)? ($($argument:ty),*) -> $answer:ident;)*) => {
+        $(fn $method $(<$generic: ?Sized + serde::Serialize>)? (
+            self,
+            $(_: $argument),*
+        ) -> Result<Self::$answer, Stated> {
+            panic!("a problem is a map")
+        })*
+    };
+}
+
+impl serde::Serializer for StatedLength {
+    type Ok = std::convert::Infallible;
+    type Error = Stated;
+    type SerializeSeq = serde::ser::Impossible<Self::Ok, Stated>;
+    type SerializeTuple = serde::ser::Impossible<Self::Ok, Stated>;
+    type SerializeTupleStruct = serde::ser::Impossible<Self::Ok, Stated>;
+    type SerializeTupleVariant = serde::ser::Impossible<Self::Ok, Stated>;
+    type SerializeMap = serde::ser::Impossible<Self::Ok, Stated>;
+    type SerializeStruct = serde::ser::Impossible<Self::Ok, Stated>;
+    type SerializeStructVariant = serde::ser::Impossible<Self::Ok, Stated>;
+
+    fn serialize_map(self, length: Option<usize>) -> Result<Self::SerializeMap, Stated> {
+        Err(Stated(length))
+    }
+
+    never_called! {
+        serialize_bool(bool) -> Ok;
+        serialize_i8(i8) -> Ok;
+        serialize_i16(i16) -> Ok;
+        serialize_i32(i32) -> Ok;
+        serialize_i64(i64) -> Ok;
+        serialize_u8(u8) -> Ok;
+        serialize_u16(u16) -> Ok;
+        serialize_u32(u32) -> Ok;
+        serialize_u64(u64) -> Ok;
+        serialize_f32(f32) -> Ok;
+        serialize_f64(f64) -> Ok;
+        serialize_char(char) -> Ok;
+        serialize_str(&str) -> Ok;
+        serialize_bytes(&[u8]) -> Ok;
+        serialize_none() -> Ok;
+        serialize_some<T>(&T) -> Ok;
+        serialize_unit() -> Ok;
+        serialize_unit_struct(&'static str) -> Ok;
+        serialize_unit_variant(&'static str, u32, &'static str) -> Ok;
+        serialize_newtype_struct<T>(&'static str, &T) -> Ok;
+        serialize_newtype_variant<T>(&'static str, u32, &'static str, &T) -> Ok;
+        serialize_seq(Option<usize>) -> SerializeSeq;
+        serialize_tuple(usize) -> SerializeTuple;
+        serialize_tuple_struct(&'static str, usize) -> SerializeTupleStruct;
+        serialize_tuple_variant(&'static str, u32, &'static str, usize) -> SerializeTupleVariant;
+        serialize_struct(&'static str, usize) -> SerializeStruct;
+        serialize_struct_variant(&'static str, u32, &'static str, usize) -> SerializeStructVariant;
+    }
+}
+
+/// The length a problem states is how many members it writes, whichever of the
+/// optional ones it carries. JSON reads the same either way; a length-prefixed
+/// format an application serializes one in does not.
+#[test]
+fn a_problem_states_how_many_members_it_writes() {
+    use crate::{error::problem::Problem, http::StatusCode};
+
+    let bare = || Problem::of_type(StatusCode::CONFLICT, "https://errors.example.com/taken", "");
+    let titled = || Problem::new(StatusCode::CONFLICT);
+
+    for (problem, members) in [
+        (bare(), 2),
+        (titled(), 3),
+        (bare().with_detail("taken"), 3),
+        (bare().with_instance("/users/42"), 3),
+        (bare().with_extension("retry", false), 3),
+        // Dropped, so not counted.
+        (bare().with_extension("status", 500), 2),
+        (
+            titled()
+                .with_detail("taken")
+                .with_instance("/users/42")
+                .with_extension("retry", false)
+                .with_extension("code", "taken"),
+            7,
+        ),
+    ] {
+        let written = serde_json::to_value(&problem).expect("a problem serializes");
+        assert_eq!(written.as_object().map(serde_json::Map::len), Some(members));
+
+        let stated = serde::Serialize::serialize(&problem, StatedLength);
+        assert_eq!(stated, Err(Stated(Some(members))), "{written}");
+    }
+}
+
 /// The `oneOf` is sound only because `Problem` requires `type`.
 ///
 /// Each branch is `allOf: [$ref Problem, {properties: {type: {const: …}}}]`,
@@ -547,6 +685,40 @@ impl crate::error::members::ProblemPolicy for Oversized {
     }
 
     fn members(_: &crate::error::members::ProblemCx<'_>) {}
+}
+
+/// A refusal declares the type it names, or `about:blank` where it names none,
+/// under the sentence it gives.
+#[test]
+fn a_refusal_declares_the_type_it_names_and_its_sentence() {
+    use crate::{
+        error::problem::{ProblemType, refusal_response},
+        schema::registry::Registry,
+    };
+
+    struct Oversize;
+
+    impl ProblemType for Oversize {
+        const TYPE_URI: Option<&'static str> = Some("https://errors.example.com/oversize");
+    }
+
+    let mut registry = Registry::new();
+    let untyped = refusal_response::<()>(&mut registry, "too large");
+    let typed = refusal_response::<Oversize>(&mut registry, "too large");
+
+    for (response, uri) in [
+        (untyped, "about:blank"),
+        (typed, "https://errors.example.com/oversize"),
+    ] {
+        let response = serde_json::to_value(response).expect("a response serializes");
+        assert_eq!(response["description"], "too large");
+        assert_eq!(
+            response["content"]["application/problem+json"]["schema"]["allOf"][1]["properties"]["type"]
+                ["const"],
+            uri,
+            "{response}"
+        );
+    }
 }
 
 /// A refusal naming `about:blank` is sent under the policy's identity, as one

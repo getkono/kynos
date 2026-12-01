@@ -158,6 +158,9 @@ impl TrustedProxies {
     ///
     /// [`and_addresses`]: Self::and_addresses
     /// [`and_networks`]: Self::and_networks
+    // The derived `Default` is this body, so the `Default::default()` mutant is
+    // the same call and no test can tell them apart.
+    #[cfg_attr(test, mutants::skip)]
     #[must_use]
     pub fn none() -> Self {
         Self::default()

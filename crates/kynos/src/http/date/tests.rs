@@ -146,6 +146,7 @@ fn every_way_of_not_being_a_date_reads_as_none() {
         "Xxx, 06 Nov 1994 08:49:37 GMT", // no such day
         "Sun, 06 Xxx 1994 08:49:37 GMT", // no such month
         "Sun, 31 Feb 1994 08:49:37 GMT", // no such day of that month
+        "Sun, 00 Nov 1994 08:49:37 GMT", // no day before the first
         "Sun, 06 Nov 1994 24:00:00 GMT", // no such hour
         "Sun, 06 Nov 1994 08:60:00 GMT", // no such minute
         "Sun, 06 Nov 1994 08:49:37 GMT extra",
@@ -200,6 +201,12 @@ fn the_leap_day_is_admitted_only_where_it_exists() {
     assert!(
         parse("Thu, 29 Feb 2001 00:00:00 GMT").is_none(),
         "2001 is not"
+    );
+    // 1900 is refused for preceding the epoch, whether or not it is read as a
+    // leap year; 2100 only for not being one.
+    assert!(
+        parse("Mon, 29 Feb 2100 00:00:00 GMT").is_none(),
+        "2100 is not"
     );
 }
 

@@ -838,6 +838,143 @@ mod schema {
         ]
     }
 
+    /// A conversion in one direction leaves serde carrying the declaration in
+    /// the other, and a serde attribute on any member says a serde derive is
+    /// there as one on the type does.
+    #[test]
+    fn a_string_serde_carries_as_its_declaration_either_way_is_refused() {
+        each_case_is_refused(
+            [
+                quote::quote!(
+                    #[schema(string)]
+                    #[serde(from = "String")]
+                    struct Slug(Inner);
+                ),
+                quote::quote!(
+                    #[schema(string)]
+                    #[serde(try_from = "String")]
+                    struct Slug(Inner);
+                ),
+                quote::quote!(
+                    #[schema(string)]
+                    struct Slug {
+                        #[serde(rename = "text")]
+                        inner: Inner,
+                    }
+                ),
+                quote::quote!(
+                    #[schema(string)]
+                    enum Slug {
+                        #[serde(rename = "main")]
+                        Main,
+                    }
+                ),
+                quote::quote!(
+                    #[schema(string)]
+                    enum Slug {
+                        Named(#[serde(default)] Inner),
+                    }
+                ),
+            ]
+            .into_iter()
+            .map(|declaration| {
+                case(
+                    "a string a serde derive carries as its declaration",
+                    declaration,
+                    "a serde derive carries this type as what it declares",
+                )
+            })
+            .collect(),
+            expand_inner,
+        );
+
+        if let Err(error) = expand_inner(&syn::parse_quote!(
+            #[schema(string)]
+            #[serde(into = "String", try_from = "String")]
+            struct Slug {
+                #[serde(rename = "text")]
+                inner: Inner,
+            }
+        )) {
+            panic!("a type converting both ways was refused: {error}");
+        }
+    }
+
+    /// A numeric bound keeps the digits written, a whole number's and a
+    /// fraction's alike, as the `f64` the check reads.
+    #[test]
+    fn a_numeric_bound_is_the_number_written() {
+        let expansion = expand_inner(&syn::parse_quote!(
+            struct Reading {
+                #[schema(minimum = 1, maximum = 2.5)]
+                celsius: f64,
+            }
+        ))
+        .expect("a derivable struct")
+        .to_string();
+        for bound in ["1f64", "2.5f64"] {
+            assert!(expansion.contains(bound), "{bound}: {expansion}");
+        }
+    }
+
+    /// Only a type serde writes under its own tag says what that tag holds.
+    /// Of the rest, serde's derive refuses some itself, and this one adds no
+    /// implementation to them.
+    #[test]
+    fn only_a_type_serde_tags_itself_is_serde_tagged() {
+        let tagged = |declaration: &TokenStream2| {
+            let input = syn::parse2(declaration.clone()).expect("an item");
+            expand_inner(&input)
+                .expect("a derivable type")
+                .to_string()
+                .contains(":: kynos :: schema :: SerdeTagged for")
+        };
+
+        for declaration in [
+            quote::quote!(
+                #[serde(tag = "kind")]
+                enum Event {
+                    Created { id: u32 },
+                }
+            ),
+            quote::quote!(
+                #[serde(tag = "kind")]
+                struct Created {
+                    id: u32,
+                }
+            ),
+        ] {
+            assert!(tagged(&declaration), "{declaration}");
+        }
+        for declaration in [
+            quote::quote!(
+                #[serde(field_identifier, tag = "kind")]
+                enum Field {
+                    Id,
+                    Name,
+                }
+            ),
+            quote::quote!(
+                #[serde(tag = "kind")]
+                struct Created(u32);
+            ),
+            quote::quote!(
+                #[serde(transparent, tag = "kind")]
+                struct Created {
+                    id: u32,
+                }
+            ),
+            quote::quote!(
+                #[serde(tag = "kind", content = "data")]
+                struct Created {
+                    id: u32,
+                }
+            ),
+        ] {
+            assert!(!tagged(&declaration), "{declaration}");
+        }
+    }
+
     /// The refusal of `#[schema(string)]` on a parameter group, which the
     /// group derives raise from `schema.rs`.
     fn group_ledger() -> Vec<Case> {
@@ -5256,6 +5393,64 @@ mod attribute {
         }
     }
 
+    /// `flatten` is the `#[param]` grammar's alone too: it composes a query
+    /// group from another.
+    #[test]
+    fn flatten_is_no_header_or_cookie_key() {
+        let header: DeriveInput = syn::parse_quote!(
+            struct Traced {
+                #[header(flatten)]
+                page: Page,
+            }
+        );
+        let cookie: DeriveInput = syn::parse_quote!(
+            struct Session {
+                #[cookie(flatten)]
+                page: Page,
+            }
+        );
+        for (input, expand, grammar) in [
+            (
+                header,
+                crate::derive::headers::expand_inner as fn(&DeriveInput) -> _,
+                "`#[header(...)]`",
+            ),
+            (cookie, expand_inner, "`#[cookie(...)]`"),
+        ] {
+            let Err(error) = expand(&input) else {
+                panic!("{grammar} accepted `flatten`");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("`flatten` is not part of the {grammar} grammar")),
+                "{error}"
+            );
+        }
+    }
+
+    /// Each field's type is bounded by what one parameter carries: an optional
+    /// field's or a list's item, rather than the `Option` or the `Vec`, which
+    /// no parameter carries whole.
+    #[test]
+    fn what_each_parameter_carries_is_bounded() {
+        let expansion = crate::derive::query_params::expand_inner(&syn::parse_quote!(
+            struct Paging {
+                after: Cursor,
+                limit: Option<Limit>,
+                tags: Vec<Tag>,
+            }
+        ))
+        .expect("a derivable group")
+        .to_string();
+        for carried in ["Cursor", "Limit", "Tag"] {
+            assert!(
+                expansion.contains(&format!("carried_by_one_parameter :: < {carried} >")),
+                "{carried}: {expansion}"
+            );
+        }
+    }
+
     #[test]
     fn every_attribute_diagnostic_has_a_case() {
         every_diagnostic_has_a_case(
@@ -7139,6 +7334,144 @@ mod api_error {
         );
     }
 
+    /// Everything the derive writes for `declaration`.
+    fn expansion(declaration: proc_macro2::TokenStream) -> String {
+        let input = syn::parse2(declaration).expect("an item");
+        expand_inner(&input).expect("a derivable error").to_string()
+    }
+
+    /// The body of the `into_response` the derive writes for `declaration`.
+    fn into_response(declaration: proc_macro2::TokenStream) -> String {
+        let input = syn::parse2(declaration).expect("an item");
+        let expansion = expand_inner(&input).expect("a derivable error");
+        let file: syn::File = syn::parse2(expansion).expect("the expansion is items");
+        file.items
+            .iter()
+            .filter_map(|item| match item {
+                syn::Item::Impl(block) => Some(&block.items),
+                _ => None,
+            })
+            .flatten()
+            .find_map(|item| match item {
+                syn::ImplItem::Fn(function) if function.sig.ident == "into_response" => {
+                    let body = &function.block;
+                    Some(quote::quote!(#body).to_string())
+                }
+                _ => None,
+            })
+            .expect("the derive writes one")
+    }
+
+    /// The logging `match` has a catch-all only where something is left to
+    /// catch: an unreachable arm is a warning in the user's crate.
+    #[test]
+    fn a_log_has_a_catch_all_only_where_one_is_reachable() {
+        let every_failure_is_logged = into_response(quote::quote!(
+            enum StoreError {
+                #[problem(status = 500)]
+                Broken,
+                #[problem(status = 503)]
+                Down,
+            }
+        ));
+        let one_is_not = into_response(quote::quote!(
+            enum StoreError {
+                #[problem(status = 404)]
+                NotFound,
+                #[problem(status = 503)]
+                Down,
+            }
+        ));
+
+        assert!(
+            !every_failure_is_logged.contains("_ => { }"),
+            "{every_failure_is_logged}"
+        );
+        assert!(one_is_not.contains("_ => { }"), "{one_is_not}");
+    }
+
+    /// A failure sending no response field answers as its problem alone, and
+    /// one sending a group or a delay writes it onto the response.
+    #[test]
+    fn a_failure_sending_no_response_field_answers_as_its_problem() {
+        let plain = into_response(quote::quote!(
+            #[problem(status = 404)]
+            struct NotFound;
+        ));
+        let grouped = into_response(quote::quote!(
+            #[problem(status = 404)]
+            struct NotFound {
+                #[problem(headers)]
+                group: Group,
+            }
+        ));
+        let delayed = into_response(quote::quote!(
+            #[problem(status = 404)]
+            struct NotFound {
+                #[problem(retry_after)]
+                after: Duration,
+            }
+        ));
+
+        assert!(!plain.contains("match self"), "{plain}");
+        assert!(grouped.contains("write_headers"), "{grouped}");
+        assert!(delayed.contains("write_retry_after"), "{delayed}");
+    }
+
+    /// A `base` naming a constant is joined from that constant, and only the
+    /// bare word `default` from the crate's own: a type's associated `default`
+    /// is a constant like any other.
+    #[test]
+    fn a_base_is_joined_from_the_constant_it_names() {
+        let constant = expansion(quote::quote!(
+            #[problem(status = 404, base = crate::PROBLEM_BASE, slug = "missing")]
+            struct NotFound;
+        ));
+        let associated = expansion(quote::quote!(
+            #[problem(status = 404, base = <Site>::default, slug = "missing")]
+            struct NotFound;
+        ));
+        let default = expansion(quote::quote!(
+            #[problem(status = 404, base = default, slug = "missing")]
+            struct NotFound;
+        ));
+
+        let joined = |base: &str| format!("__KYNOS_PROBLEM_BASE : & str = {base} ;");
+        for (body, base) in [
+            (&constant, "crate :: PROBLEM_BASE"),
+            (&associated, "< Site > :: default"),
+        ] {
+            assert!(body.contains(&joined(base)), "{body}");
+            assert!(!default.contains(&joined(base)), "{default}");
+        }
+        assert!(!default.contains(&joined("default")), "{default}");
+    }
+
+    /// A problem carries a label only where a member can break out of it: an
+    /// unused one is a warning in the user's crate.
+    #[test]
+    fn a_problem_is_labelled_only_where_a_member_breaks_out_of_it() {
+        let plain = expansion(quote::quote!(
+            #[problem(status = 404)]
+            struct NotFound;
+        ));
+        let constant = expansion(quote::quote!(
+            #[problem(status = 404, extension(retryable = true))]
+            struct NotFound;
+        ));
+        let field = expansion(quote::quote!(
+            #[problem(status = 404)]
+            struct NotFound {
+                #[problem(extension)]
+                id: u32,
+            }
+        ));
+
+        assert!(!plain.contains("'__kynos_problem"), "{plain}");
+        assert!(constant.contains("'__kynos_problem : {"), "{constant}");
+        assert!(field.contains("'__kynos_problem : {"), "{field}");
+    }
+
     /// The rows refusing a key written twice and a key outside the grammar,
     /// for the item and for a field, which `attribute::Keys::read` and
     /// `attribute::unknown` raise, and a status out of range and a second
@@ -7373,6 +7706,57 @@ mod reply {
             )],
             expand_inner,
         );
+    }
+
+    /// A body is one described type, so a tuple variant holds exactly one.
+    #[test]
+    fn a_tuple_variant_holds_one_body() {
+        each_case_is_refused(
+            vec![
+                case(
+                    "a tuple variant of two fields",
+                    quote::quote!(
+                        enum CreateReply {
+                            #[reply(status = 201)]
+                            Created(Order, Receipt),
+                        }
+                    ),
+                    "carries its response body",
+                ),
+                case(
+                    "a tuple variant of none",
+                    quote::quote!(
+                        enum CreateReply {
+                            #[reply(status = 201)]
+                            Created(),
+                        }
+                    ),
+                    "carries its response body",
+                ),
+            ],
+            expand_inner,
+        );
+    }
+
+    /// A variant is described by the content it writes: one holding a body
+    /// with that type's schema, and a unit variant with none.
+    #[test]
+    fn a_variant_is_described_with_the_body_it_holds() {
+        let expansion = expand_inner(&syn::parse_quote!(
+            enum CreateReply {
+                #[reply(status = 201)]
+                Created(Order),
+                #[reply(status = 204)]
+                Unchanged,
+            }
+        ))
+        .expect("a derivable reply")
+        .to_string();
+        assert!(
+            expansion.contains("registry . resolve :: < Order >"),
+            "{expansion}"
+        );
+        assert_eq!(expansion.matches("with_content").count(), 1, "{expansion}");
     }
 
     /// The rows refusing a status out of range and a second one, which
@@ -7874,6 +8258,60 @@ mod security_scheme {
                     "`scopes` is already set",
                 ),
             ],
+            expand_inner,
+        );
+    }
+
+    /// A second kind is told the one already there, as the attribute spells
+    /// it, even where the two are one kind; and a second carrier that a scheme
+    /// has one, rather than that a key is repeated.
+    #[test]
+    fn a_second_kind_or_carrier_is_told_what_it_repeats() {
+        for (written, kind) in [
+            (quote::quote!(bearer), "bearer"),
+            (quote::quote!(basic), "basic"),
+            (quote::quote!(http(scheme = "digest")), "http"),
+            (
+                quote::quote!(api_key(in = "header", name = "X-Key")),
+                "api_key",
+            ),
+            (quote::quote!(mutual_tls), "mutual_tls"),
+            (
+                quote::quote!(openid_connect(url = "https://auth.example.com")),
+                "openid_connect",
+            ),
+            (
+                quote::quote!(oauth2(client_credentials(
+                    token_url = "https://auth.example.com/token"
+                ))),
+                "oauth2",
+            ),
+        ] {
+            for second in [&written, &quote::quote!(basic)] {
+                let error = expand_inner(&syn::parse_quote!(
+                    #[security(#written)]
+                    #[security(#second)]
+                    struct Scheme;
+                ))
+                .expect_err(kind)
+                .to_string();
+                assert_eq!(
+                    error,
+                    format!(
+                        "a security scheme has exactly one kind, and this one is already `{kind}`"
+                    )
+                );
+            }
+        }
+        each_case_is_refused(
+            vec![case(
+                "a carrier written twice",
+                quote::quote!(
+                    #[security(bearer, carrier = manual, carrier = manual)]
+                    struct Bearer;
+                ),
+                "a scheme has exactly one carrier",
+            )],
             expand_inner,
         );
     }
@@ -8513,6 +8951,34 @@ mod provider {
         );
     }
 
+    /// A lone field typed by the context's own parameter has no sibling
+    /// implementation to overlap, so it is accepted; beside two others it is
+    /// refused as it is beside one.
+    #[test]
+    fn a_type_parameter_field_is_refused_only_beside_another() {
+        if let Err(error) = expand_inner(&syn::parse_quote!(
+            struct App<T> {
+                value: T,
+            }
+        )) {
+            panic!("nothing overlaps a lone field: {error}");
+        }
+        each_case_is_refused(
+            vec![case(
+                "a type parameter's field beside two others",
+                quote::quote!(
+                    struct App<T> {
+                        pool: Pool,
+                        cache: Cache,
+                        value: T,
+                    }
+                ),
+                "one of this context's own type parameters",
+            )],
+            expand_inner,
+        );
+    }
+
     /// The rows refusing a second `skip` or `via` and a key outside either
     /// grammar, which `attribute::Keys::read` and `attribute::unknown` raise.
     const IN_ATTRIBUTE: usize = 4;
@@ -8792,6 +9258,44 @@ mod headers {
     #[test]
     fn every_headers_diagnostic_has_a_case() {
         every_diagnostic_has_a_case("headers.rs", include_str!("headers.rs"), ledger().len());
+    }
+
+    /// Each refused header is told what declares it instead, since the three
+    /// answers differ.
+    #[test]
+    fn a_refused_header_is_told_what_to_write_instead() {
+        for (name, remedy) in [
+            ("Accept", "return `Negotiated<T>`"),
+            ("Content-Type", "it follows from the body type"),
+            ("Authorization", "with `#[derive(SecurityScheme)]`"),
+        ] {
+            let input: DeriveInput = syn::parse_quote!(
+                struct Group {
+                    #[header(rename = #name)]
+                    field: String,
+                }
+            );
+            let error = expand_inner(&input).expect_err(name).to_string();
+            assert!(error.contains(remedy), "`{name}`: {error}");
+        }
+    }
+
+    /// A constant's value is known only once the expansion compiles, so it is
+    /// handed to the check a literal passes at expansion.
+    #[test]
+    fn a_fixed_value_a_constant_holds_is_checked_where_it_compiles() {
+        let expansion = expand_inner(&syn::parse_quote!(
+            struct Version {
+                #[header(rename = "X-Version", value = API_VERSION)]
+                version: (),
+            }
+        ))
+        .expect("a derivable group")
+        .to_string();
+        assert!(
+            expansion.contains(":: kynos :: __private :: header :: fixed_value (API_VERSION)"),
+            "{expansion}"
+        );
     }
 
     /// The model says which headers are refused and the derive only what to
@@ -9716,6 +10220,25 @@ mod scope {
         ] {
             assert_eq!(probes(input), expected, "{description}");
         }
+    }
+
+    /// A variant's own `#[serde(rename)]` is the name serde reads, so it
+    /// outranks the enum's `rename_all`, which names the rest.
+    #[test]
+    fn a_variants_serde_rename_outranks_the_enums_rename_all() {
+        let expansion = expand_inner(&syn::parse_quote!(
+            #[scope(rename_all = "lowercase")]
+            enum Grant {
+                #[serde(rename = "superuser")]
+                Root,
+                Admin,
+            }
+        ))
+        .expect("a derivable scope")
+        .to_string();
+        assert!(expansion.contains(r#""superuser""#), "{expansion}");
+        assert!(expansion.contains(r#""admin""#), "{expansion}");
+        assert!(!expansion.contains(r#""root""#), "{expansion}");
     }
 
     #[test]

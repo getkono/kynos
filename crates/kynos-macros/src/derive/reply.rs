@@ -239,7 +239,7 @@ fn response(variant: &Variant, status: u16, description: Option<&str>, held: boo
     let description = description.map_or(fallback, |text| quote!(#text));
 
     let body = match &variant.fields {
-        Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
+        Fields::Unnamed(fields) => {
             let ty = &fields.unnamed[0].ty;
             Some(quote!(registry.resolve::<#ty>()))
         }
@@ -282,7 +282,7 @@ fn write(variant: &Variant, status: u16, held: bool) -> TokenStream2 {
                 Self::#ident(held) => ::kynos::__private::reply::held(#status, held),
             }
         }
-        Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
+        Fields::Unnamed(fields) => {
             // Spanned on the payload's type, so a payload without `Serialize`
             // is reported against the variant a user wrote.
             let span = fields.unnamed[0].ty.span();

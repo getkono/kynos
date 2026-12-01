@@ -2,8 +2,8 @@ use serde_json::json;
 
 use crate::{
     annotation::{
-        NOT_AUTHORITATIVE_ANNOTATION, OPAQUE_OPERATION_ANNOTATION, OPAQUE_ROUTES_ANNOTATION,
-        Opaque, OpaqueReason, OpaqueRoute,
+        AnyOpaque, NOT_AUTHORITATIVE_ANNOTATION, OPAQUE_OPERATION_ANNOTATION,
+        OPAQUE_ROUTES_ANNOTATION, Opaque, OpaqueReason, OpaqueRoute,
     },
     model::{
         callback::Callback,
@@ -13,6 +13,8 @@ use crate::{
         paths::{item::PathItem, method::Method, operation::Operation, template::PathTemplate},
         reference::RefOr,
     },
+    pointer::At,
+    visit::Visit,
 };
 
 fn document() -> Document {
@@ -74,6 +76,31 @@ fn absorbing_unions_unrecognized_fields_and_keeps_the_first_value() {
             "depth": 2
         })
     );
+}
+
+/// A field a later Kynos wrote is kept and can be read, under the name it was
+/// written by, on a marker and on a route alike.
+#[test]
+fn an_unrecognized_field_is_readable() {
+    let marker: Opaque = serde_json::from_value(json!({
+        "reasons": ["untyped-layer"],
+        "since": "outer"
+    }))
+    .expect("a marker from a later version");
+    let mut route = serde_json::to_value(OpaqueRoute::new(
+        "/files/{*rest}",
+        OpaqueReason::UntypedHandler,
+    ))
+    .expect("serializable");
+    route["since"] = json!("outer");
+    let route: OpaqueRoute = serde_json::from_value(route).expect("a route from a later version");
+
+    for kept in [marker.unrecognized(), route.unrecognized()] {
+        assert_eq!(
+            serde_json::to_value(kept).expect("serializable"),
+            json!({ "since": "outer" })
+        );
+    }
 }
 
 #[test]
@@ -207,6 +234,22 @@ fn a_marked_webhook_operation_counts() {
     );
 
     assert!(!document.is_authoritative());
+}
+
+/// One marked operation settles the answer, so no Path Item after it is
+/// walked; until then each one is.
+#[test]
+fn the_search_for_a_mark_stops_at_the_first() {
+    let item = PathItem::new();
+    let mut search = AnyOpaque::default();
+    assert!(search.path_item(At::ROOT, &item, Some("/orders")));
+
+    let mut marked = Operation::new("listOrders");
+    Opaque::new(OpaqueReason::UntypedLayer)
+        .apply_to(&mut marked)
+        .expect("nothing to conflict with");
+    search.operation(At::ROOT, &item, &marked);
+    assert!(!search.path_item(At::ROOT, &item, Some("/users")));
 }
 
 #[test]

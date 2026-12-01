@@ -133,8 +133,10 @@ pub(in crate::validate) fn check_tag_hierarchy(
         // than that has entered a cycle this tag is not on, which is reported
         // at that cycle's own members rather than here.
         let mut current = parent;
-        let mut steps = 0;
-        while let Some(next) = parents.get(current) {
+        for _ in &document.tags {
+            let Some(next) = parents.get(current) else {
+                break;
+            };
             if *next == tag.name.as_str() {
                 violations.push(Violation::error(
                     &location,
@@ -144,11 +146,7 @@ pub(in crate::validate) fn check_tag_hierarchy(
                 ));
                 break;
             }
-            if steps > document.tags.len() {
-                break;
-            }
             current = next;
-            steps += 1;
         }
     }
 }

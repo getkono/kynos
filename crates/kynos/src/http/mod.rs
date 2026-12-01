@@ -322,12 +322,18 @@ pub(crate) fn set_retry_after(response: &mut Response, delay: std::time::Duratio
 /// added is the whole field, and otherwise allocates the rewritten line once,
 /// sized exactly.
 pub(crate) fn vary_on(fields: &mut HeaderMap, names: &'static [&'static str]) {
-    use header::VARY;
+    // Never an error for a field name; a missing cache hint beats a panicking response.
+    if let Some(Ok(value)) = vary_line(fields, names).map(HeaderValue::from_maybe_shared) {
+        fields.insert(header::VARY, value);
+    }
+}
 
+/// The line [`vary_on`] rewrites the field to, or `None` to leave it as it is.
+fn vary_line(fields: &HeaderMap, names: &'static [&'static str]) -> Option<bytes::Bytes> {
     /// Every non-empty member of every `Vary` line, trimmed.
     fn members(fields: &HeaderMap) -> impl Iterator<Item = &[u8]> {
         fields
-            .get_all(VARY)
+            .get_all(header::VARY)
             .into_iter()
             .flat_map(|line| line.as_bytes().split(|&byte| byte == b','))
             .map(<[u8]>::trim_ascii)
@@ -353,7 +359,7 @@ pub(crate) fn vary_on(fields: &mut HeaderMap, names: &'static [&'static str]) {
 
     for member in members(fields) {
         if member == b"*" {
-            return;
+            return None;
         }
         count += 1;
         length += member.len();
@@ -368,8 +374,8 @@ pub(crate) fn vary_on(fields: &mut HeaderMap, names: &'static [&'static str]) {
         last = name;
     }
 
-    let line = match count - present {
-        0 => return,
+    Some(match count - present {
+        0 => return None,
         // The one name is the whole field, so it is borrowed rather than copied.
         1 if present == 0 => bytes::Bytes::from_static(last),
         _ => {
@@ -386,12 +392,7 @@ pub(crate) fn vary_on(fields: &mut HeaderMap, names: &'static [&'static str]) {
             // Sized exactly, so the value takes the buffer over without a copy.
             bytes::Bytes::from(line)
         }
-    };
-
-    // Unreachable for a field name; a missing cache hint beats a panicking response.
-    if let Ok(value) = HeaderValue::from_maybe_shared(line) {
-        fields.insert(VARY, value);
-    }
+    })
 }
 
 #[cfg(test)]
