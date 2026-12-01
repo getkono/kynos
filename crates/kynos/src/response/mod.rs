@@ -170,6 +170,9 @@ pub trait ShortCircuit: IntoResponse + Responses {
 ///
 /// Return [`NoContent`](status::NoContent) for a 204.
 impl IntoResponse for () {
+    // The `Default::default()` mutant is this response spelled another way: a
+    // 200 with no fields over `Body::default`, which is `Body::empty`.
+    #[cfg_attr(test, mutants::skip)]
     fn into_response(self) -> Response {
         Response::new(Body::empty())
     }
@@ -189,6 +192,8 @@ impl Responses for () {
 /// The uninhabited type, so an infallible extractor can name it as its
 /// `Rejection`.
 impl IntoResponse for Infallible {
+    // Uninhabited, so no test can call it and every mutant survives.
+    #[cfg_attr(test, mutants::skip)]
     fn into_response(self) -> Response {
         match self {}
     }
@@ -196,6 +201,9 @@ impl IntoResponse for Infallible {
 
 /// Contributes no responses, because there are none to contribute.
 impl Responses for Infallible {
+    // `Responses::new` is `Responses::default`, so the `Default::default()`
+    // mutant is this body and no test can tell them apart.
+    #[cfg_attr(test, mutants::skip)]
     fn responses(registry: &mut Registry) -> kynos_openapi::Responses {
         let _ = registry;
         kynos_openapi::Responses::new()

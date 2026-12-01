@@ -98,6 +98,11 @@ fn every_attribute_reaches_the_field_in_order() {
              SameSite=Strict; Partitioned"
         )
     );
+    assert_eq!(
+        cookie.name(),
+        "session",
+        "the name reported is the one sent"
+    );
 }
 
 #[test]
