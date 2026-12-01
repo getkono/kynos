@@ -1,7 +1,7 @@
 name: Comprehensive
 
-# Diagnostic for #1530, never merged: cold installs through the setup action
-# (its mise cache is off on this branch). No build, test or Cargo cache.
+# Diagnostic for #1530, never merged: cold installs through the setup action.
+# No build, test or Cargo cache.
 on:
   workflow_dispatch:
 
@@ -9,65 +9,80 @@ permissions:
   contents: read
 
 jobs:
-  # Every archive's first answer is a 618. `unrelayed` is the fault's control:
-  # it must fail its checksums, or `relayed` passing proves nothing.
+  # A host answering 618 to the first request for each archive, or to every
+  # one. Each job is green when the install ended as its arm says it must.
   fault:
-    name: Fault (${{ matrix.os }}, ${{ matrix.arm }})
+    name: Fault, ${{ matrix.arm }} (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [macos-latest, ubuntu-24.04-arm, ubuntu-latest, windows-latest]
-        arm: [relayed, unrelayed]
+        arm: [one attempt, setup action, persistent]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    env:
+      FAULT: ${{ matrix.arm }}
+      MISE_URL_REPLACEMENTS: >-
+        {"regex:^https://github\\.com/([^/]+/[^/]+/releases/download/.+)$":"http://127.0.0.1:18618/$1"}
     steps:
       - uses: actions/checkout@v7
       - name: Start the faulty host
         shell: bash
-        run: |
-          nohup python3 -I .github/fault.py > "$RUNNER_TEMP/fault.log" 2>&1 &
-      - name: Set up through the relay
-        if: matrix.arm == 'relayed'
+        run: nohup python3 -I .github/fault.py > "$RUNNER_TEMP/fault.log" 2>&1 &
+      - name: Set up
+        id: setup
+        if: matrix.arm != 'one attempt'
+        continue-on-error: true
         uses: ./.github/actions/setup
-        env:
-          RELAY_UPSTREAM: http://127.0.0.1:18618
       - name: Install mise alone
-        if: matrix.arm == 'unrelayed'
+        if: matrix.arm == 'one attempt'
         uses: jdx/mise-action@v4
         with:
           version: 2026.7.18
           install: false
           cache: false
           env: false
-      - name: Install without the relay, which must fail
-        if: matrix.arm == 'unrelayed'
+      - name: One attempt must fail on a checksum
+        if: matrix.arm == 'one attempt'
         shell: bash
         env:
           MISE_HTTP_RETRIES: 8
         run: |
-          export MISE_URL_REPLACEMENTS='{"regex:^https://github\\.com/([^/]+/[^/]+/releases/download/.+)$":"http://127.0.0.1:18618/$1"}'
           status=0
           mise install --locked > "$RUNNER_TEMP/install.log" 2>&1 || status=$?
-          grep -aE 'mismatch|Expected|Actual|ERROR|WARN' "$RUNNER_TEMP/install.log" || true
+          cat "$RUNNER_TEMP/install.log"
           echo "exit $status"
           [ "$status" -ne 0 ]
           grep -qa 'Checksum mismatch' "$RUNNER_TEMP/install.log"
-      - name: Show what was asked, and that the locked tools are there
-        if: ${{ !cancelled() }}
+      - name: Show what was asked of the host
+        shell: bash
+        run: |
+          sort "$RUNNER_TEMP/fault.log" | uniq -c
+          git --no-pager diff -- mise.lock mise.toml
+      - name: The setup action must have installed every tool
+        if: matrix.arm == 'setup action'
         shell: bash
         env:
-          ARM: ${{ matrix.arm }}
+          OUTCOME: ${{ steps.setup.outcome }}
         run: |
-          cat "$RUNNER_TEMP/fault.log"
-          if [ "$ARM" = relayed ]; then
-            echo "relay log:"; cat "$RUNNER_TEMP/relay.log"
-            mise ls --current
-            [ -z "$(mise ls --current --missing)" ]
-          fi
+          echo "setup: $OUTCOME"
+          [ "$OUTCOME" = success ]
+          mise ls --current
+          [ -z "$(mise ls --current --missing)" ]
+          cargo deny --version && cargo hack --version && cargo nextest --version
+      - name: A persistent fault must fail after three requests
+        if: matrix.arm == 'persistent'
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.setup.outcome }}
+        run: |
+          echo "setup: $OUTCOME"
+          [ "$OUTCOME" = failure ]
+          [ "$(grep -c 'GET /EmbarkStudios/cargo-deny' "$RUNNER_TEMP/fault.log")" -eq 3 ]
 
-  # The real host, cold, as a job of the tier would set itself up.
+  # The real host, cold. The first copy saves a cache for `warm` to restore.
   real:
-    name: Real (${{ matrix.os }}, ${{ matrix.copy }})
+    name: Real, cold (${{ matrix.os }}, ${{ matrix.copy }})
     strategy:
       fail-fast: false
       matrix:
@@ -75,17 +90,43 @@ jobs:
         copy: [1, 2, 3]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    env:
+      DIAG_CACHE: ${{ matrix.copy == 1 }}
     steps:
       - uses: actions/checkout@v7
       - name: Set up
         uses: ./.github/actions/setup
-      - name: Show what the relay refused, in a later step
+      - name: Every tool must be there
         shell: bash
-        env:
-          ARCHIVE: EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz
         run: |
-          echo "relay log:"; cat "$RUNNER_TEMP/relay.log"
           mise ls --current
-          port=$(grep -oE '127\.0\.0\.1:[0-9]+' <<< "$MISE_URL_REPLACEMENTS")
-          curl -fsS -o "$RUNNER_TEMP/archive" "http://$port/$ARCHIVE"
-          wc -c < "$RUNNER_TEMP/archive"
+          [ -z "$(mise ls --current --missing)" ]
+          cargo deny --version && cargo hack --version && cargo nextest --version
+
+  # The log shows the cache hit, what the install costs on it, and that the
+  # saving step is skipped. A GitHub that cannot be reached proves nothing is
+  # downloaded.
+  warm:
+    name: Real, warm (${{ matrix.os }})
+    needs: real
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-24.04-arm, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      DIAG_CACHE: "true"
+      MISE_URL_REPLACEMENTS: >-
+        {"regex:^https://github\\.com/([^/]+/[^/]+/releases/download/.+)$":"http://127.0.0.1:1/$1"}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up
+        uses: ./.github/actions/setup
+      - name: Every tool must be there, and installing again costs this
+        shell: bash
+        run: |
+          time mise install --locked
+          [ -z "$(mise ls --current --missing)" ]
+          cargo deny --version && cargo hack --version && cargo nextest --version

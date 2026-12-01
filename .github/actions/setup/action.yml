@@ -56,7 +56,8 @@ runs:
       with:
         version: 2026.7.18
         install: false
-        cache: true
+        cache: ${{ env.DIAG_CACHE || 'false' }}
+        cache_key_prefix: diag-1530-${{ github.run_id }}
 
     # GitHub's asset CDN can answer a fresh download with status 618
     # (`jwt:expired`) and an HTML page. mise counts only 4xx and 5xx as errors,
@@ -86,7 +87,8 @@ runs:
       with:
         version: 2026.7.18
         install: true
-        cache: false
+        cache: ${{ env.DIAG_CACHE || 'false' }}
+        cache_key_prefix: diag-1530-${{ github.run_id }}
 
     - name: Restore Cargo cache
       if: inputs.cargo-cache-key != ''
