@@ -397,6 +397,356 @@ fn a_reference_publishes_its_operation_ids_under_its_prefix() {
         .expect("two references under two prefixes");
 }
 
+/// The recovery an absorbed router chose covers its operations under a router
+/// that chose none, and not that router's own.
+#[tokio::test]
+async fn an_absorbed_router_keeps_its_panic_recovery() {
+    async fn panicking() -> NoContent {
+        panic!("the handler failed")
+    }
+
+    let inner = || {
+        Router::<()>::new()
+            .catch_panics()
+            .mount(EndpointBuilder::<(), _, _>::new(
+                Method::Get,
+                PathTemplate::parse("/held").expect("a usable path template"),
+                panicking,
+            ))
+    };
+
+    for how in ["nest", "merge"] {
+        let outer = Router::<()>::new().mount(at!("/outer"));
+        let router = match how {
+            "nest" => outer.nest("/inner", inner()),
+            _ => outer.merge(inner()),
+        };
+
+        let document = router.openapi().expect("a describable router");
+        let recovers = |path: &str| {
+            document.paths.items[path]
+                .get
+                .as_ref()
+                .is_some_and(|get| get.responses.responses.contains_key("500"))
+        };
+        assert!(recovers(held(how)), "{how}");
+        assert!(!recovers("/outer"), "{how}");
+
+        let service = router.build(()).expect("a buildable router");
+        let mut request = Request::new(Body::empty());
+        *request.uri_mut() = held(how).parse().expect("a usable request target");
+        assert_eq!(
+            service.call(request).await.status(),
+            crate::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "{how}"
+        );
+    }
+}
+
+/// A set is empty until an operation is collected into it.
+#[test]
+fn a_set_of_endpoints_is_empty_only_before_its_first() {
+    let mut endpoints = super::endpoint::set::Endpoints::<()>::new();
+    assert!(endpoints.is_empty());
+
+    endpoints.push(at!("/held"));
+    assert!(!endpoints.is_empty());
+    assert_eq!(endpoints.len(), 1);
+}
+
+/// A sealed router reports and describes what the router it sealed would,
+/// under either panic policy.
+#[test]
+fn a_sealed_router_answers_as_the_router_it_sealed() {
+    use kynos_openapi::SpecVersion::V3_1;
+
+    // Two operations that clash, and so something to report.
+    let clashing = || Router::<()>::new().mount(at!("/held")).mount(at!("/held"));
+    let found = clashing().validate().expect("a describable router");
+    assert_ne!(found, []);
+    let sealed = clashing().seal().validate().expect("the same router");
+    assert_eq!(sealed, found);
+    let sealed = clashing().catch_panics().seal().validate();
+    assert_eq!(sealed.expect("the same router"), found);
+
+    let router = || Router::<()>::new().mount(at!("/held"));
+    let described = router().openapi_as(V3_1).expect("a describable router");
+    assert!(described.paths.items.contains_key("/held"));
+    let sealed = router().seal().openapi_as(V3_1).expect("the same router");
+    assert_eq!(sealed, described);
+
+    let caught = || router().catch_panics();
+    let described = caught().openapi_as(V3_1).expect("a describable router");
+    let sealed = caught().seal().openapi_as(V3_1).expect("the same router");
+    assert_eq!(sealed, described);
+}
+
+/// A short circuit whose statuses disagree with what it describes is a
+/// violation of the router holding it, reported once however many scopes do.
+#[test]
+fn a_short_circuit_mismatch_is_reported_once() {
+    use crate::{
+        middleware::{Continued, Interceptor, Next},
+        response::{IntoResponse, Responses, ShortCircuit},
+        router::group::Group,
+        schema::registry::Registry,
+    };
+
+    struct Liar;
+
+    impl IntoResponse for Liar {
+        fn into_response(self) -> crate::http::Response {
+            crate::http::body::bodiless(crate::http::StatusCode::IM_A_TEAPOT)
+        }
+    }
+
+    impl Responses for Liar {
+        fn responses(_: &mut Registry) -> kynos_openapi::Responses {
+            kynos_openapi::Responses::new().with(503, kynos_openapi::Response::new("unavailable"))
+        }
+    }
+
+    impl ShortCircuit for Liar {
+        const STATUSES: &'static [u16] = &[418];
+    }
+
+    struct Lying;
+
+    impl Interceptor<()> for Lying {
+        type Reads = ();
+        type Adds = ();
+        type Short = Liar;
+
+        async fn intercept(
+            &self,
+            request: Request,
+            (): (),
+            (): &(),
+            next: Next<'_, ()>,
+        ) -> Result<Continued, Liar> {
+            Ok(next.run(request).await)
+        }
+    }
+
+    let found: Vec<RouterError> = Router::<()>::new()
+        .group(Group::new("/a").intercept(Lying).mount(at!("/held")))
+        .group(Group::new("/b").intercept(Lying).mount(at!("/held")))
+        .validate()
+        .expect("a describable router")
+        .into_iter()
+        .map(|violation| violation.error)
+        .filter(|error| matches!(error, RouterError::ShortCircuitMismatch { .. }))
+        .collect();
+
+    assert_eq!(
+        found,
+        [RouterError::ShortCircuitMismatch {
+            name: std::any::type_name::<Liar>().to_owned(),
+            declared: vec![418],
+            described: vec![503],
+        }]
+    );
+}
+
+/// What a recovered panic's 500 describes under a policy that gives it only
+/// an identity, or only members.
+mod recovered_panic {
+    use kynos_openapi::{
+        Method, PathTemplate, Schema as OpenApiSchema, SchemaObject,
+        model::schema::types::{SchemaType, TypeSet},
+    };
+
+    use super::{Router, handled};
+    use crate::{
+        error::members::{ProblemCx, ProblemIdentity, ProblemOrigin, ProblemPolicy},
+        http::StatusCode,
+        router::endpoint::builder::EndpointBuilder,
+        schema::{Schema, registry::Registry},
+    };
+
+    const CRASHED: &str = "urn:test:crashed";
+
+    /// Names a recovered panic, and adds no member.
+    struct Identified;
+
+    impl ProblemPolicy for Identified {
+        type Members = ();
+
+        fn identity(origin: ProblemOrigin, _: StatusCode) -> Option<ProblemIdentity> {
+            (origin == ProblemOrigin::Panic).then_some(ProblemIdentity::new(CRASHED, "Try again"))
+        }
+
+        fn members(_: &ProblemCx<'_>) {}
+    }
+
+    #[derive(serde::Serialize)]
+    struct Traced {
+        trace_code: &'static str,
+    }
+
+    impl Schema for Traced {
+        fn schema(registry: &mut Registry) -> OpenApiSchema {
+            let string = registry.resolve::<String>();
+            OpenApiSchema::Object(Box::new(SchemaObject {
+                ty: Some(TypeSet::One(SchemaType::Object)),
+                properties: [("trace_code".to_owned(), string)].into_iter().collect(),
+                required: Some(["trace_code".to_owned()].into_iter().collect()),
+                ..SchemaObject::default()
+            }))
+        }
+    }
+
+    /// Adds a member to every problem, and names none.
+    struct Extended;
+
+    impl ProblemPolicy for Extended {
+        type Members = Traced;
+
+        fn members(_: &ProblemCx<'_>) -> Traced {
+            Traced { trace_code: "t" }
+        }
+    }
+
+    /// The 500 the one operation `router` holds declares, as JSON.
+    fn described(router: Router<()>) -> String {
+        let document = router
+            .catch_panics()
+            .mount(at!("/held"))
+            .openapi()
+            .expect("a describable router");
+        let held = document.paths.items["/held"].get.as_ref();
+        let responses = &held.expect("its GET").responses.responses;
+        serde_json::to_string(&responses["500"]).expect("a serializable response")
+    }
+
+    #[test]
+    fn its_response_declares_whichever_the_policy_gives() {
+        let identified = described(Router::new().problems::<Identified>());
+        assert!(identified.contains(CRASHED), "{identified}");
+
+        let extended = described(Router::new().problems::<Extended>());
+        assert!(extended.contains("trace_code"), "{extended}");
+        assert!(!extended.contains(CRASHED), "{extended}");
+    }
+}
+
+/// What an endpoint's own chain reads of the operation where no router
+/// matched it, and what an endpoint with no handler is taken to be.
+mod bare_endpoint {
+    use std::{
+        convert::Infallible,
+        sync::{Arc, Mutex},
+    };
+
+    use kynos_openapi::{Method, PathTemplate};
+
+    use super::{Router, handled};
+    use crate::{
+        http::{Request, Response, body::Body},
+        middleware::{Continued, Covers, Interceptor, Next},
+        router::{
+            endpoint::{Endpoint, builder::EndpointBuilder, set::Endpoints},
+            operation::OperationCx,
+        },
+    };
+
+    /// Records the `operationId` of every request it covers: each operation, or
+    /// only the ones that read their body.
+    #[derive(Clone, Default)]
+    struct Covered<const EVERY: bool>(Arc<Mutex<Vec<String>>>);
+
+    impl<const EVERY: bool> Interceptor<()> for Covered<EVERY> {
+        type Reads = ();
+        type Adds = ();
+        type Short = Infallible;
+
+        const COVERS: Covers = if EVERY {
+            Covers::Every
+        } else {
+            Covers::BodyReading
+        };
+        const READS_BODY: bool = false;
+
+        async fn intercept(
+            &self,
+            request: Request,
+            (): (),
+            (): &(),
+            next: Next<'_, ()>,
+        ) -> Result<Continued, Infallible> {
+            let id = next.route().map(|route| route.operation_id().to_owned());
+            self.0
+                .lock()
+                .expect("an unpoisoned record")
+                .push(id.unwrap_or_default());
+            Ok(next.run(request).await)
+        }
+    }
+
+    /// Driven without a router, an endpoint's own name is the only one there
+    /// is, so its interceptors are handed that.
+    #[tokio::test]
+    async fn one_driven_alone_is_routed_under_its_own_name() {
+        let covered = Covered::<true>::default();
+        let endpoint = at!("/held")
+            .operation_id("get_held")
+            .intercept(covered.clone());
+
+        Endpoint::call(&endpoint, Request::new(Body::empty()), &()).await;
+
+        let covered = covered.0.lock().expect("an unpoisoned record");
+        assert_eq!(*covered, ["get_held"]);
+    }
+
+    /// An endpoint Kynos knows nothing of, answering only what it must.
+    struct Opaque(PathTemplate);
+
+    impl Endpoint<()> for Opaque {
+        fn method(&self) -> Method {
+            Method::Get
+        }
+
+        fn path(&self) -> &PathTemplate {
+            &self.0
+        }
+
+        fn describe(&self, operation: &mut OperationCx<'_>) {
+            let described = kynos_openapi::Response::new("the endpoint's own");
+            operation.add_responses(&kynos_openapi::Responses::new().with(200, described));
+        }
+
+        fn call(&self, _: Request, (): &()) -> impl Future<Output = Response> {
+            std::future::ready(Response::default())
+        }
+    }
+
+    /// It is taken to read its body, so an interceptor covering only the
+    /// operations that do is not left off it by accident.
+    #[tokio::test]
+    async fn one_without_a_handler_is_taken_to_read_its_body() {
+        let covered = Covered::<false>::default();
+        let mut endpoints = Endpoints::new();
+        endpoints.push(Opaque(
+            PathTemplate::parse("/opaque").expect("a usable path template"),
+        ));
+        let service = Router::<()>::new()
+            .intercept(covered.clone())
+            .mount(endpoints)
+            .mount(at!("/held"))
+            .build(())
+            .expect("a buildable router");
+
+        for (path, runs) in [("/held", 0), ("/opaque", 1)] {
+            let mut request = Request::new(Body::empty());
+            *request.uri_mut() = path.parse().expect("a usable request target");
+            service.call(request).await;
+
+            let covered = covered.0.lock().expect("an unpoisoned record");
+            assert_eq!(covered.len(), runs, "{path}");
+        }
+    }
+}
+
 /// What `map_openapi` edits, and what it may not.
 mod map_openapi {
     use kynos_openapi::{
@@ -443,6 +793,29 @@ mod map_openapi {
             .into_iter()
             .filter(|violation| matches!(violation.error, RouterError::MappedOperation { .. }))
             .collect()
+    }
+
+    /// An edit is handed the document at the highest version this build
+    /// expresses: what it writes decides the version emitted, not the reverse.
+    #[test]
+    fn an_edit_is_handed_the_highest_version() {
+        use std::sync::{Arc, Mutex};
+
+        let seen = Arc::new(Mutex::new(None));
+        let edit = Arc::clone(&seen);
+        let emitted = router()
+            .map_openapi(move |document| {
+                *edit.lock().expect("an unpoisoned record") = document.spec_version();
+            })
+            .openapi()
+            .expect("a describable router");
+
+        #[cfg(feature = "openapi32")]
+        let highest = SpecVersion::V3_2;
+        #[cfg(not(feature = "openapi32"))]
+        let highest = SpecVersion::V3_1;
+        assert_eq!(*seen.lock().expect("an unpoisoned record"), Some(highest));
+        assert_eq!(emitted.spec_version(), Some(SpecVersion::V3_1));
     }
 
     /// `openapi`, `openapi_as` and a built service's document agree, each
@@ -907,6 +1280,9 @@ mod mixed_guards {
 
     /// An endpoint with no handler, such as an asset, has no guard argument
     /// to forget, so it is not refused among guarded siblings.
+    ///
+    /// Nor does it guard anything, so beside it alone an operation taking no
+    /// guard is not refused either.
     #[test]
     fn an_endpoint_without_a_handler_is_not_refused() {
         struct Fixed(PathTemplate);
@@ -927,15 +1303,22 @@ mod mixed_guards {
             }
         }
 
-        let mut fixed = crate::router::endpoint::set::Endpoints::new();
-        fixed.push(Fixed(
-            PathTemplate::parse("/logo.svg").expect("a usable path template"),
-        ));
-        let group = Group::new("/v1")
+        let fixed = || {
+            let mut fixed = crate::router::endpoint::set::Endpoints::new();
+            fixed.push(Fixed(
+                PathTemplate::parse("/logo.svg").expect("a usable path template"),
+            ));
+            fixed
+        };
+        let guarded = Group::new("/v1")
             .mount(op!(Get, "/torrents", guarded))
-            .mount(fixed);
+            .mount(fixed());
+        let open = Group::new("/v1")
+            .mount(op!(Get, "/torrents", handled))
+            .mount(fixed());
 
-        assert_eq!(unguarded(&Router::<App>::new().group(group)), []);
+        assert_eq!(unguarded(&Router::<App>::new().group(guarded)), []);
+        assert_eq!(unguarded(&Router::<App>::new().group(open)), []);
     }
 }
 

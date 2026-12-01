@@ -306,7 +306,11 @@ pub(crate) mod test_client {
     /// [`reset`](TestClosed::is_reset): a server that answers an oversized
     /// head and hangs up may do either before the client is done.
     #[cfg(feature = "http1")]
-    async fn stall_on<I>(mut io: I, head: &[u8], started: Instant) -> std::io::Result<TestClosed>
+    pub(in crate::server) async fn stall_on<I>(
+        mut io: I,
+        head: &[u8],
+        started: Instant,
+    ) -> std::io::Result<TestClosed>
     where
         I: AsyncRead + AsyncWrite + Unpin,
     {
@@ -865,11 +869,11 @@ pub(in crate::server) mod linger {
     /// by a handler past its response or past an upgrade, names a number the
     /// connection no longer has.
     #[derive(Default)]
-    pub(super) struct Exchange(AtomicUsize);
+    pub(in crate::server) struct Exchange(AtomicUsize);
 
     impl Exchange {
         /// The exchange a request just read belongs to.
-        fn current(&self) -> usize {
+        pub(in crate::server) fn current(&self) -> usize {
             self.0.load(Ordering::Relaxed)
         }
 
@@ -882,7 +886,7 @@ pub(in crate::server) mod linger {
         }
 
         /// Marks `exchange` unread, where the connection is still in it.
-        fn mark(&self, exchange: usize) {
+        pub(in crate::server) fn mark(&self, exchange: usize) {
             let _ = self.0.compare_exchange(
                 exchange,
                 exchange | 1,
@@ -891,7 +895,7 @@ pub(in crate::server) mod linger {
             );
         }
 
-        fn is_unread(&self) -> bool {
+        pub(in crate::server) fn is_unread(&self) -> bool {
             self.0.load(Ordering::Acquire) & 1 == 1
         }
     }
@@ -926,10 +930,6 @@ pub(in crate::server) mod linger {
             } else {
                 Box::pin(Never)
             }
-        }
-
-        fn reset(&self, sleep: &mut Pin<Box<dyn hyper::rt::Sleep>>, deadline: Instant) {
-            *sleep = self.sleep_until(deadline);
         }
 
         fn now(&self) -> Instant {
