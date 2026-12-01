@@ -73,21 +73,15 @@ pub(crate) struct Malformed;
 ///
 /// [`Malformed`] where no header the specification admits starts `bytes`.
 pub(crate) fn parse(bytes: &[u8]) -> Result<Parsed, Malformed> {
+    // Either reads a buffer too short to hold its prefix as `Partial`: it is
+    // short of the fixed part, and it holds no LF.
     if starts(bytes, V2_SIGNATURE) {
-        return if bytes.len() < V2_SIGNATURE.len() {
-            Ok(Parsed::Partial)
-        } else {
-            v2(bytes)
-        };
+        v2(bytes)
+    } else if starts(bytes, V1_PREFIX) {
+        v1(bytes)
+    } else {
+        Err(Malformed)
     }
-    if starts(bytes, V1_PREFIX) {
-        return if bytes.len() < V1_PREFIX.len() {
-            Ok(Parsed::Partial)
-        } else {
-            v1(bytes)
-        };
-    }
-    Err(Malformed)
 }
 
 /// Whether `bytes` and `prefix` agree as far as both go.
@@ -181,7 +175,7 @@ impl Family {
     }
 }
 
-/// A version 2 header, whose signature `bytes` already holds.
+/// A version 2 header, whose signature `bytes` agrees with as far as it goes.
 fn v2(bytes: &[u8]) -> Result<Parsed, Malformed> {
     if bytes.len() < V2_FIXED {
         return Ok(Parsed::Partial);

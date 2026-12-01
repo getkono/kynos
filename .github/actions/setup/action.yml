@@ -23,9 +23,11 @@ runs:
   steps:
     # First, so the steps below and the cache key read it too.
     # `MISE_HTTP_RETRIES` widens mise's default of 3 retries, which span a few
-    # seconds, so a cold tool download rides out a download host's transient
-    # 5xx; a persistent one still fails once they run out. Job-wide, since a
-    # task-scoped tool outside `[tools]` still downloads at task time.
+    # seconds, so a tool download outlasts a transient failure of its host; a
+    # persistent one still fails once they run out. It covers a 408, a 429, a
+    # 5xx and a broken transfer, and not a checksum mismatch, which the install
+    # below retries. Job-wide, since a task-scoped tool outside `[tools]` still
+    # downloads at task time.
     - name: Set the build environment
       shell: bash
       env:
@@ -48,7 +50,40 @@ runs:
       shell: bash
       run: rustup toolchain install
 
+    - name: Install mise, and restore its tools
+      id: mise
+      uses: jdx/mise-action@v4
+      with:
+        version: 2026.7.18
+        install: false
+        cache: true
+
+    # GitHub's asset CDN can answer a fresh download with status 618
+    # (`jwt:expired`) and an HTML page. mise counts only 4xx and 5xx as errors,
+    # so it saves the page as the archive, and the checksum, or the extraction
+    # where `mise.lock` has none, refuses it. Hence up to three attempts: each
+    # fetches a refused archive anew, since mise deletes it, and keeps the tools
+    # already installed. Nothing left to install, as after a cache hit, downloads
+    # nothing.
     - name: Install tools
+      shell: bash
+      run: |
+        for attempt in 1 2 3; do
+          if mise install --locked; then
+            exit 0
+          fi
+          echo "::warning::mise install failed on attempt $attempt of 3; its error is above"
+          if [ "$attempt" -lt 3 ]; then
+            sleep $((attempt * 5))
+          fi
+        done
+        exit 1
+
+    # Only under `install: true` does the action save its cache, and only now
+    # can it export every tool's path. A cache hit needs no save, and the `mise`
+    # step above has already exported the paths.
+    - name: Save the installed tools
+      if: steps.mise.outputs.cache-hit != 'true'
       uses: jdx/mise-action@v4
       with:
         version: 2026.7.18

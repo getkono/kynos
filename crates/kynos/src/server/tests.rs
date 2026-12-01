@@ -1407,6 +1407,24 @@ async fn a_name_is_bound_once_per_address_it_resolves_to() {
     }
 }
 
+/// An address is shown as it was given, in each form it is given in, which is
+/// what a failure to bind or resolve names it by.
+#[test]
+fn an_address_is_shown_as_it_was_given() {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use crate::server::address::BindAddress;
+
+    for (address, shown) in [
+        (BindAddress::from((Ipv4Addr::LOCALHOST, 80)), "127.0.0.1:80"),
+        (BindAddress::from((Ipv6Addr::LOCALHOST, 80)), "[::1]:80"),
+        (BindAddress::from("localhost:80"), "localhost:80"),
+        (BindAddress::from(("localhost", 80)), "localhost:80"),
+    ] {
+        assert_eq!(address.to_string(), shown);
+    }
+}
+
 /// A name that does not resolve is refused as itself, before anything binds,
 /// in either form a name takes: one string, or a host and a port. Both are
 /// refused before any resolver is asked, so the outcome does not depend on
@@ -2352,6 +2370,44 @@ async fn an_abandoned_wait_leaves_no_waker() {
     assert_eq!(shutdown.waiting(), 0, "a dropped wait deregisters");
 }
 
+/// A wait moved to another task is woken there: the waker it is registered
+/// under is the one it was last polled with.
+#[test]
+fn a_wait_is_woken_by_the_waker_it_was_last_polled_with() {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::{Context, Wake, Waker},
+    };
+
+    #[derive(Default)]
+    struct Woken(AtomicUsize);
+
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let (fire, fired) = tokio::sync::oneshot::channel::<()>();
+    let shutdown = crate::server::shutdown::Shutdown::on(async move {
+        let _ = fired.await;
+    });
+    let mut wait = Box::pin(shutdown.begun());
+    let [first, second] = [(); 2].map(|()| Arc::new(Woken::default()));
+    for woken in [&first, &second] {
+        let waker = Waker::from(Arc::clone(woken));
+        let polled = wait.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(polled.is_pending());
+    }
+
+    fire.send(()).expect("the trigger waits");
+    assert_eq!(first.0.load(Ordering::Relaxed), 0);
+    assert_eq!(second.0.load(Ordering::Relaxed), 1);
+}
+
 /// A clone awaited with no server drives the trigger itself, a waiter dropped
 /// mid-wait hands the trigger to the next, and a begun trigger answers a
 /// clone made later at once.
@@ -2820,6 +2876,27 @@ async fn a_spawned_server_reports_a_failing_shutdown_trigger() {
     assert_eq!(source.to_string(), "no signal for you");
 }
 
+/// A panic while serving reaches whoever shuts the server down, rather than
+/// reading as a stop that was asked for.
+#[tokio::test]
+async fn a_spawned_servers_panic_reaches_whoever_shuts_it_down() {
+    let running = crate::server::Server::new(test_service())
+        .bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .graceful_shutdown(crate::server::shutdown::Shutdown::on(async {
+            panic!("the trigger failed")
+        }))
+        .prepare()
+        .await
+        .expect("loopback listener binds")
+        .spawn();
+
+    let error = tokio::spawn(running.shutdown())
+        .await
+        .expect_err("the panic is resumed");
+    let payload = error.into_panic();
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"the trigger failed"));
+}
+
 /// A server listening on Unix domain sockets alone has no TCP address for
 /// its handle to name.
 #[cfg(unix)]
@@ -3067,6 +3144,38 @@ async fn a_listener_that_stops_accepting_drains_what_it_accepted() {
         ),
         "{error:?}"
     );
+}
+
+/// The deregistration delay is a signal's: a server that can accept nothing
+/// has no reason to hold its load balancer's traffic, so the drain of what it
+/// accepted, and its timeout, begin at once.
+#[cfg(all(target_os = "linux", feature = "http1"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_listener_that_stops_accepting_waits_out_no_deregistration_delay() {
+    let (service, started, _release) = blocking_service();
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .expect("loopback listener binds");
+    let address = listener.local_addr().expect("a bound listener");
+    let handle = listener.try_clone().expect("listener duplicates");
+    let server = tokio::spawn(
+        crate::server::Server::new(service)
+            .listener(listener)
+            .deregistration_delay(std::time::Duration::from_secs(3600))
+            .shutdown_timeout(std::time::Duration::from_millis(200))
+            .serve(),
+    );
+    let client = tokio::task::spawn_blocking(move || request_http1(address));
+    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+        .await
+        .expect("the request reaches the handler");
+
+    break_listener(&handle);
+    tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .expect("a failed listener drains at once")
+        .expect("server task joins")
+        .expect_err("the failed listener is reported");
+    client.await.expect("client task joins");
 }
 
 #[cfg(all(target_os = "linux", feature = "http1"))]
@@ -8249,6 +8358,473 @@ mod http2_target {
     fn an_origin_form_target_without_a_host_header_is_sent_to_localhost() {
         assert_eq!(target("/users/42", None), "http://localhost/users/42");
     }
+
+    /// An authority without a scheme is no absolute form, and HTTP/2 needs
+    /// both.
+    #[test]
+    fn an_authority_form_target_is_sent_to_the_host_header() {
+        assert_eq!(
+            target("example.com:443", Some("other.test")),
+            "http://other.test/"
+        );
+    }
+}
+
+/// How the test client reports a connection that ended without a response.
+#[cfg(all(feature = "test-util", feature = "http1"))]
+mod test_client {
+    use std::{
+        io::{Error, ErrorKind},
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    use super::documentation_peer;
+    use crate::{
+        http::{Request, Response, body::Body},
+        router::service::Service,
+        server::{Server, connection::test_client::stall_on},
+    };
+
+    fn describing<F>(handler: impl Fn(Request) -> F + Send + Sync + 'static) -> Service<()>
+    where
+        F: Future<Output = Response> + Send + 'static,
+    {
+        let document = kynos_openapi::Document::new(
+            kynos_openapi::SpecVersion::V3_1,
+            kynos_openapi::Info::new("Test", "1"),
+        );
+        Service::new(document, handler)
+    }
+
+    /// A body with no first frame. It fails at once, or it never comes and
+    /// holds its connection open past its end, until `held`'s sender drops.
+    struct Unfinished {
+        held: Option<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl http_body::Body for Unfinished {
+        type Data = bytes::Bytes;
+        type Error = crate::http::body::BoxError;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            match self.held {
+                None => Poll::Ready(Some(Err("the body failed".into()))),
+                Some(_) => Poll::Pending,
+            }
+        }
+    }
+
+    impl Drop for Unfinished {
+        fn drop(&mut self) {
+            if let Some(held) = &self.held {
+                // Every other task goes on. Bounded, so a test that fails ends.
+                tokio::task::block_in_place(|| {
+                    let _ = held.recv_timeout(std::time::Duration::from_secs(20));
+                });
+            }
+        }
+    }
+
+    /// How an exchange answered with `headers` fields and an [`Unfinished`]
+    /// body fails, which it must do without waiting.
+    async fn failure(headers: usize, held: Option<std::sync::mpsc::Receiver<()>>) -> Error {
+        let held = std::sync::Mutex::new(Some(Unfinished { held }));
+        let service = describing(move |_| {
+            let body = held.lock().expect("one request").take().expect("one");
+            let mut response = Response::new(Body::from_body(body));
+            for _ in 0..headers {
+                response.headers_mut().append(
+                    crate::http::header::WARNING,
+                    crate::http::HeaderValue::from_static("x"),
+                );
+            }
+            std::future::ready(response)
+        });
+        let exchange =
+            Server::new(service).exchange(Request::new(Body::empty()), documentation_peer());
+        tokio::time::timeout(std::time::Duration::from_secs(10), exchange)
+            .await
+            .expect("nothing is waited for")
+            .expect_err("no response arrives")
+    }
+
+    /// A connection the server ended before it answered is reported with the
+    /// server's reason beside the client's.
+    #[tokio::test]
+    async fn a_connection_the_server_ended_says_why() {
+        let error = failure(0, None).await.to_string();
+
+        assert!(error.contains("; the server ended it: "), "{error}");
+    }
+
+    /// One the client gave up on, as it does on more fields than it reads, is
+    /// reported as the client's own failure where the server is still
+    /// serving it, and without waiting for the server.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_answer_the_client_cannot_read_is_its_own_failure() {
+        let (release, held) = std::sync::mpsc::channel();
+        let error = failure(101, Some(held)).await;
+        drop(release);
+
+        let source = error.get_ref().expect("the client's failure");
+        assert!(source.is::<hyper::Error>(), "{error:?}");
+    }
+
+    /// A stream whose writes, or whose reads, fail with one kind of error.
+    struct Broken {
+        write: Option<ErrorKind>,
+        read: Option<ErrorKind>,
+    }
+
+    impl AsyncRead for Broken {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(self.read.map_or(Ok(()), |kind| Err(kind.into())))
+        }
+    }
+
+    impl AsyncWrite for Broken {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(self.write.map_or(Ok(buf.len()), |kind| Err(kind.into())))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A reset and a refused write are closes, marked as resets wherever they
+    /// are met; an orderly close is marked none, and any other failure is the
+    /// client's own.
+    #[tokio::test]
+    async fn only_a_close_is_read_as_one() {
+        let stalled = |write, read| async move {
+            let started = tokio::time::Instant::now();
+            stall_on(Broken { write, read }, b"GET", started)
+                .await
+                .map(|closed| closed.is_reset())
+                .map_err(|error: Error| error.kind())
+        };
+
+        assert_eq!(stalled(None, None).await, Ok(false));
+        for closing in [
+            ErrorKind::BrokenPipe,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionReset,
+        ] {
+            assert_eq!(stalled(Some(closing), None).await, Ok(true));
+            assert_eq!(stalled(None, Some(closing)).await, Ok(true));
+        }
+        let other = ErrorKind::PermissionDenied;
+        assert_eq!(stalled(Some(other), None).await, Err(other));
+        assert_eq!(stalled(None, Some(other)).await, Err(other));
+    }
+
+    /// A refused head the connection holds whole is written whole, so the
+    /// server's close is an orderly one; one past what it holds is a write
+    /// refused. Either way its answer is read.
+    #[tokio::test]
+    async fn a_refused_head_is_reset_only_where_the_connection_cannot_hold_it() {
+        let http1 =
+            crate::server::protocol::http1::Http1Config::default().max_buffer_size(8 * 1024);
+        for (padding, reset) in [
+            (9_000, false),
+            (20_000, false),
+            (63_000, false),
+            // Past what the server reads before it refuses, and the 64 KiB.
+            (256 * 1024, true),
+        ] {
+            let head = format!(
+                "GET / HTTP/1.1\r\nhost: example\r\nx-padding: {}",
+                "a".repeat(padding)
+            );
+            let closed = Server::new(super::test_service())
+                .http1(http1)
+                .stall(head.into(), documentation_peer())
+                .await
+                .expect("the connection closes");
+
+            assert_eq!(closed.is_reset(), reset, "{padding} octets");
+            assert!(
+                closed.received().starts_with(b"HTTP/1.1 431 "),
+                "{padding} octets: {closed:?}"
+            );
+        }
+    }
+}
+
+/// What a connection's streams pass through to the one accepted, and what
+/// ALPN pins of it.
+#[cfg(feature = "http1")]
+mod accepted_stream {
+    use std::{
+        io::IoSlice,
+        pin::Pin,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::{Context, Poll},
+    };
+
+    use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
+
+    use super::{documentation_peer, test_service};
+    use crate::{
+        extract::connection::{Connection, TlsIdentity},
+        http::{Request, Response, body::Body},
+        router::service::Service,
+        server::Server,
+    };
+
+    /// A connection whose handshake settled on `alpn`.
+    fn settled_on(alpn: &[u8]) -> Connection {
+        Connection::from_tls_peer(
+            std::net::SocketAddr::from(([192, 0, 2, 1], 50_000)),
+            std::net::SocketAddr::from(([192, 0, 2, 2], 443)),
+            TlsIdentity::default().with_alpn_protocol(alpn),
+        )
+    }
+
+    /// A stream that counts the vectored writes made on it.
+    struct Gathering {
+        io: tokio::io::DuplexStream,
+        vectored: bool,
+        gathered: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for Gathering {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_read(context, buf)
+        }
+    }
+
+    impl AsyncWrite for Gathering {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.io).poll_write(context, buf)
+        }
+
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            buffers: &[IoSlice<'_>],
+        ) -> Poll<std::io::Result<usize>> {
+            self.gathered.fetch_add(1, Ordering::Relaxed);
+            Pin::new(&mut self.io).poll_write_vectored(context, buffers)
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            self.vectored
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_flush(context)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_shutdown(context)
+        }
+    }
+
+    /// A response is gathered into vectored writes exactly where the stream
+    /// accepted says it takes them, whether or not a byte was read ahead.
+    #[tokio::test]
+    async fn a_response_is_gathered_where_the_stream_takes_it() {
+        for connection in [documentation_peer, || settled_on(b"http/1.1")] {
+            for vectored in [true, false] {
+                let document = kynos_openapi::Document::new(
+                    kynos_openapi::SpecVersion::V3_1,
+                    kynos_openapi::Info::new("Test", "1"),
+                );
+                let service: Service<()> = Service::new(document, |_: Request| async {
+                    Response::new(Body::from_bytes(bytes::Bytes::from(vec![b'x'; 32 * 1024])))
+                });
+                let (mut client, io) = tokio::io::duplex(64 * 1024);
+                let gathered = Arc::new(AtomicUsize::new(0));
+                let io = Gathering {
+                    io,
+                    vectored,
+                    gathered: Arc::clone(&gathered),
+                };
+                let serving = tokio::spawn(
+                    Server::new(service)
+                        .serve_io(io, connection())
+                        .expect("the default configuration is accepted"),
+                );
+
+                client
+                    .write_all(b"GET / HTTP/1.1\r\nhost: example\r\nconnection: close\r\n\r\n")
+                    .await
+                    .expect("the request is written");
+                let mut response = Vec::new();
+                client
+                    .read_to_end(&mut response)
+                    .await
+                    .expect("the response is read");
+
+                assert!(response.starts_with(b"HTTP/1.1 200 "));
+                assert!(response.ends_with(&vec![b'x'; 32 * 1024]));
+                assert_eq!(gathered.load(Ordering::Relaxed) > 0, vectored);
+                serving
+                    .await
+                    .expect("the connection task joins")
+                    .expect("the connection ends cleanly");
+            }
+        }
+    }
+
+    /// A response is flushed through to a stream that holds what it is
+    /// written, so a client of a connection kept alive is answered.
+    #[tokio::test(start_paused = true)]
+    async fn a_response_is_flushed_to_the_stream_accepted() {
+        for connection in [documentation_peer(), settled_on(b"http/1.1")] {
+            let (mut client, io) = tokio::io::duplex(64 * 1024);
+            let serving = tokio::spawn(
+                Server::new(test_service())
+                    .serve_io(tokio::io::BufWriter::new(io), connection)
+                    .expect("the default configuration is accepted"),
+            );
+            client
+                .write_all(b"GET / HTTP/1.1\r\nhost: example\r\n\r\n")
+                .await
+                .expect("the request is written");
+
+            let mut status = [0; 12];
+            let answered = client.read_exact(&mut status);
+            tokio::time::timeout(std::time::Duration::from_secs(1), answered)
+                .await
+                .expect("the response is not held back")
+                .expect("the status line is read");
+            assert_eq!(&status, b"HTTP/1.1 200");
+            serving.abort();
+        }
+    }
+
+    /// A handler reads the length its request declared, through whatever
+    /// wraps the body, and none where the body is chunked.
+    #[tokio::test]
+    async fn a_request_body_reports_the_length_it_declares() {
+        for (framing, body, expected) in [
+            ("content-length: 2", "ok", Some(2)),
+            ("transfer-encoding: chunked", "2\r\nok\r\n0\r\n\r\n", None),
+        ] {
+            let (sender, read) = tokio::sync::oneshot::channel();
+            let sender = std::sync::Mutex::new(Some(sender));
+            let document = kynos_openapi::Document::new(
+                kynos_openapi::SpecVersion::V3_1,
+                kynos_openapi::Info::new("Test", "1"),
+            );
+            let service: Service<()> = Service::new(document, move |request: Request| {
+                let length = http_body::Body::size_hint(request.body()).exact();
+                let sender = sender.lock().expect("one request").take().expect("one");
+                sender.send(length).expect("the length is waited for");
+                std::future::ready(Response::new(Body::empty()))
+            });
+            let (mut client, io) = tokio::io::duplex(64 * 1024);
+            let serving = tokio::spawn(
+                Server::new(service)
+                    .serve_io(io, documentation_peer())
+                    .expect("the default configuration is accepted"),
+            );
+            client
+                .write_all(
+                    format!("POST / HTTP/1.1\r\nhost: example\r\n{framing}\r\n\r\n{body}")
+                        .as_bytes(),
+                )
+                .await
+                .expect("the request is written");
+
+            let length = read.await.expect("the handler runs");
+            assert_eq!(length, expected, "{framing}");
+            serving.abort();
+        }
+    }
+
+    /// Marking an exchange already marked leaves it marked.
+    #[test]
+    fn an_exchange_is_marked_once_for_all() {
+        let exchange = crate::server::connection::linger::Exchange::default();
+        assert!(!exchange.is_unread());
+
+        for _ in 0..2 {
+            exchange.mark(exchange.current());
+            assert!(exchange.is_unread());
+        }
+    }
+
+    /// A peer that closes before its first byte ends its connection without
+    /// a failure, which nothing it did was.
+    #[tokio::test]
+    async fn a_peer_that_never_speaks_ends_a_settled_connection() {
+        let (client, io) = tokio::io::duplex(64);
+        let serving = Server::new(test_service())
+            .serve_io(io, settled_on(b"http/1.1"))
+            .expect("the default configuration is accepted");
+        drop(client);
+
+        tokio::spawn(serving)
+            .await
+            .expect("the connection task joins")
+            .expect("the connection ends cleanly");
+    }
+
+    /// A protocol Kynos does not name pins nothing, so what the client speaks
+    /// is sniffed as it is where no protocol was settled.
+    #[cfg(feature = "http2")]
+    #[tokio::test]
+    async fn a_connection_settled_on_another_protocol_is_sniffed() {
+        const SETTINGS: u8 = 0x4;
+
+        let (mut client, io) = tokio::io::duplex(64 * 1024);
+        let serving = tokio::spawn(
+            Server::new(test_service())
+                .serve_io(io, settled_on(b"acme-tls/1"))
+                .expect("the default configuration is accepted"),
+        );
+        client
+            .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+            .await
+            .expect("the preface and an empty SETTINGS write");
+
+        let mut header = [0_u8; 9];
+        client
+            .read_exact(&mut header)
+            .await
+            .expect("the server answers the preface");
+        assert_eq!(header[3], SETTINGS, "{header:?}");
+        serving.abort();
+    }
 }
 
 /// The PROXY protocol header a trusted proxy opens a connection with: what the
@@ -8257,8 +8833,12 @@ mod proxy_protocol {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
     use crate::{
+        extract::connection::TransportAddress,
         http::forwarded::{ProxyHeader, TrustedProxies},
-        server::proxy_protocol::{Header, Malformed, Parsed, parse},
+        server::{
+            accept::Peer,
+            proxy_protocol::{Header, Malformed, Parsed, parse, receive},
+        },
     };
 
     const V2_SIGNATURE: &[u8] = b"\r\n\r\n\0\r\nQUIT\n";
@@ -8316,6 +8896,12 @@ mod proxy_protocol {
         connection.extend_from_slice(b"GET / HTTP/1.1\r\n");
         assert_eq!(
             parse(&connection),
+            Ok(Parsed::Complete(expected, header.len())),
+            "{header:?}"
+        );
+        // Read at its last byte, so a peer that then waits is not waited for.
+        assert_eq!(
+            parse(header),
             Ok(Parsed::Complete(expected, header.len())),
             "{header:?}"
         );
@@ -8392,6 +8978,7 @@ mod proxy_protocol {
             b"PROXY TCP4 203.0.113.7 192.0.2.2 65536 443\r\n",
             b"PROXY TCP4 203.0.113.7 192.0.2.2 4711 -1\r\n",
             b"PROXY TCP4 203.0.113.7 192.0.2.2  443\r\n",
+            b"PROXY TCP4 203.0.113.7 192.0.2.2 004711 443\r\n",
             b"PROXY TCP4 203.0.113.07 192.0.2.2 4711 443\r\n",
             b"PROXY TCP4 2001:db8::1 ::1 50000 443\r\n",
             b"PROXY TCP6 203.0.113.7 192.0.2.2 4711 443\r\n",
@@ -8484,6 +9071,138 @@ mod proxy_protocol {
         assert_eq!(parse(b""), Ok(Parsed::Partial));
         assert_eq!(parse(b"P"), Ok(Parsed::Partial));
         assert_eq!(parse(b"\r\n\r\n\0"), Ok(Parsed::Partial));
+    }
+
+    /// A stream holding what its peer already sent, which counts
+    /// its reads and records each call a writer makes on it.
+    struct Recording {
+        unread: Vec<u8>,
+        reads: usize,
+        vectored: bool,
+        calls: Vec<&'static str>,
+    }
+
+    impl Recording {
+        fn new(unread: Vec<u8>, vectored: bool) -> Self {
+            Self {
+                unread,
+                reads: 0,
+                vectored,
+                calls: Vec::new(),
+            }
+        }
+    }
+
+    impl tokio::io::AsyncRead for Recording {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.reads += 1;
+            let taken = self.unread.len().min(buf.remaining());
+            buf.put_slice(&self.unread[..taken]);
+            self.unread.drain(..taken);
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl tokio::io::AsyncWrite for Recording {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.calls.push("write");
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_write_vectored(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buffers: &[std::io::IoSlice<'_>],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.calls.push("write_vectored");
+            std::task::Poll::Ready(Ok(buffers.iter().map(|buffer| buffer.len()).sum()))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            self.vectored
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.calls.push("flush");
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.calls.push("shutdown");
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The longest header is read in few reads, each with room for as much
+    /// again as came before, and the reader never holds more of the connection
+    /// than that header could take.
+    #[tokio::test]
+    async fn the_longest_header_is_read_in_few_bounded_reads() {
+        let header = v2(0, 0x00, &vec![0; usize::from(u16::MAX)]);
+        // Enough behind it that the reader could take too much.
+        let mut sent = header.clone();
+        sent.resize(4 * header.len(), b'x');
+        let mut io = Recording::new(sent, true);
+
+        let (read, mut rewound) = receive(&mut io).await.expect("a whole header");
+        assert_eq!(read, Header::Local);
+        let mut unread = [0; 1];
+        let held = tokio::io::AsyncReadExt::read(&mut rewound, &mut unread);
+        held.await.expect("the rest is readable");
+
+        // 128 bytes doubled to 64 KiB is nine steps, and the tail one more.
+        assert!(io.reads <= 13, "{} reads", io.reads);
+        assert!(
+            io.unread.len() >= 3 * header.len() - 1,
+            "{} octets past the header were taken",
+            3 * header.len() - io.unread.len()
+        );
+    }
+
+    /// What a header was read off is written to as it was before: each call
+    /// reaches the stream, and whether it gathers writes is its own answer.
+    #[tokio::test]
+    async fn a_stream_is_written_through_its_header() {
+        use tokio::io::{AsyncWrite as _, AsyncWriteExt as _};
+
+        for vectored in [true, false] {
+            let mut io = Recording::new(v2(0, 0x00, &[]), vectored);
+            let (_, mut rewound) = receive(&mut io).await.expect("a whole header");
+            assert_eq!(rewound.is_write_vectored(), vectored);
+
+            assert_eq!(rewound.write(b"four").await.expect("a write"), 4);
+            let parts = [b"two", b"too"].map(|part| std::io::IoSlice::new(part));
+            let written = rewound.write_vectored(&parts).await;
+            assert_eq!(written.expect("a vectored write"), 6);
+            rewound.flush().await.expect("a flush");
+            rewound.shutdown().await.expect("a shutdown");
+
+            assert_eq!(io.calls, ["write", "write_vectored", "flush", "shutdown"]);
+        }
+    }
+
+    /// A peer whose header was read owes none, whoever it named.
+    #[test]
+    fn a_peer_whose_header_was_read_owes_none() {
+        for header in [Header::Local, Header::Relayed(client_v4())] {
+            let mut peer = Peer::from(TransportAddress::from(client_v6()));
+            peer.proxied = true;
+            assert!(!peer.relayed(header).proxied, "{header:?}");
+        }
     }
 
     /// A peer is trusted to send a header exactly where the policy believes
@@ -8888,6 +9607,12 @@ async fn a_connection_whose_server_is_gone_ends() {
 
     let started = tokio::time::Instant::now();
     drop(stop);
+    // Counted in turns: a connection woken by a stop it does not read is
+    // never idle, so the paused clock would bound no wait for it.
+    for _ in 0..1_000 {
+        tokio::task::yield_now().await;
+    }
+    assert!(connection.is_finished(), "the stop was not acted on");
     connection.await.expect("the connection task joins");
     assert!(started.elapsed().is_zero(), "{:?}", started.elapsed());
 }
@@ -9152,8 +9877,15 @@ mod lingering {
             .await
             .expect("the head is written");
         let chunk = [&b"1000\r\n"[..], &[b' '; 0x1000], b"\r\n"].concat();
+        // What the duplex still holds, and what hyper read before it refused.
+        let slack = 64 * 1024 + 417_792;
         let mut written = 0;
-        while let Ok(wrote @ 1..) = client.write(&chunk).await {
+        // Bounded: a paused clock stands still while each write is taken, so a
+        // server that never held off would be written to for ever.
+        while written <= DISCARDED + slack {
+            let Ok(wrote @ 1..) = client.write(&chunk).await else {
+                break;
+            };
             written += wrote;
         }
 
@@ -9162,12 +9894,101 @@ mod lingering {
             "reset after {:?}",
             started.elapsed()
         );
-        // What the duplex still holds, and what hyper read before it refused.
-        let slack = 64 * 1024 + 417_792;
         assert!(
             (DISCARDED..=DISCARDED + slack).contains(&written),
             "{written} octets were taken"
         );
+    }
+
+    /// What a client already sent is discarded in as few reads as a 16 KiB
+    /// buffer takes it in, and no more of it than the bound.
+    #[tokio::test(start_paused = true)]
+    async fn a_body_already_sent_is_discarded_in_large_reads() {
+        use std::{
+            io::Result,
+            pin::Pin,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+            },
+            task::{Context, Poll},
+        };
+
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        /// How much is there to discard, so that the test ends whatever the
+        /// server does.
+        const SENT: usize = 2 * DISCARDED;
+
+        #[derive(Default)]
+        struct Discarded {
+            shut: AtomicBool,
+            reads: AtomicUsize,
+            octets: AtomicUsize,
+        }
+
+        /// A request whose body is always ready to be read, counted from the
+        /// shutdown on.
+        struct Sent {
+            head: Vec<u8>,
+            discarded: Arc<Discarded>,
+        }
+
+        impl AsyncRead for Sent {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<Result<()>> {
+                let of_head = self.head.len().min(buf.remaining());
+                if of_head > 0 {
+                    buf.put_slice(&self.head[..of_head]);
+                    self.head.drain(..of_head);
+                } else if self.discarded.octets.load(Relaxed) < SENT {
+                    let room = buf.initialize_unfilled().len();
+                    buf.advance(room);
+                }
+                if self.discarded.shut.load(Relaxed) {
+                    self.discarded.reads.fetch_add(1, Relaxed);
+                    let read = buf.filled().len();
+                    self.discarded.octets.fetch_add(read, Relaxed);
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for Sent {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<()>> {
+                self.discarded.shut.store(true, Relaxed);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let discarded = Arc::new(Discarded::default());
+        let io = Sent {
+            head: head(1 << 30).into_bytes(),
+            discarded: Arc::clone(&discarded),
+        };
+        Server::new(refusing())
+            .serve_io(io, documentation_peer())
+            .expect("the default configuration is accepted")
+            .await
+            .expect("the connection ends cleanly");
+
+        assert_eq!(discarded.octets.load(Relaxed), DISCARDED);
+        assert_eq!(discarded.reads.load(Relaxed), DISCARDED / (16 << 10));
     }
 
     /// A connection that read its request whole closes at once, whichever way

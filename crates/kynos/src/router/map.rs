@@ -68,21 +68,14 @@ impl Identity {
     /// security presence and `Accept-Query`, and still opaque if it was.
     /// Flagging one opaque is the edit's to declare.
     fn kept_by(&self, edited: &Self) -> bool {
+        #[cfg(feature = "openapi32")]
+        if self.accept_query != edited.accept_query {
+            return false;
+        }
+
         self.operation_id == edited.operation_id
             && (!self.opaque || edited.opaque)
             && self.secured == edited.secured
-            && self.same_accept_query(edited)
-    }
-
-    #[cfg(feature = "openapi32")]
-    fn same_accept_query(&self, edited: &Self) -> bool {
-        self.accept_query == edited.accept_query
-    }
-
-    #[cfg(not(feature = "openapi32"))]
-    #[expect(clippy::unused_self, reason = "the signature the `openapi32` one has")]
-    fn same_accept_query(&self, _edited: &Self) -> bool {
-        true
     }
 }
 

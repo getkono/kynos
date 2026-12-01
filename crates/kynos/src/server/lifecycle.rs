@@ -180,9 +180,7 @@ impl<C: Sync> FromRequestParts<C> for Draining {
 }
 
 impl Describe for Draining {
-    fn describe(operation: &mut OperationCx<'_>) {
-        let _ = operation;
-    }
+    fn describe(_operation: &mut OperationCx<'_>) {}
 }
 
 /// Whether the server serving this request should still be routed new work:
@@ -247,7 +245,5 @@ impl<C: Sync> FromRequestParts<C> for Readiness {
 }
 
 impl Describe for Readiness {
-    fn describe(operation: &mut OperationCx<'_>) {
-        let _ = operation;
-    }
+    fn describe(_operation: &mut OperationCx<'_>) {}
 }

@@ -422,14 +422,14 @@ pub struct Methods {
 
 impl Methods {
     /// What [`SafeMethods`] names.
-    pub(crate) const SAFE: Self = {
-        let safe = Self::only(&[Method::Get, Method::Head, Method::Options, Method::Trace]);
+    pub(crate) const SAFE: Self = Self::only(&[
+        Method::Get,
+        Method::Head,
+        Method::Options,
+        Method::Trace,
         #[cfg(feature = "openapi32")]
-        let safe = Self {
-            bits: safe.bits | Self::bit(Method::Query),
-        };
-        safe
-    };
+        Method::Query,
+    ]);
 
     /// What [`UnsafeMethods`] names.
     pub(crate) const UNSAFE: Self =
