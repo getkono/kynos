@@ -1,6 +1,45 @@
-//! How a case policy spells a derived `operationId`.
+//! How a case policy spells a derived `operationId`, and which responses a
+//! status range reaches.
 
-use super::OperationIdCase;
+use kynos_openapi::{Header, RefOr, Response, Responses, Schema, StatusPattern};
+
+use super::{OperationCx, OperationIdCase};
+use crate::schema::registry::Registry;
+
+/// A header declared on a range reaches each code inside the range and the
+/// range itself, and no response outside it.
+#[test]
+fn a_header_on_a_range_reaches_only_the_responses_it_covers() {
+    let mut responses = Responses::new();
+    for code in [200, 299, 304, 404] {
+        responses = responses.with(code, Response::new("a code"));
+    }
+    for range in [StatusPattern::Success, StatusPattern::ClientError] {
+        responses = responses.with_pattern(range, RefOr::Item(Response::new("a range")));
+    }
+
+    let mut registry = Registry::default();
+    let mut operation = OperationCx::new(&mut registry);
+    operation.add_responses(&responses);
+    operation.add_response_header(
+        StatusPattern::Success,
+        "X-Total",
+        &Header::new(Schema::any()),
+    );
+
+    let mut carrying: Vec<String> = operation
+        .finish()
+        .responses
+        .responses
+        .into_iter()
+        .filter(|(_, response)| {
+            matches!(response, RefOr::Item(response) if response.headers.contains_key("X-Total"))
+        })
+        .map(|(status, _)| status)
+        .collect();
+    carrying.sort_unstable();
+    assert_eq!(carrying, ["200", "299", "2XX"]);
+}
 
 /// Each case joins the words `_` separates, keeping every letter but a word's
 /// first as written, and leaves the identifier alone as written.

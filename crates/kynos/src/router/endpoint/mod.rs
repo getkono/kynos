@@ -71,9 +71,8 @@ pub trait Endpoint<C>: Send + Sync + 'static {
     #[doc(hidden)]
     fn __declare_interceptors(
         &self,
-        each: &mut dyn FnMut(&'static str, &'static [&'static str], &'static [u16]),
+        _each: &mut dyn FnMut(&'static str, &'static [&'static str], &'static [u16]),
     ) {
-        let _ = each;
     }
 
     /// Whether this operation's handler takes a guard, which
@@ -105,7 +104,7 @@ pub trait Endpoint<C>: Send + Sync + 'static {
     /// built.
     #[doc(hidden)]
     fn __admitted_readers(&self) -> Vec<crate::__private::AdmittedReader> {
-        Vec::new()
+        vec![]
     }
 
     /// Whether this operation takes no guard deliberately, which a group
@@ -140,8 +139,7 @@ pub trait Endpoint<C>: Send + Sync + 'static {
     /// answers it from [`describe_head`](builder::EndpointBuilder::describe_head),
     /// and any other endpoint describes only itself.
     #[doc(hidden)]
-    fn __described_head(&self, case: OperationIdCase) -> Option<Cow<'static, str>> {
-        let _ = case;
+    fn __described_head(&self, _case: OperationIdCase) -> Option<Cow<'static, str>> {
         None
     }
 

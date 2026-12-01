@@ -15,10 +15,10 @@ pub(super) fn catches<P: PanicPolicy>() -> bool {
 
 /// Refuses, in the constant evaluation calling it, selecting recovery in a
 /// build that cannot unwind: under `panic = "abort"` there is nothing to catch.
-#[expect(
-    clippy::assertions_on_constants,
-    reason = "constant per build by design; a caller's `const` block evaluates it only once recovery is selected"
-)]
+#[expect(clippy::assertions_on_constants, reason = "constant per build")]
+// A test binary unwinds, so there the mutant without the body is this same
+// function: only a build under `panic = "abort"` tells them apart.
+#[cfg_attr(test, mutants::skip)]
 pub(super) const fn require_unwind() {
     assert!(
         cfg!(panic = "unwind"),
