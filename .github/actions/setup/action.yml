@@ -23,8 +23,10 @@ runs:
   steps:
     # First, so the steps below and the cache key read it too.
     # `MISE_HTTP_RETRIES` widens mise's default of 3 retries, which span a few
-    # seconds, so a cold tool download rides out a download host's transient
-    # 5xx; a persistent one still fails once they run out. Job-wide, since a
+    # seconds, so a tool download outlasts a transient failure of its host; a
+    # persistent one still fails once they run out. mise retries a 5xx and a
+    # broken transfer, never a checksum mismatch: the relay below turns into a
+    # 502 what mise would otherwise save as the archive. Job-wide, since a
     # task-scoped tool outside `[tools]` still downloads at task time.
     - name: Set the build environment
       shell: bash
@@ -47,6 +49,22 @@ runs:
     - name: Install the Rust toolchain
       shell: bash
       run: rustup toolchain install
+
+    # GitHub's asset CDN can answer a signed link with status 618, which mise
+    # takes for success; `relay.py` has the reason. Every release download goes
+    # through it, at task time too, so it runs until the job ends. Started with
+    # the image's own Python, since mise's is one of the downloads.
+    - name: Relay release downloads
+      shell: bash
+      env:
+        ACTION: ${{ github.action_path }}
+      run: |
+        IFS= read -r port < <(
+          nohup python3 -I "$ACTION/relay.py" 2> "$RUNNER_TEMP/relay.log"
+        )
+        pattern='regex:^https://github\\.com/([^/]+/[^/]+/releases/download/.+)$'
+        replacement="http://127.0.0.1:${port//[!0-9]/}/\$1"
+        echo "MISE_URL_REPLACEMENTS={\"$pattern\":\"$replacement\"}" >> "$GITHUB_ENV"
 
     - name: Install tools
       uses: jdx/mise-action@v4
