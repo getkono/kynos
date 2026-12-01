@@ -324,9 +324,16 @@ if [ -z "$pinned" ] || [ "$pinned" != "$vendored" ] || [ ! -f "hk@$pinned" ]; th
   exit 1
 fi
 
-# hk ignores an `amends` naming no file rather than failing on it.
-if ! grep -qxF 'amends ".config/hk/Config.pkl"' ../../hk.pkl || [ ! -f Config.pkl ]; then
-  echo "hk.pkl does not amend the vendored .config/hk/Config.pkl" >&2
+# hk ignores an `amends` naming no file rather than failing on it, and takes the
+# last of two. What is left of hk.pkl without its strings and line comments must
+# name one module and hold no block comment; the spellings that would mislead
+# that stripping, an escaped quote and a `#` or `"""` string, are refused.
+code="$(sed -e 's/"[^"]*"//g' -e 's,//.*,,' ../../hk.pkl)"
+modules="$(printf '%s\n' "$code" | grep -owE 'amends|extends|import|read' || true)"
+if ! grep -qxF 'amends ".config/hk/Config.pkl"' ../../hk.pkl || [ ! -f Config.pkl ] ||
+  [ "$modules" != amends ] || printf '%s\n' "$code" | grep -qF '/*' ||
+  grep -qE '\\"|#"|"""' ../../hk.pkl; then
+  echo "hk.pkl must amend the vendored .config/hk/Config.pkl and name no other module" >&2
   exit 1
 fi
 '''
