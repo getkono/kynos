@@ -138,3 +138,6 @@ impl HttpBody for Framed {
             .map_or_else(SizeHint::default, SizeHint::with_exact)
     }
 }
+
+#[cfg(all(test, feature = "server"))]
+mod tests;
