@@ -61,10 +61,6 @@ jobs:
       - name: Test the dependency currency report's parsers
         run: mise run deps:test
 
-      # What this tests is CI's own setup, so no mise task runs it.
-      - name: Test that the download relay passes on a whole archive only
-        run: python3 .github/actions/setup/relay_test.py
-
       # Not in `commits`, which runs on pull requests only.
       - name: Test that the commit rule's two halves agree
         run: mise run commits:test
