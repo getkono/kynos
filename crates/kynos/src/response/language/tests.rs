@@ -81,10 +81,10 @@ fn alternating(part: &str) -> String {
 fn every_shape() -> Vec<TagCase> {
     let mut cases = Vec::new();
 
-    for language in ["en", "eng", "abcd", "abcde"] {
+    for language in ["en", "eng", "abcd", "abcde", "abcdefgh"] {
         // Only a two- or three-letter primary subtag takes an `extlang`.
         let extlangs: &[&[&str]] = if language.len() <= 3 {
-            &[&[], &["yue"], &["yue", "cmn"]]
+            &[&[], &["yue"], &["yue", "cmn"], &["yue", "cmn", "hak"]]
         } else {
             &[&[]]
         };
@@ -97,8 +97,9 @@ fn every_shape() -> Vec<TagCase> {
                         &["rozaj"][..],
                         &["rozaj", "biske"][..],
                         &["1901"][..],
+                        &["variants"][..],
                     ] {
-                        for extension in [&[][..], &["a", "bbb"][..]] {
+                        for extension in [&[][..], &["a", "bb"][..], &["a", "bbbbbbbb"][..]] {
                             for private in [&[][..], &["x", "pig"][..]] {
                                 let mut parts = vec![language];
                                 parts.extend_from_slice(extlang);
@@ -124,7 +125,7 @@ fn every_tag_the_grammar_admits_parses_into_the_subtags_it_was_built_from() {
     let cases = every_shape();
     assert_eq!(
         cases.len(),
-        8 * 2 * 3 * 4 * 2 * 2,
+        (2 * 4 + 3) * 2 * 3 * 5 * 3 * 2,
         "the sweep is not closed"
     );
 
@@ -239,7 +240,19 @@ fn every_defect_a_tag_can_carry_has_a_case() {
         ("e-GB", TagDefect::PrimaryLanguage),
         ("1en", TagDefect::PrimaryLanguage),
         ("en-GB-Latn", TagDefect::Misplaced),
+        // Positions the ABNF gives no second subtag, and a fourth `extlang`.
+        ("en-Latn-Cyrl", TagDefect::Misplaced),
+        ("en-GB-US", TagDefect::Misplaced),
+        ("en-aaa-bbb-ccc-ddd", TagDefect::Misplaced),
+        // A region is two letters or three digits, and nothing between.
+        ("en-12", TagDefect::Misplaced),
+        ("en-1a", TagDefect::Misplaced),
+        ("en-1ab", TagDefect::Misplaced),
+        ("en-12a", TagDefect::Misplaced),
         ("en-a", TagDefect::DanglingSingleton),
+        // An extension's subtags are two to eight characters.
+        ("en-a-b", TagDefect::DanglingSingleton),
+        ("en-a-b-cc", TagDefect::DanglingSingleton),
         ("x", TagDefect::DanglingSingleton),
     ];
 
@@ -642,6 +655,18 @@ fn an_offer_marker_deriving_nothing_leaves_both_types_clone_debug_and_eq() {
         format!("{localized:?}"),
         r#"Localized { body: "Bonjour", language: "fr" }"#
     );
+}
+
+/// One choice is made and stated: the tag the producer was handed is the one
+/// the response reports.
+#[test]
+fn a_localized_response_states_the_tag_its_body_was_produced_in() {
+    for (field, expected) in [("fr", "fr"), ("de-AT", "de"), ("ja", "en")] {
+        let localized = AcceptLanguage::<Supported>::parse(field).respond_with(|tag| tag);
+
+        assert_eq!(localized.language(), expected, "{field}");
+        assert_eq!(localized.into_inner(), expected, "{field}");
+    }
 }
 
 #[test]
