@@ -869,11 +869,11 @@ pub(in crate::server) mod linger {
     /// by a handler past its response or past an upgrade, names a number the
     /// connection no longer has.
     #[derive(Default)]
-    pub(super) struct Exchange(AtomicUsize);
+    pub(in crate::server) struct Exchange(AtomicUsize);
 
     impl Exchange {
         /// The exchange a request just read belongs to.
-        fn current(&self) -> usize {
+        pub(in crate::server) fn current(&self) -> usize {
             self.0.load(Ordering::Relaxed)
         }
 
@@ -886,7 +886,7 @@ pub(in crate::server) mod linger {
         }
 
         /// Marks `exchange` unread, where the connection is still in it.
-        fn mark(&self, exchange: usize) {
+        pub(in crate::server) fn mark(&self, exchange: usize) {
             let _ = self.0.compare_exchange(
                 exchange,
                 exchange | 1,
@@ -895,7 +895,7 @@ pub(in crate::server) mod linger {
             );
         }
 
-        fn is_unread(&self) -> bool {
+        pub(in crate::server) fn is_unread(&self) -> bool {
             self.0.load(Ordering::Acquire) & 1 == 1
         }
     }

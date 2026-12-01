@@ -3147,19 +3147,27 @@ async fn a_listener_that_stops_accepting_drains_what_it_accepted() {
 }
 
 /// The deregistration delay is a signal's: a server that can accept nothing
-/// has no reason to hold its load balancer's traffic, and ends at once.
+/// has no reason to hold its load balancer's traffic, so the drain of what it
+/// accepted, and its timeout, begin at once.
 #[cfg(all(target_os = "linux", feature = "http1"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_listener_that_stops_accepting_waits_out_no_deregistration_delay() {
+    let (service, started, _release) = blocking_service();
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .expect("loopback listener binds");
+    let address = listener.local_addr().expect("a bound listener");
     let handle = listener.try_clone().expect("listener duplicates");
     let server = tokio::spawn(
-        crate::server::Server::new(test_service())
+        crate::server::Server::new(service)
             .listener(listener)
             .deregistration_delay(std::time::Duration::from_secs(3600))
+            .shutdown_timeout(std::time::Duration::from_millis(200))
             .serve(),
     );
+    let client = tokio::task::spawn_blocking(move || request_http1(address));
+    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+        .await
+        .expect("the request reaches the handler");
 
     break_listener(&handle);
     tokio::time::timeout(std::time::Duration::from_secs(5), server)
@@ -3167,6 +3175,7 @@ async fn a_listener_that_stops_accepting_waits_out_no_deregistration_delay() {
         .expect("a failed listener drains at once")
         .expect("server task joins")
         .expect_err("the failed listener is reported");
+    client.await.expect("client task joins");
 }
 
 #[cfg(all(target_os = "linux", feature = "http1"))]
@@ -8660,6 +8669,85 @@ mod accepted_stream {
                     .expect("the connection task joins")
                     .expect("the connection ends cleanly");
             }
+        }
+    }
+
+    /// A response is flushed through to a stream that holds what it is
+    /// written, so a client of a connection kept alive is answered.
+    #[tokio::test(start_paused = true)]
+    async fn a_response_is_flushed_to_the_stream_accepted() {
+        for connection in [documentation_peer(), settled_on(b"http/1.1")] {
+            let (mut client, io) = tokio::io::duplex(64 * 1024);
+            let serving = tokio::spawn(
+                Server::new(test_service())
+                    .serve_io(tokio::io::BufWriter::new(io), connection)
+                    .expect("the default configuration is accepted"),
+            );
+            client
+                .write_all(b"GET / HTTP/1.1\r\nhost: example\r\n\r\n")
+                .await
+                .expect("the request is written");
+
+            let mut status = [0; 12];
+            let answered = client.read_exact(&mut status);
+            tokio::time::timeout(std::time::Duration::from_secs(1), answered)
+                .await
+                .expect("the response is not held back")
+                .expect("the status line is read");
+            assert_eq!(&status, b"HTTP/1.1 200");
+            serving.abort();
+        }
+    }
+
+    /// A handler reads the length its request declared, through whatever
+    /// wraps the body, and none where the body is chunked.
+    #[tokio::test]
+    async fn a_request_body_reports_the_length_it_declares() {
+        for (framing, body, expected) in [
+            ("content-length: 2", "ok", Some(2)),
+            ("transfer-encoding: chunked", "2\r\nok\r\n0\r\n\r\n", None),
+        ] {
+            let (sender, read) = tokio::sync::oneshot::channel();
+            let sender = std::sync::Mutex::new(Some(sender));
+            let document = kynos_openapi::Document::new(
+                kynos_openapi::SpecVersion::V3_1,
+                kynos_openapi::Info::new("Test", "1"),
+            );
+            let service: Service<()> = Service::new(document, move |request: Request| {
+                let length = http_body::Body::size_hint(request.body()).exact();
+                let sender = sender.lock().expect("one request").take().expect("one");
+                sender.send(length).expect("the length is waited for");
+                std::future::ready(Response::new(Body::empty()))
+            });
+            let (mut client, io) = tokio::io::duplex(64 * 1024);
+            let serving = tokio::spawn(
+                Server::new(service)
+                    .serve_io(io, documentation_peer())
+                    .expect("the default configuration is accepted"),
+            );
+            client
+                .write_all(
+                    format!("POST / HTTP/1.1\r\nhost: example\r\n{framing}\r\n\r\n{body}")
+                        .as_bytes(),
+                )
+                .await
+                .expect("the request is written");
+
+            let length = read.await.expect("the handler runs");
+            assert_eq!(length, expected, "{framing}");
+            serving.abort();
+        }
+    }
+
+    /// Marking an exchange already marked leaves it marked.
+    #[test]
+    fn an_exchange_is_marked_once_for_all() {
+        let exchange = crate::server::connection::linger::Exchange::default();
+        assert!(!exchange.is_unread());
+
+        for _ in 0..2 {
+            exchange.mark(exchange.current());
+            assert!(exchange.is_unread());
         }
     }
 
