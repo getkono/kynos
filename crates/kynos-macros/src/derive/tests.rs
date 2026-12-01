@@ -6884,8 +6884,9 @@ mod api_error {
         );
     }
 
-    /// One diagnostic site refuses nine keys, so the ledger's row on `base`
-    /// leaves the others unwitnessed; each must fire alone.
+    /// One diagnostic site refuses nine keys, and each must fire alone. The
+    /// ledger's row witnesses `base`, and the `slug` and `from` tests theirs;
+    /// these are the other six.
     #[test]
     fn a_subset_refuses_each_declaration_of_its_own_alone() {
         each_case_is_refused(
@@ -6896,14 +6897,12 @@ mod api_error {
                     "a type",
                     quote::quote!(type = "https://errors.example.com/lookup"),
                 ),
-                ("a slug", quote::quote!(slug = "lookup")),
                 (
                     "a constant member",
                     quote::quote!(extension(code = "lookup")),
                 ),
                 ("a description", quote::quote!(describe(404 = "Not found"))),
                 ("`transparent`", quote::quote!(transparent)),
-                ("`from`", quote::quote!(from)),
             ]
             .into_iter()
             .map(|(declares, key)| {
