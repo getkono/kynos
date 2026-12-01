@@ -19,6 +19,7 @@ Run as `mise run commits:gates:test`, or directly.
 
 import http.server
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -27,9 +28,10 @@ import threading
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import commit_gates
-from commits_test import hermetic_environment
+from commits_test import hermetic_environment, tool_directories
 
 ROOT = Path(__file__).resolve().parent.parent
 GATE_NAMES = [name for name, _ in commit_gates.GATES]
@@ -76,11 +78,7 @@ class RangeTestCase(unittest.TestCase):
         self.repository = self.directory / "repository"
         self.remote = self.directory / "remote.git"
         self.log = self.directory / "gates.log"
-        self.env = {
-            **hermetic_environment(),
-            "GATE_LOG": str(self.log),
-            "MISE_TRUSTED_CONFIG_PATHS": str(self.directory),
-        }
+        self.env = self.environment()
         self.git("init", "-q", "--bare", str(self.remote), cwd=self.directory)
         self.repository.mkdir()
         self.git("-c", "init.defaultBranch=master", "init", "-q", ".")
@@ -91,6 +89,13 @@ class RangeTestCase(unittest.TestCase):
         self.git("commit", "-q", "--no-verify", "-m", "chore: the base")
         self.base = self.head()
         self.git("push", "-q", "--no-verify", "origin", "master")
+
+    def environment(self):
+        return {
+            **hermetic_environment(),
+            "GATE_LOG": str(self.log),
+            "MISE_TRUSTED_CONFIG_PATHS": str(self.directory),
+        }
 
     def populate(self):
         """The base commit's files besides `SOURCE`: the stub gates."""
@@ -400,11 +405,14 @@ class ThePrePushHook(RangeTestCase):
         self.assertIsNone(self.remote_head("topic"))
         self.assertEqual(self.ran(), [])
 
-    def test_install_loads_the_hook_configuration_without_a_request(self):
-        # Whatever the configuration names by URL is answered with 200 and a
-        # body that is no zip, which hk dies on. An empty cache, because hk
-        # evaluates nothing it already holds and `populate`'s install filled
-        # the fixture's.
+    def assertInstallsWithoutARequest(self, **environment):
+        """`hooks:install` passes, naming nothing by URL that hk evaluates.
+
+        Whatever the configuration names by URL is answered with 200 and a
+        body that is no zip, which hk dies on. An empty cache, because hk
+        evaluates nothing it already holds and `populate`'s install filled
+        the fixture's.
+        """
         requested = []
 
         class Truncating(http.server.BaseHTTPRequestHandler):
@@ -422,11 +430,35 @@ class ThePrePushHook(RangeTestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
         run = self.install(
-            HK_CACHE_DIR=str(self.directory / "hk-cache-empty"),
-            HK_PKL_HTTP_REWRITE=f"https://=http://127.0.0.1:{server.server_port}/",
+            **{
+                **environment,
+                "HK_CACHE_DIR": str(self.directory / "hk-cache-empty"),
+                "HK_PKL_HTTP_REWRITE": f"https://=http://127.0.0.1:{server.server_port}/",
+            }
         )
         self.assertEqual(requested, [], f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}")
         self.assertPassed(run)
+
+    def test_install_loads_the_hook_configuration_without_a_request(self):
+        self.assertInstallsWithoutARequest()
+
+    def test_no_configuration_of_the_developers_own_reaches_the_fixture(self):
+        # hk evaluates the first of these it finds on every load, past its
+        # cache, and merges it into the repository's configuration.
+        package = "package://github.com/jdx/hk/releases/download/v1.53.0/hk@1.53.0"
+        for name in (".hkrc.pkl", ".config/hk/config.pkl"):
+            with self.subTest(name):
+                home = self.directory / name.replace("/", "-")
+                (home / name).parent.mkdir(parents=True)
+                (home / name).write_text(f'amends "{package}#/UserConfig.pkl"\n')
+                ambient = {
+                    **tool_directories(),
+                    "HOME": str(home),
+                    "XDG_CONFIG_HOME": str(home / ".config"),
+                }
+                with mock.patch.dict(os.environ, ambient):
+                    environment = self.environment()
+                self.assertInstallsWithoutARequest(**environment)
 
     def test_install_loads_the_vendored_configuration(self):
         # hk ignores an `amends` naming no file, and would run on without the
