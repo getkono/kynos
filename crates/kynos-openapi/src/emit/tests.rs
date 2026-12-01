@@ -162,6 +162,7 @@ mod unrecognised {
                     }],
                     "post": {
                         "planted": 1,
+                        "servers": [{"url": "https://orders.example.com", "planted": 1}],
                         "externalDocs": {"url": "https://example.com", "planted": 1},
                         "requestBody": {
                             "planted": 1,
@@ -256,6 +257,7 @@ mod unrecognised {
             "#/paths/~1orders~1{id}".to_owned(),
             "#/paths/~1orders~1{id}/parameters/0".to_owned(),
             operation.to_owned(),
+            format!("{operation}/servers/0"),
             format!("{operation}/externalDocs"),
             format!("{operation}/requestBody"),
             body.clone(),
@@ -1859,9 +1861,37 @@ mod serialized_schema {
         ]
     }
 
+    /// More cases: what an array holds, and where a member is a keyword rather
+    /// than a name.
+    fn nested_cases() -> Vec<(Value, Vec<&'static str>)> {
+        vec![
+            (
+                json!({"x-vendor": [{"xml": {"nodeType": "x"}}]}),
+                vec!["x-vendor/0/xml/nodeType"],
+            ),
+            // A keyword holding one schema holds keywords, not names, so the
+            // instance data there is not read.
+            (
+                json!({"items": {
+                    "default": {"xml": {"nodeType": "element"}},
+                    "xml": {"nodeType": "element"}
+                }}),
+                vec!["items/xml/nodeType"],
+            ),
+            // A property named like a name map is still one schema.
+            (
+                json!({"properties": {"properties": {
+                    "default": {"xml": {"nodeType": "element"}},
+                    "xml": {"nodeType": "element"}
+                }}}),
+                vec!["properties/properties/xml/nodeType"],
+            ),
+        ]
+    }
+
     #[test]
     fn each_serialized_construct_is_reported_where_and_in_the_order_it_was() {
-        for (schema, expected) in cases() {
+        for (schema, expected) in cases().into_iter().chain(nested_cases()) {
             let expected: Vec<String> = expected
                 .iter()
                 .map(|pointer| format!("#/components/schemas/S/{pointer}"))

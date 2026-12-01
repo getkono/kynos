@@ -9,7 +9,7 @@ use crate::{
     },
     schema::{
         ParamValue, Schema,
-        constraints::{Pointer, Violations},
+        constraints::{ConstraintProblem, Pointer, Violations},
         registry::Registry,
     },
 };
@@ -367,4 +367,82 @@ fn a_lone_value_refuses_a_template_without_exactly_one_variable() {
             "{template}"
         );
     }
+}
+
+/// The `type` of each problem `Path<T>` declares at 400 for a broken bound.
+fn named_problems<T: PathInput<Binding: PathBinding<T>>>() -> Vec<String> {
+    let template = kynos_openapi::PathTemplate::parse("/a/{name}").expect("a valid template");
+    let mut registry = Registry::new();
+    let mut operation = OperationCx::at(&mut registry, &template, OperationIdCase::AsWritten);
+    Path::<T>::describe(&mut operation);
+    let responses = operation.finish().responses.responses;
+    let response = responses
+        .get("400")
+        .and_then(kynos_openapi::RefOr::as_item)
+        .expect("an inline 400");
+    let response = serde_json::to_value(response).expect("a response serializes");
+    let schema = &response["content"]["application/problem+json"]["schema"];
+    schema["oneOf"]
+        .as_array()
+        .map_or_else(|| std::slice::from_ref(schema), Vec::as_slice)
+        .iter()
+        .filter_map(|branch| branch["allOf"][1]["properties"]["type"]["const"].as_str())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A path declares the problem its bounds answer with, whether the group
+/// names it or the one value's type does.
+#[test]
+fn a_path_declares_the_problem_a_broken_bound_answers_with() {
+    const NAMED: ConstraintProblem = ConstraintProblem::of_type("https://errors.example.com/named");
+
+    struct Grouped;
+
+    impl PathParams for Grouped {
+        const NAMES: &'static [&'static str] = &["name"];
+
+        fn constraint_problems() -> Vec<ConstraintProblem> {
+            vec![NAMED]
+        }
+    }
+
+    impl DecodePath for Grouped {
+        fn decode(_: &[(&str, &str)]) -> Result<Self, PathRejection> {
+            unreachable!("nothing is decoded")
+        }
+    }
+
+    impl PathInput for Grouped {
+        type Binding = super::Named<Self>;
+    }
+
+    struct Value;
+
+    impl Schema for Value {
+        const CONSTRAINT_PROBLEM: Option<ConstraintProblem> = Some(NAMED);
+
+        fn schema(registry: &mut Registry) -> kynos_openapi::Schema {
+            registry.resolve::<u32>()
+        }
+    }
+
+    impl std::str::FromStr for Value {
+        type Err = std::convert::Infallible;
+
+        fn from_str(_: &str) -> Result<Self, Self::Err> {
+            unreachable!("nothing is decoded")
+        }
+    }
+
+    impl std::fmt::Display for Value {
+        fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            unreachable!("nothing is encoded")
+        }
+    }
+
+    impl ParamValue for Value {}
+
+    assert_eq!(named_problems::<Grouped>(), [NAMED.type_uri]);
+    assert_eq!(named_problems::<Value>(), [NAMED.type_uri]);
 }

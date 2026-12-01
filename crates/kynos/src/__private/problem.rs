@@ -345,8 +345,8 @@ const fn first_sighting(parts: &[&[u16]], part: usize, index: usize) -> bool {
 /// and the second, one autoref later, where `E` is only `Display`.
 pub struct Failed<'a, E: ?Sized>(pub &'a E);
 
-impl<E: ?Sized> core::fmt::Debug for Failed<'_, E> {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl<E: ?Sized> std::fmt::Debug for Failed<'_, E> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.debug_struct("Failed").finish_non_exhaustive()
     }
 }

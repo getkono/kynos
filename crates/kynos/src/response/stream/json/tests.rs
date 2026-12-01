@@ -19,7 +19,7 @@ use crate::{
         body::json_lines::{JsonLines, JsonSeq, records::Records},
     },
     http::{Request, Response, header},
-    response::{IntoResponse, stream::records::RecordBuffer},
+    response::{IntoResponse, Responses, stream::records::RecordBuffer},
     schema::{Schema, registry::Registry},
 };
 
@@ -206,6 +206,79 @@ fn each_record_of_a_stream_is_written_whole_and_alone() {
     assert_eq!(&third[third.len() - 2..], b"\"\n");
     assert!(third[2..third.len() - 2].iter().all(|&byte| byte == b'x'));
     assert_eq!(&fourth[..], b"\x1e{\"at\":4}\n");
+}
+
+/// A block is 4 KiB and shared: the records that fit in one lie end to end in
+/// it, so a stream of small records allocates once per block rather than once
+/// per record.
+#[test]
+fn small_records_share_one_block() {
+    let mut records = RecordBuffer::new();
+    let written: Vec<Bytes> = (0..15)
+        .map(|_| {
+            records
+                .record(|block| {
+                    block.extend_from_slice(&[b'x'; 256]);
+                    Ok::<(), std::convert::Infallible>(())
+                })
+                .expect("a write into memory succeeds")
+        })
+        .collect();
+
+    for (index, pair) in written.windows(2).enumerate() {
+        assert_eq!(
+            pair[0].as_ptr_range().end,
+            pair[1].as_ptr_range().start,
+            "record {} left the block its neighbour is in",
+            index + 1
+        );
+    }
+}
+
+/// A serializer may call `write` as well as `write_all`, and loop on what it
+/// returns: every octet is taken at once.
+#[test]
+fn a_record_takes_every_octet_of_a_write() {
+    use std::io::Write as _;
+
+    let mut record = bytes::BytesMut::new();
+    let taken = super::Appending(&mut record)
+        .write(b"{\"at\":1}")
+        .expect("a write into memory succeeds");
+
+    assert_eq!(taken, 8);
+    assert_eq!(&record[..], b"{\"at\":1}");
+}
+
+/// Both types describe one 200 whose content is a sequence of the item under
+/// their own media type.
+#[test]
+fn each_framing_describes_the_sequence_it_writes() {
+    let mut registry = Registry::new();
+    let item = registry.resolve::<Reading>();
+
+    for (media_type, responses) in [
+        (
+            "application/x-ndjson",
+            <JsonLines<Items<Reading>> as Responses>::responses(&mut registry),
+        ),
+        (
+            "application/json-seq",
+            <JsonSeq<Items<Reading>> as Responses>::responses(&mut registry),
+        ),
+    ] {
+        assert_eq!(
+            responses,
+            kynos_openapi::Responses::new().with(
+                200,
+                kynos_openapi::Response::with_content(
+                    "OK",
+                    media_type,
+                    kynos_openapi::MediaType::sequential(item.clone()),
+                ),
+            ),
+        );
+    }
 }
 
 /// The two halves of the codec agree: a response body read back through the

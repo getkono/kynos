@@ -308,6 +308,20 @@ async fn a_watched_failed_body_reports_an_interruption() {
     assert_eq!(reports.taken(), vec![Delivery::Interrupted]);
 }
 
+/// Each chunk is a frame of its own, in order, which is what lets a fuzz target
+/// choose where a transport splits a body; its bytes alone would not show it.
+#[tokio::test]
+async fn a_body_of_chunks_yields_each_as_one_frame_in_order() {
+    let chunks = [Bytes::from_static(b"ab"), Bytes::from_static(b"c")];
+    let mut body = Body::from_chunks(chunks.to_vec());
+
+    for chunk in chunks {
+        let frame = body.frame().await.expect("a frame").expect("no failure");
+        assert_eq!(frame.into_data().ok(), Some(chunk));
+    }
+    assert!(body.frame().await.is_none());
+}
+
 /// A body that failed was not delivered, however far it was read: a request
 /// that failed part-way and is echoed back as a response must not report the
 /// response as complete, or `Observer::on_disconnect` never fires for it.

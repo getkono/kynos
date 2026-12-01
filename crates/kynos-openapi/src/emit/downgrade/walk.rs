@@ -597,3 +597,6 @@ fn value_may_hold(value: &Value) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests;

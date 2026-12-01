@@ -112,7 +112,8 @@ pub(crate) fn split_doc(texts: &[String]) -> (Option<String>, Option<String>) {
     let lines = doc_markdown(texts);
     let first_blank = lines.iter().position(|line| line.is_empty());
     let (summary, rest) = match first_blank {
-        Some(index) => (&lines[..index], &lines[index + 1..]),
+        // The blank line leads the rest, which is trimmed of it below.
+        Some(index) => lines.split_at(index),
         None => (&lines[..], &[][..]),
     };
 
