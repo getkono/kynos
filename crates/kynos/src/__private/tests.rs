@@ -828,9 +828,11 @@ fn a_parameter_default_is_typed_by_its_schema() {
         (one(SchemaType::Integer), "-3", json!(-3)),
         (one(SchemaType::Number), "0.5", json!(0.5)),
         (one(SchemaType::Number), "NaN", json!("NaN")),
+        (one(SchemaType::Boolean), "true", json!(true)),
         (one(SchemaType::Boolean), "false", json!(false)),
         (one(SchemaType::String), "50", json!("50")),
         (one(SchemaType::String), "true", json!("true")),
+        (one(SchemaType::String), "false", json!("false")),
         (
             typed(Some(TypeSet::Many(vec![
                 SchemaType::String,
@@ -848,4 +850,23 @@ fn a_parameter_default_is_typed_by_its_schema() {
         };
         assert_eq!(object.default, Some(expected), "{text}");
     }
+}
+
+/// A constant a fixed header value is named by is the value it carries.
+#[test]
+fn a_fixed_header_value_is_the_constant_given() {
+    assert_eq!(crate::__private::header::fixed_value("v 1"), "v 1");
+}
+
+/// A type with no serde is probed as writing and reading nothing, which is not
+/// the JSON `null` nor the successful read a type with serde may answer.
+#[test]
+fn a_type_without_serde_is_probed_as_neither_written_nor_read() {
+    use crate::__private::string_form::{Serde, Unread as _, Unwritten as _};
+
+    struct Plain;
+
+    let probe = Serde(&Plain);
+    assert_eq!((&probe).written(), None);
+    assert_eq!((&probe).reads("text"), None);
 }
