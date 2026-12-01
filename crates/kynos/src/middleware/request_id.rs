@@ -121,7 +121,7 @@ impl RequestIdSource for Random {
         let n = self.next.fetch_add(1, Ordering::Relaxed);
         let [high, low] = self.halves(n);
 
-        Digits::<32>::value::<16>(u128::from(high) << 64 | u128::from(low), 32)
+        Digits::<32>::value::<16>((u128::from(high) << 64) + u128::from(low), 32)
     }
 }
 
@@ -319,6 +319,8 @@ impl<C: Sync> crate::extract::FromRequestParts<C> for Option<AssignedId> {
 /// Nothing: the header the identifier arrives in is the covering
 /// `RequestId`'s to describe, and reading it uncovered reads `None`.
 impl crate::extract::describe::Describe for Option<AssignedId> {
+    // Its one mutant is an empty body, which is what this body amounts to.
+    #[cfg_attr(test, mutants::skip)]
     fn describe(operation: &mut crate::router::operation::OperationCx<'_>) {
         let _ = operation;
     }

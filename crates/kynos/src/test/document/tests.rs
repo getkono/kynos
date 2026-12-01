@@ -137,6 +137,25 @@ fn a_long_side_is_counted_past_the_limit() {
     assert!(diff.ends_with("\n-... 10 more lines\n \n"), "{diff}");
 }
 
+/// A side exactly the limit long is printed whole, with nothing counted past
+/// it.
+#[test]
+fn a_side_of_exactly_the_limit_is_shown_whole() {
+    let diff = line_diff(&"x\n".repeat(super::SHOWN), "");
+    assert_eq!(diff.matches("\n-x").count(), super::SHOWN);
+    assert!(!diff.contains("more lines"), "{diff}");
+}
+
+/// Only a file that is not there is a missing one. What cannot be read for any
+/// other reason, here a directory, is reported as that, rather than as a
+/// document to be written over it.
+#[test]
+#[should_panic(expected = "could not be read")]
+fn a_file_that_cannot_be_read_is_not_a_missing_one() {
+    let document = Document::new(SpecVersion::V3_1, Info::new("Orders", "1.0.0"));
+    check(Path::new(env!("CARGO_MANIFEST_DIR")), None, None, &document);
+}
+
 /// Every way the assertion fails is reported at the test's own line, not
 /// inside kynos: the document without a canonical form, the variable, the
 /// relative path, the read, the write, and the difference.

@@ -278,11 +278,9 @@ fn cookie_date(text: &str) -> Option<SystemTime> {
         u8::try_from(day).ok()?,
     )?;
     let seconds = days * 86_400 + i64::from(hour * 3600 + minute * 60 + second);
-    let offset = Duration::from_secs(seconds.unsigned_abs());
-    if seconds < 0 {
-        SystemTime::UNIX_EPOCH.checked_sub(offset)
-    } else {
-        SystemTime::UNIX_EPOCH.checked_add(offset)
+    match u64::try_from(seconds) {
+        Ok(after) => SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(after)),
+        Err(_) => SystemTime::UNIX_EPOCH.checked_sub(Duration::from_secs(seconds.unsigned_abs())),
     }
 }
 

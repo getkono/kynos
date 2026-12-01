@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use ::http::uri::Authority;
 
 use super::{TrustedHosts, UntrustedHostReason, canonical, is_loopback};
@@ -25,6 +27,34 @@ fn decision(hosts: &TrustedHosts, host: Option<&str>) -> Result<(), UntrustedHos
 /// Whether [`decision`] admits a request naming `host` in `Host`.
 fn admits_host(hosts: &TrustedHosts, host: &str) -> bool {
     decision(hosts, Some(host)).is_ok()
+}
+
+/// A host already in its canonical spelling is kept as it was given, so a
+/// `'static` one costs no allocation; any other is stored as it is compared.
+#[test]
+fn a_canonical_host_is_kept_as_it_was_given() {
+    let hosts = TrustedHosts::new()
+        .allow("api.example.com")
+        .allow("API.Example.com.");
+
+    let [given, rewritten] = &hosts.hosts[..] else {
+        panic!("two hosts were allowed: {hosts:?}");
+    };
+    assert!(matches!(given, Cow::Borrowed("api.example.com")));
+    assert_eq!(rewritten, "api.example.com");
+}
+
+/// A log line says what was wrong with the authority, one sentence a reason.
+#[test]
+fn every_reason_prints_what_was_wrong_with_the_authority() {
+    for (reason, says) in [
+        (UntrustedHostReason::NoAuthority, "no authority"),
+        (UntrustedHostReason::Malformed, "does not parse"),
+        (UntrustedHostReason::NotAllowed, "does not answer for"),
+    ] {
+        let printed = reason.to_string();
+        assert!(printed.contains(says), "{reason:?}: {printed}");
+    }
 }
 
 /// Every host a configuration naming one host and loopback decides, and what

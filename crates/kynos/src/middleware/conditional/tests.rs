@@ -1,7 +1,9 @@
 use super::{NotModified, Preconditions, matched};
 use crate::{
-    extract::params::header::DecodeHeaders,
+    extract::params::header::{DecodeHeaders, HeaderParams},
     http::{HeaderMap, HeaderValue, header},
+    openapi::model::parameter::ParameterIn,
+    schema::registry::Registry,
 };
 
 /// The tags `read`'s condition lists, or `None` for `*`.
@@ -40,6 +42,25 @@ fn headers(fields: &[(&crate::http::HeaderName, &str)]) -> HeaderMap {
 /// A request head carrying one `If-None-Match`.
 fn precondition(value: &str) -> Preconditions {
     preconditions(&[value])
+}
+
+/// A precondition read is a precondition described: an operation extracting
+/// `Preconditions` declares the one field they read.
+#[test]
+fn the_preconditions_declare_the_field_they_read() {
+    let parameters = Preconditions::parameters(&mut Registry::default());
+
+    let [parameter] = &parameters[..] else {
+        panic!("one field is read: {parameters:?}");
+    };
+    assert_eq!(parameter.name, "If-None-Match");
+    assert_eq!(parameter.location, ParameterIn::Header);
+    assert_ne!(parameter.required, Some(true), "a precondition is optional");
+    assert!(
+        Preconditions::NAMES
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&parameter.name))
+    );
 }
 
 /// A comma inside a tag belongs to the tag.

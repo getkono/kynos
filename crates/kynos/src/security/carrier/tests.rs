@@ -51,6 +51,7 @@ fn a_bearer_token_is_everything_after_the_scheme() {
     let token = bearer(&head).require().expect("present");
 
     assert_eq!(token.as_str(), "eyJhbGciOiJIUzI1NiJ9.e30.sig");
+    assert_eq!(token.into_inner(), "eyJhbGciOiJIUzI1NiJ9.e30.sig");
 }
 
 /// RFC 9110 section 11.1 makes the scheme name case-insensitive.
