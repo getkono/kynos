@@ -1,0 +1,17 @@
+{
+  "name": "hk",
+  "packageUri": "package://pkg.pkl-lang.org/github.com/jdx/hk@1.53.0",
+  "version": "1.53.0",
+  "packageZipUrl": "https://github.com/jdx/hk/releases/download/v1.53.0/hk@1.53.0.zip",
+  "packageZipChecksums": {
+    "sha256": "602a0c768cef9d3558f5e6ba534b8018929a52ef71c7018d94b804dd195c821e"
+  },
+  "dependencies": {},
+  "sourceCodeUrlScheme": "https://github.com/jdx/hk/blob/1.53.0/pkl%{path}#%{line}-%{endLine}",
+  "sourceCode": "https://github.com/jdx/hk",
+  "license": "MIT",
+  "authors": [
+    "jdx <216188+jdx@users.noreply.github.com>"
+  ],
+  "description": "pkl code for hk"
+}
