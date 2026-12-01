@@ -406,9 +406,6 @@ struct AnyOpaque {
 
 impl<'doc> Visit<'doc> for AnyOpaque {
     /// Once one is found, nothing further is looked at.
-    // Not mutated: the answer only ends the walk early. `found` is never
-    // cleared, so walking on finds the same.
-    #[cfg_attr(test, mutants::skip)]
     fn path_item(&mut self, _at: At<'_>, _item: &'doc PathItem, _path: Option<&'doc str>) -> bool {
         !self.found
     }

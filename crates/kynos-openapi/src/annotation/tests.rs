@@ -2,8 +2,8 @@ use serde_json::json;
 
 use crate::{
     annotation::{
-        NOT_AUTHORITATIVE_ANNOTATION, OPAQUE_OPERATION_ANNOTATION, OPAQUE_ROUTES_ANNOTATION,
-        Opaque, OpaqueReason, OpaqueRoute,
+        AnyOpaque, NOT_AUTHORITATIVE_ANNOTATION, OPAQUE_OPERATION_ANNOTATION,
+        OPAQUE_ROUTES_ANNOTATION, Opaque, OpaqueReason, OpaqueRoute,
     },
     model::{
         callback::Callback,
@@ -13,6 +13,8 @@ use crate::{
         paths::{item::PathItem, method::Method, operation::Operation, template::PathTemplate},
         reference::RefOr,
     },
+    pointer::At,
+    visit::Visit,
 };
 
 fn document() -> Document {
@@ -232,6 +234,22 @@ fn a_marked_webhook_operation_counts() {
     );
 
     assert!(!document.is_authoritative());
+}
+
+/// One marked operation settles the answer, so no Path Item after it is
+/// walked; until then each one is.
+#[test]
+fn the_search_for_a_mark_stops_at_the_first() {
+    let item = PathItem::new();
+    let mut search = AnyOpaque::default();
+    assert!(search.path_item(At::ROOT, &item, Some("/orders")));
+
+    let mut marked = Operation::new("listOrders");
+    Opaque::new(OpaqueReason::UntypedLayer)
+        .apply_to(&mut marked)
+        .expect("nothing to conflict with");
+    search.operation(At::ROOT, &item, &marked);
+    assert!(!search.path_item(At::ROOT, &item, Some("/users")));
 }
 
 #[test]
