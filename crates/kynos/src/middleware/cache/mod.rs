@@ -484,15 +484,15 @@ fn primary_key<'a>(
     }
 }
 
-/// Whether `method` is safe, so its response invalidates nothing under RFC 9111
-/// section 4.4.
-///
 /// Whether the request alone leaves storing its response open, which is what
 /// decides whether a miss keeps the request's fields.
 fn may_store(method: &http::Method, requested: freshness::Requested) -> bool {
     freshness::storable_method(method) && !requested.forbids_storing()
 }
 
+/// Whether `method` is safe, so its response invalidates nothing under RFC 9111
+/// section 4.4.
+///
 /// RFC 9110 section 9.2.1's `GET`, `HEAD`, `OPTIONS` and `TRACE`, and `QUERY`,
 /// which RFC 10008 section 5.1 registers as safe. Kept here rather than read
 /// from [`http::Method::is_safe`], whose answer for `QUERY` changed in `http`
