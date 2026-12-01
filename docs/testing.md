@@ -701,7 +701,11 @@ clone, a CI runner and every fixture each made the request.
 against a server giving that answer and asserts it was never asked. `mise run
 references:verify` holds the copy to its digests, to the hk version `mise.toml`
 pins, and to being what `hk.pkl` amends, since hk ignores an `amends` naming no
-file.
+file. That holds for what the repository commits. A developer's own
+`~/.hkrc.pkl` or `~/.config/hk/config.pkl` is evaluated on every load too, and
+one amending a URL makes the request again in their hooks. Neither reaches the
+suites, which give hk a home and a cache of their own: without one, an entry any
+other checkout cached under the same content key would answer for the fixture.
 
 ## Mutation testing
 

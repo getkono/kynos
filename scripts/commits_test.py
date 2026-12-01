@@ -105,6 +105,23 @@ def tool_directories():
     return {name: os.environ.get(name) or str(path) for name, path in located.items()}
 
 
+def isolated_environment(home):
+    """`hermetic_environment` with `home` for `HOME`, and hk's cache under it.
+
+    hk merges `~/.hkrc.pkl` or `$XDG_CONFIG_HOME/hk/config.pkl` into the
+    repository's configuration, and shares one cache between every project of a
+    user. `tool_directories` keeps the tools found.
+    """
+    return {
+        **hermetic_environment(),
+        "HOME": str(home),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_STATE_HOME": str(home / ".local/state"),
+        "HK_CACHE_DIR": str(home / ".cache/hk"),
+    }
+
+
 def declared_merge_guard():
     """The shell body `mise.toml` declares for `[tasks."commits:message"]`.
 
@@ -166,11 +183,16 @@ class GateTestCase(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.repository = Path(directory.name)
 
+        # Beside the repository rather than in it, so no commit stages it.
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = Path(home.name)
+
         self.env = self.environment()
         self.git("-c", "init.defaultBranch=main", "init", "-q", ".")
 
     def environment(self):
-        return hermetic_environment()
+        return isolated_environment(self.home)
 
     # -- the repositories -------------------------------------------------
 

@@ -31,7 +31,7 @@ from pathlib import Path
 from unittest import mock
 
 import commit_gates
-from commits_test import hermetic_environment, tool_directories
+from commits_test import hermetic_environment, isolated_environment, tool_directories
 
 ROOT = Path(__file__).resolve().parent.parent
 GATE_NAMES = [name for name, _ in commit_gates.GATES]
@@ -80,6 +80,7 @@ class RangeTestCase(unittest.TestCase):
         self.log = self.directory / "gates.log"
         self.env = self.environment()
         self.git("init", "-q", "--bare", str(self.remote), cwd=self.directory)
+        (self.directory / "home").mkdir()
         self.repository.mkdir()
         self.git("-c", "init.defaultBranch=master", "init", "-q", ".")
         self.git("remote", "add", "origin", str(self.remote))
@@ -92,7 +93,7 @@ class RangeTestCase(unittest.TestCase):
 
     def environment(self):
         return {
-            **hermetic_environment(),
+            **isolated_environment(self.directory / "home"),
             "GATE_LOG": str(self.log),
             "MISE_TRUSTED_CONFIG_PATHS": str(self.directory),
         }
@@ -301,9 +302,6 @@ class ThePrePushHook(RangeTestCase):
         self.write("scripts/commit_gates.py", (ROOT / "scripts/commit_gates.py").read_text())
         # Discovery stops here, so no `mise.toml` above the fixture merges in.
         self.env["MISE_CEILING_PATHS"] = str(self.directory)
-        # hk keys a configuration with no remote part by content alone, so the
-        # developer's cache would answer for the fixture's.
-        self.env["HK_CACHE_DIR"] = str(self.directory / "hk-cache")
         self.assertPassed(self.install())
 
     def install(self, **extra):
