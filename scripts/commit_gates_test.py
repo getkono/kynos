@@ -17,11 +17,13 @@ missing, foreign, unexecutable and installed, through a linked worktree and
 Run as `mise run commits:gates:test`, or directly.
 """
 
+import http.server
 import json
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 import unittest
 from pathlib import Path
@@ -393,6 +395,33 @@ class ThePrePushHook(RangeTestCase):
         self.assertEqual(push.returncode, 0, push.stdout + push.stderr)
         self.assertIsNone(self.remote_head("topic"))
         self.assertEqual(self.ran(), [])
+
+    def test_install_loads_the_hook_configuration_without_a_request(self):
+        # Whatever the configuration names by URL is answered with 200 and a
+        # body that is no zip, which hk dies on. An empty cache, because hk
+        # evaluates nothing it already holds.
+        requested = []
+
+        class Truncating(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                requested.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"PK\x03\x04")
+
+            def log_message(self, *arguments):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Truncating)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        run = self.install(
+            HK_CACHE_DIR=str(self.directory / "hk-cache"),
+            HK_PKL_HTTP_REWRITE=f"https://=http://127.0.0.1:{server.server_port}/",
+        )
+        self.assertEqual(requested, [], f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}")
+        self.assertPassed(run)
 
     def test_install_refuses_to_replace_a_hook_it_did_not_write(self):
         hook = self.repository / ".git" / "hooks" / "pre-push"
