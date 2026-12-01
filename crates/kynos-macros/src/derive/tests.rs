@@ -6884,6 +6884,69 @@ mod api_error {
         );
     }
 
+    /// One diagnostic site refuses nine keys, and each must fire alone. The
+    /// ledger's row witnesses `base`, and the `slug` and `from` tests theirs;
+    /// these are the other six.
+    #[test]
+    fn a_subset_refuses_each_declaration_of_its_own_alone() {
+        each_case_is_refused(
+            [
+                ("a status", quote::quote!(status = 404)),
+                ("a title", quote::quote!(title = "User not found")),
+                (
+                    "a type",
+                    quote::quote!(type = "https://errors.example.com/lookup"),
+                ),
+                (
+                    "a constant member",
+                    quote::quote!(extension(code = "lookup")),
+                ),
+                ("a description", quote::quote!(describe(404 = "Not found"))),
+                ("`transparent`", quote::quote!(transparent)),
+            ]
+            .into_iter()
+            .map(|(declares, key)| {
+                case(
+                    declares,
+                    quote::quote!(
+                        #[problem(subset_of = ChunkRejection, #key)]
+                        enum HeadRejection {
+                            NotFound,
+                        }
+                    ),
+                    "so `subset_of` takes no `status`",
+                )
+            })
+            .collect(),
+            expand_inner,
+        );
+    }
+
+    /// A subset of several enums asserts, where it compiles, that each variant
+    /// answers alike in every one of them: the message each assertion would
+    /// fail with is in the expansion. What an assertion decides is held by
+    /// `ui/macros/api_error_subset_of_several_disagreeing.rs`.
+    #[test]
+    fn a_subset_asserts_each_variant_agrees_in_every_later_enum() {
+        let body = expansion(quote::quote!(
+            #[problem(subset_of = (PutError, LogError, HeadError))]
+            enum TitleError {
+                Missing,
+                Locked,
+            }
+        ));
+
+        for variant in ["Missing", "Locked"] {
+            for later in ["LogError", "HeadError"] {
+                let asserted = format!(
+                    "`TitleError::{variant}` answers with other statuses as `{later}` than as \
+                     `PutError`"
+                );
+                assert_eq!(body.matches(&asserted).count(), 1, "{asserted}: {body}");
+            }
+        }
+    }
+
     #[test]
     fn each_case_raises_the_diagnostic_it_names() {
         each_case_is_refused(ledger(), expand_inner);
