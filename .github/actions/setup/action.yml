@@ -24,10 +24,10 @@ runs:
     # First, so the steps below and the cache key read it too.
     # `MISE_HTTP_RETRIES` widens mise's default of 3 retries, which span a few
     # seconds, so a tool download outlasts a transient failure of its host; a
-    # persistent one still fails once they run out. mise retries a 5xx and a
-    # broken transfer, never a checksum mismatch: the relay below turns into a
-    # 502 what mise would otherwise save as the archive. Job-wide, since a
-    # task-scoped tool outside `[tools]` still downloads at task time.
+    # persistent one still fails once they run out. It covers a 408, a 429, a
+    # 5xx and a broken transfer, and not a checksum mismatch, which the install
+    # below retries. Job-wide, since a task-scoped tool outside `[tools]` still
+    # downloads at task time.
     - name: Set the build environment
       shell: bash
       env:
@@ -50,23 +50,38 @@ runs:
       shell: bash
       run: rustup toolchain install
 
-    # GitHub's asset CDN can answer a signed link with status 618, which mise
-    # takes for success; `relay.py` has the reason. Every release download goes
-    # through it, at task time too, so it runs until the job ends. Started with
-    # the image's own Python, since mise's is one of the downloads.
-    - name: Relay release downloads
-      shell: bash
-      env:
-        ACTION: ${{ github.action_path }}
-      run: |
-        IFS= read -r port < <(
-          nohup python3 -I "$ACTION/relay.py" 2> "$RUNNER_TEMP/relay.log"
-        )
-        pattern='regex:^https://github\\.com/([^/]+/[^/]+/releases/download/.+)$'
-        replacement="http://127.0.0.1:${port//[!0-9]/}/\$1"
-        echo "MISE_URL_REPLACEMENTS={\"$pattern\":\"$replacement\"}" >> "$GITHUB_ENV"
+    - name: Install mise, and restore its tools
+      id: mise
+      uses: jdx/mise-action@v4
+      with:
+        version: 2026.7.18
+        install: false
+        cache: true
 
+    # GitHub's asset CDN can answer a fresh download with status 618
+    # (`jwt:expired`) and an HTML page. mise counts only 4xx and 5xx as errors,
+    # so it saves the page as the archive, and the checksum refuses it. Hence up
+    # to three attempts: each fetches a refused archive anew, since mise deletes
+    # it, and keeps the tools already installed. Nothing left to install, as
+    # after a cache hit, downloads nothing.
     - name: Install tools
+      shell: bash
+      run: |
+        for attempt in 1 2 3; do
+          if mise install --locked; then
+            exit 0
+          fi
+          echo "::warning::mise install failed on attempt $attempt of 3; its error is above"
+          if [ "$attempt" -lt 3 ]; then
+            sleep $((attempt * 5))
+          fi
+        done
+        exit 1
+
+    # Only under `install: true` does the action save its cache, and only now
+    # can it export every tool's path. Both were done above on a cache hit.
+    - name: Save the installed tools
+      if: steps.mise.outputs.cache-hit != 'true'
       uses: jdx/mise-action@v4
       with:
         version: 2026.7.18
