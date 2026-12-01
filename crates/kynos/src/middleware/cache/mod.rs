@@ -300,7 +300,7 @@ where
                 .is_none_or(|routed| routed.secured);
             let requested = freshness::Requested::of(request.headers());
             let method = request.method().clone();
-            let storing = freshness::storable_method(&method) && !requested.forbids_storing();
+            let storing = may_store(&method, requested);
 
             // What outlives the request: the key, owned, where a store or an
             // invalidation may name it, and the request's fields where a store
@@ -482,6 +482,12 @@ fn primary_key<'a>(
                 .map_or_else(|| request.uri().path(), ::http::uri::PathAndQuery::as_str),
         ),
     }
+}
+
+/// Whether the request alone leaves storing its response open, which is what
+/// decides whether a miss keeps the request's fields.
+fn may_store(method: &http::Method, requested: freshness::Requested) -> bool {
+    freshness::storable_method(method) && !requested.forbids_storing()
 }
 
 /// Whether `method` is safe, so its response invalidates nothing under RFC 9111

@@ -1,10 +1,35 @@
 use std::{cmp::Ordering, collections::HashSet, fmt::Debug, hash::Hash, marker::PhantomData};
 
 use super::{
-    constant_time_eq,
+    Head, constant_time_eq,
     requirement::{AllOf, AnyOf},
     schemes::{Basic, Bearer, MutualTls},
 };
+use crate::{
+    extract::connection::Connection,
+    http::{HeaderValue, Request, body::Body, header},
+};
+
+/// What an authenticator reads beside the credential is the request's own:
+/// its header fields, and the connection where the server recorded one.
+#[test]
+fn a_head_lends_the_requests_own_fields_and_connection() {
+    let mut request = Request::new(Body::empty());
+    request
+        .headers_mut()
+        .insert(header::HOST, HeaderValue::from_static("api.example.com"));
+    let (mut parts, _) = request.into_parts();
+
+    let head = Head::new(&parts);
+    assert_eq!(head.headers(), &parts.headers);
+    assert!(head.connection().is_none(), "no server recorded one");
+
+    let peer = ([192, 0, 2, 1], 50_000).into();
+    let local = ([192, 0, 2, 2], 443).into();
+    parts.extensions.insert(Connection::from_peer(peer, local));
+    let connection = Head::new(&parts).connection().expect("one was recorded");
+    assert_eq!(connection.peer_addr(), Some(peer));
+}
 
 /// Agreement with `==`, swept over every way two short strings can differ.
 ///

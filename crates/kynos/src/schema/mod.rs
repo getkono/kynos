@@ -433,6 +433,8 @@ pub trait MapKey: Schema {
     /// is ECMA-262, as a field's is; one no check could enforce, or any
     /// without the `pattern` feature, refuses the router with
     /// [`Error::KeyPattern`](crate::Error::KeyPattern) when it is built.
+    // Its one mutant is `Default::default()`, which this is.
+    #[cfg_attr(test, mutants::skip)]
     #[must_use]
     fn key_constraints() -> constraints::Constraints {
         constraints::Constraints::default()

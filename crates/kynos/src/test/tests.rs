@@ -305,6 +305,25 @@ mod stalled_head {
     }
 }
 
+/// A listener bound to every address is reached at its family's loopback, on
+/// its own port, and one bound to an address is reached there.
+#[cfg(feature = "server")]
+#[test]
+fn only_an_unspecified_address_is_reached_at_loopback() {
+    for (bound, reached) in [
+        ("0.0.0.0:8080", "127.0.0.1:8080"),
+        ("[::]:8080", "[::1]:8080"),
+        ("127.0.0.2:8080", "127.0.0.2:8080"),
+        ("192.0.2.1:8080", "192.0.2.1:8080"),
+        ("[2001:db8::1]:8080", "[2001:db8::1]:8080"),
+    ] {
+        assert_eq!(
+            super::reachable(bound.parse().expect("an address")),
+            reached.parse().expect("an address")
+        );
+    }
+}
+
 /// What a client sets once seeds every request it begins, and what a request
 /// sets itself replaces it, read off the request `send` would assemble.
 mod defaults {
@@ -1207,7 +1226,20 @@ mod assertions {
     fn into_status_reads_both_ends_of_the_range() {
         assert_eq!(100.into_status(), StatusCode::CONTINUE);
         assert_eq!(999.into_status().as_u16(), 999);
-        assert_eq!(StatusCode::OK.into_status(), StatusCode::OK);
+        assert_eq!(
+            StatusCode::IM_A_TEAPOT.into_status(),
+            StatusCode::IM_A_TEAPOT
+        );
+    }
+
+    /// The response beneath is the one received, for a test that asserts on
+    /// what no accessor here reads.
+    #[test]
+    fn into_inner_hands_back_the_response_received() {
+        let response = received(StatusCode::CREATED, &[("x-a", "1")], b"made").into_inner();
+
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(response.headers()["x-a"], "1");
     }
 
     #[test]
@@ -2012,6 +2044,34 @@ mod assertions {
             assert_eq!(expires("leap-second"), None);
             assert_eq!(expires("no-such-day"), None);
             assert_eq!(expires("no-time"), None);
+        }
+
+        /// RFC 6265 section 5.1.1 step 5: the last hour, minute and second of
+        /// a day are read, and one past any of them is no date.
+        #[test]
+        fn expires_reads_to_the_last_second_of_a_day_and_no_further() {
+            let response = setting(&[
+                "last=x; Expires=Thu, 01 Jan 1970 23:59:59 GMT",
+                "hour=x; Expires=Thu, 01 Jan 1970 24:00:00 GMT",
+                "minute=x; Expires=Thu, 01 Jan 1970 00:60:00 GMT",
+                "second=x; Expires=Thu, 01 Jan 1970 00:00:60 GMT",
+                "evening=x; Expires=Thu, 01 Jan 1970 23:00:00 GMT",
+                "half=x; Expires=Thu, 01 Jan 1970 00:59:00 GMT",
+            ]);
+            let expires = |name| {
+                response
+                    .set_cookie(name)
+                    .unwrap_or_else(|| panic!("`{name}` is set"))
+                    .expires
+                    .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
+            };
+
+            for (name, seconds) in [("last", 86_399), ("evening", 82_800), ("half", 3_540)] {
+                assert_eq!(expires(name), Some(Duration::from_secs(seconds)), "{name}");
+            }
+            for name in ["hour", "minute", "second"] {
+                assert_eq!(expires(name), None, "{name}");
+            }
         }
 
         /// Of several fields naming one cookie, the last is the one a user

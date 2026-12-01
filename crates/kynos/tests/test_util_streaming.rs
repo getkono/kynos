@@ -150,6 +150,15 @@ async fn events_are_read_as_they_arrive_and_the_client_stays_usable() {
     }
 }
 
+/// The head is the one received, whichever status it names.
+#[tokio::test]
+async fn a_stream_reports_the_status_it_received() {
+    for (transport, client, _feed) in clients() {
+        let stream = client.get("/ping").send_streaming().await;
+        assert_eq!(stream.status(), StatusCode::NO_CONTENT, "{transport}");
+    }
+}
+
 /// Dropping the stream is a client hanging up: the operation's stream is
 /// released, which it was not while the test held the stream open.
 ///

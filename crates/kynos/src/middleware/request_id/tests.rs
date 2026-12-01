@@ -5,7 +5,14 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use super::{AssignedId, CorrelationHeaders, Counter, Digits, Random, RequestId, RequestIdSource};
+use kynos_openapi::{
+    Schema,
+    model::{parameter::ParameterIn, schema::types::SchemaType},
+};
+
+use super::{
+    AssignedId, CorrelationHeaders, Counter, Digits, Random, RequestId, RequestIdSource, XRequestId,
+};
 use crate::{
     extract::params::header::{EncodeHeaders, HeaderParams, UnencodableHeader},
     http::{HeaderName, HeaderValue, Request, Response, StatusCode, body::Body},
@@ -13,6 +20,7 @@ use crate::{
         Next,
         erased::{ErasedInterceptor, ErasedTerminal},
     },
+    schema::registry::Registry,
 };
 
 /// Answers with the identifier the request's `AssignedId` holds, under
@@ -135,6 +143,36 @@ fn an_identifier_is_text_only_where_it_is_visible_ascii() {
     );
     let opaque = HeaderValue::from_bytes(b"caf\xe9").expect("obs-text is a field value");
     assert_eq!(AssignedId(opaque).as_str(), None);
+}
+
+/// An operation extracting `XRequestId` declares the header it reads, a
+/// required string.
+#[test]
+fn the_default_group_declares_the_header_it_reads() {
+    let parameters = XRequestId::parameters(&mut Registry::default());
+
+    let [parameter] = &parameters[..] else {
+        panic!("one header is read: {parameters:?}");
+    };
+    assert_eq!(parameter.name, "X-Request-Id");
+    assert_eq!(parameter.location, ParameterIn::Header);
+    assert_eq!(parameter.required, Some(true));
+    assert_eq!(
+        parameter.schema(),
+        Some(&Schema::of_type(SchemaType::String))
+    );
+}
+
+/// The identifier is read from the interceptor that assigned it as it is from
+/// the identifier's own type, and is absent where none was assigned.
+#[test]
+fn a_request_id_reads_what_it_assigned() {
+    let mut request = Request::new(Body::empty());
+    assert_eq!(RequestId::of(&request), None);
+
+    let assigned = AssignedId(HeaderValue::from_static("r-1"));
+    request.extensions_mut().insert(assigned.clone());
+    assert_eq!(RequestId::of(&request), Some(&assigned));
 }
 
 /// A counter identifier is its count in decimal, with no leading zero, at

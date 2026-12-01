@@ -50,7 +50,7 @@ pub(super) fn decode(input: &str) -> Option<Vec<u8>> {
             if byte == b'=' {
                 break;
             }
-            accumulated = (accumulated << 6) | u32::from(sextet(byte)?);
+            accumulated = (accumulated << 6) + u32::from(sextet(byte)?);
             held += 6;
         }
 
