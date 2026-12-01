@@ -1320,6 +1320,63 @@ mod mixed_guards {
         assert_eq!(unguarded(&Router::<App>::new().group(guarded)), []);
         assert_eq!(unguarded(&Router::<App>::new().group(open)), []);
     }
+
+    /// An endpoint's own interceptor runs inside the whole of every scope's
+    /// chain, so a guard a router runs first admits before it however many of
+    /// that router's interceptors stand outside the point it chose.
+    #[test]
+    fn an_endpoints_own_key_is_inside_a_guard_run_after_the_routers_interceptors() {
+        use std::convert::Infallible;
+
+        use crate::{
+            __private::GuardType,
+            middleware::{Continued, Interceptor, Next},
+        };
+
+        /// Keys on what the guards it holds admitted.
+        struct Keyed(&'static [GuardType]);
+
+        impl Interceptor<App> for Keyed {
+            type Reads = ();
+            type Adds = ();
+            type Short = Infallible;
+
+            fn __reads_admitted(&self) -> Vec<GuardType> {
+                self.0.to_vec()
+            }
+
+            async fn intercept(
+                &self,
+                request: Request,
+                (): (),
+                _: &App,
+                next: Next<'_, App>,
+            ) -> Result<Continued, Infallible> {
+                Ok(next.run(request).await)
+            }
+        }
+
+        let keyed = || {
+            let guards = vec![GuardType::of::<Auth<Bearer>>()];
+            op!(Get, "/torrents", guarded).intercept(Keyed(guards.leak()))
+        };
+        let unseen = |violations: Vec<Violation<RouterError>>| {
+            violations
+                .into_iter()
+                .filter(|violation| matches!(violation.error, RouterError::GuardNotAhead { .. }))
+                .count()
+        };
+
+        let first = Router::<App>::new()
+            .intercept(Keyed(&[]))
+            .guard_first()
+            .mount(keyed());
+        assert_eq!(unseen(first.validate().expect("a describable router")), 0);
+
+        // The control: no scope runs the guard ahead of the endpoint's chain.
+        let never = Router::<App>::new().intercept(Keyed(&[])).mount(keyed());
+        assert_eq!(unseen(never.validate().expect("a describable router")), 1);
+    }
 }
 
 /// What a `HEAD` a `GET` describes keeps of the `GET`'s responses: every one,
@@ -2163,5 +2220,154 @@ mod shared_responses {
             &Response::new("ours")
         );
         assert_eq!(entry(&document, "/a", "502"), &reference("Status503"));
+    }
+}
+
+/// What counts as a reference to a response component when an interceptor's
+/// header is filed on it; `tests/description.rs` holds the rest of filing.
+mod referred_headers {
+    use kynos_openapi::{Document, Method, PathTemplate, Ref, RefOr, Response, Responses};
+
+    use super::Router;
+    use crate::{
+        extract::params::header::{EncodeHeaders, HeaderParams, UnencodableHeader},
+        http::{HeaderName, HeaderValue, Request},
+        middleware::stamp::Stamp,
+        router::{
+            endpoint::{Endpoint, set::Endpoints},
+            operation::OperationCx,
+        },
+    };
+
+    /// An operation declaring its 503 as a `$ref` to `Unavailable`.
+    struct Referring(Method, PathTemplate);
+
+    impl Endpoint<()> for Referring {
+        fn method(&self) -> Method {
+            self.0
+        }
+
+        fn path(&self) -> &PathTemplate {
+            &self.1
+        }
+
+        fn describe(&self, operation: &mut OperationCx<'_>) {
+            operation.set_operation_id(self.0.as_wire_str().to_lowercase());
+            operation.add_responses(
+                &Responses::new()
+                    .with_pattern(kynos_openapi::StatusPattern::Code(503), unavailable()),
+            );
+        }
+
+        fn call(&self, _: Request, (): &()) -> impl Future<Output = crate::http::Response> {
+            std::future::ready(crate::http::Response::default())
+        }
+    }
+
+    /// The field a covered operation's responses carry.
+    struct Deployment;
+
+    impl HeaderParams for Deployment {
+        const NAMES: &'static [&'static str] = &["x-deployment"];
+    }
+
+    impl EncodeHeaders for Deployment {
+        fn encode(&self) -> Result<Vec<(HeaderName, HeaderValue)>, UnencodableHeader> {
+            Ok(vec![(
+                HeaderName::from_static("x-deployment"),
+                HeaderValue::from_static("eu-1"),
+            )])
+        }
+    }
+
+    fn unavailable() -> RefOr<Response> {
+        RefOr::Ref(Ref::response("Unavailable"))
+    }
+
+    /// Declares the component every `$ref` here names.
+    fn declare(document: &mut Document) {
+        document.components.responses.insert(
+            "Unavailable".to_owned(),
+            RefOr::Item(Response::new("unavailable")),
+        );
+    }
+
+    /// `method` on `/shared`, answering as [`Referring`] declares.
+    fn shared(method: Method) -> Endpoints<()> {
+        let mut endpoints = Endpoints::new();
+        endpoints.push(Referring(
+            method,
+            PathTemplate::parse("/shared").expect("a usable path template"),
+        ));
+        endpoints
+    }
+
+    /// What `method` on `/shared` declares for its 503.
+    fn written(document: &Document, method: Method) -> &RefOr<Response> {
+        &document.paths.items["/shared"]
+            .operation(method)
+            .expect("a mounted operation")
+            .responses
+            .responses["503"]
+    }
+
+    /// The headers a response written in place declares.
+    fn headers(response: &RefOr<Response>) -> Vec<&str> {
+        response
+            .as_item()
+            .expect("a response written in place")
+            .headers
+            .keys()
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// A `HEAD` declared beside a `GET` is an operation of its own, under its
+    /// own chain: the `GET` being covered does not make it carry the header,
+    /// so neither it nor the component it refers to declares one.
+    #[test]
+    fn a_declared_head_is_not_covered_by_the_get_beside_it() {
+        let document = Router::<()>::new()
+            .merge(
+                Router::<()>::new()
+                    .intercept(Stamp::new(Deployment).expect("a fixed field"))
+                    .mount(shared(Method::Get)),
+            )
+            .mount(shared(Method::Head))
+            .map_openapi(declare)
+            .openapi()
+            .expect("a describable router");
+
+        assert_eq!(
+            headers(&document.components.responses["Unavailable"]),
+            [] as [&str; 0]
+        );
+        assert_eq!(written(&document, Method::Head), &unavailable());
+        assert_eq!(headers(written(&document, Method::Get)), ["x-deployment"]);
+    }
+
+    /// A reference is counted wherever the document writes it, an extension's
+    /// list included: what reads that one is not the covered operation, so
+    /// the component it names stays as written.
+    #[test]
+    fn a_reference_in_an_extensions_list_keeps_the_header_off_the_component() {
+        let document = Router::<()>::new()
+            .intercept(Stamp::new(Deployment).expect("a fixed field"))
+            .mount(shared(Method::Get))
+            .map_openapi(|document| {
+                declare(document);
+                document.extensions.insert(
+                    "x-fallbacks",
+                    serde_json::json!([{ "$ref": "#/components/responses/Unavailable" }]),
+                );
+            })
+            .openapi()
+            .expect("a describable router");
+
+        assert_eq!(
+            headers(&document.components.responses["Unavailable"]),
+            [] as [&str; 0]
+        );
+        assert_eq!(headers(written(&document, Method::Get)), ["x-deployment"]);
     }
 }
