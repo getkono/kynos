@@ -17,17 +17,21 @@ missing, foreign, unexecutable and installed, through a linked worktree and
 Run as `mise run commits:gates:test`, or directly.
 """
 
+import http.server
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import commit_gates
-from commits_test import hermetic_environment
+from commits_test import hermetic_environment, isolated_environment, tool_directories
 
 ROOT = Path(__file__).resolve().parent.parent
 GATE_NAMES = [name for name, _ in commit_gates.GATES]
@@ -74,12 +78,9 @@ class RangeTestCase(unittest.TestCase):
         self.repository = self.directory / "repository"
         self.remote = self.directory / "remote.git"
         self.log = self.directory / "gates.log"
-        self.env = {
-            **hermetic_environment(),
-            "GATE_LOG": str(self.log),
-            "MISE_TRUSTED_CONFIG_PATHS": str(self.directory),
-        }
+        self.env = self.environment()
         self.git("init", "-q", "--bare", str(self.remote), cwd=self.directory)
+        (self.directory / "home").mkdir()
         self.repository.mkdir()
         self.git("-c", "init.defaultBranch=master", "init", "-q", ".")
         self.git("remote", "add", "origin", str(self.remote))
@@ -89,6 +90,13 @@ class RangeTestCase(unittest.TestCase):
         self.git("commit", "-q", "--no-verify", "-m", "chore: the base")
         self.base = self.head()
         self.git("push", "-q", "--no-verify", "origin", "master")
+
+    def environment(self):
+        return {
+            **isolated_environment(self.directory / "home"),
+            "GATE_LOG": str(self.log),
+            "MISE_TRUSTED_CONFIG_PATHS": str(self.directory),
+        }
 
     def populate(self):
         """The base commit's files besides `SOURCE`: the stub gates."""
@@ -271,11 +279,11 @@ class AfterAPushEvent(RangeTestCase):
 class ThePrePushHook(RangeTestCase):
     """A real `git push`, refused or published by the hook `hooks:install` writes.
 
-    The fixture carries this repository's `hk.pkl` verbatim and the
-    `commits:gates` and `hooks:install` tasks as `mise.toml` declares them, and
-    installs its hooks by running the latter, so a hook left uninstalled,
-    pointed at another task, or reading `HEAD` rather than the refs git names
-    turns a case below the wrong colour.
+    The fixture carries this repository's `hk.pkl` verbatim, the configuration
+    under `.config/hk` it amends, and the `commits:gates` and `hooks:install`
+    tasks as `mise.toml` declares them, and installs its hooks by running the
+    latter, so a hook left uninstalled, pointed at another task, or reading
+    `HEAD` rather than the refs git names turns a case below the wrong colour.
     """
 
     def populate(self):
@@ -290,15 +298,19 @@ class ThePrePushHook(RangeTestCase):
             )
         self.write("mise.toml", "".join(stanzas))
         shutil.copy(ROOT / "hk.pkl", self.repository / "hk.pkl")
+        shutil.copytree(ROOT / ".config/hk", self.repository / ".config/hk")
         self.write("scripts/commit_gates.py", (ROOT / "scripts/commit_gates.py").read_text())
         # Discovery stops here, so no `mise.toml` above the fixture merges in.
         self.env["MISE_CEILING_PATHS"] = str(self.directory)
-        subprocess.run(
+        self.assertPassed(self.install())
+
+    def install(self, **extra):
+        return subprocess.run(
             ["mise", "run", "--quiet", "hooks:install"],
             cwd=self.repository,
-            env=self.env,
+            env={**self.env, **extra},
             capture_output=True,
-            check=True,
+            text=True,
         )
 
     def push(self, *refspecs):
@@ -391,16 +403,74 @@ class ThePrePushHook(RangeTestCase):
         self.assertIsNone(self.remote_head("topic"))
         self.assertEqual(self.ran(), [])
 
+    def assertInstallsWithoutARequest(self, **environment):
+        """`hooks:install` passes, naming nothing by URL that hk evaluates.
+
+        Whatever the configuration names by URL is answered with 200 and a
+        body that is no zip, which hk dies on. An empty cache, because hk
+        evaluates nothing it already holds and `populate`'s install filled
+        the fixture's.
+        """
+        requested = []
+
+        class Truncating(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                requested.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"PK\x03\x04")
+
+            def log_message(self, *arguments):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Truncating)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        run = self.install(
+            **{
+                **environment,
+                "HK_CACHE_DIR": str(self.directory / "hk-cache-empty"),
+                "HK_PKL_HTTP_REWRITE": f"https://=http://127.0.0.1:{server.server_port}/",
+            }
+        )
+        self.assertEqual(requested, [], f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}")
+        self.assertPassed(run)
+
+    def test_install_loads_the_hook_configuration_without_a_request(self):
+        self.assertInstallsWithoutARequest()
+
+    def test_no_configuration_of_the_developers_own_reaches_the_fixture(self):
+        # hk evaluates the first of these it finds on every load, past its
+        # cache, and merges it into the repository's configuration.
+        package = "package://github.com/jdx/hk/releases/download/v1.53.0/hk@1.53.0"
+        for name in (".hkrc.pkl", ".config/hk/config.pkl"):
+            with self.subTest(name):
+                home = self.directory / name.replace("/", "-")
+                (home / name).parent.mkdir(parents=True)
+                (home / name).write_text(f'amends "{package}#/UserConfig.pkl"\n')
+                ambient = {
+                    **tool_directories(),
+                    "HOME": str(home),
+                    "XDG_CONFIG_HOME": str(home / ".config"),
+                }
+                with mock.patch.dict(os.environ, ambient):
+                    environment = self.environment()
+                self.assertInstallsWithoutARequest(**environment)
+
+    def test_install_loads_the_vendored_configuration(self):
+        # hk ignores an `amends` naming no file, and would run on without the
+        # schema's defaults; the case above is green through that too.
+        config = self.repository / ".config/hk/Config.pkl"
+        config.write_text(config.read_text() + "\nnot pkl {\n")
+        run = self.install()
+        self.assertNotEqual(run.returncode, 0, run.stdout)
+        self.assertIn("Failed to load configuration", run.stderr)
+
     def test_install_refuses_to_replace_a_hook_it_did_not_write(self):
         hook = self.repository / ".git" / "hooks" / "pre-push"
         hook.write_text("#!/bin/sh\nexit 0\n")
-        run = subprocess.run(
-            ["mise", "run", "--quiet", "hooks:install"],
-            cwd=self.repository,
-            env=self.env,
-            capture_output=True,
-            text=True,
-        )
+        run = self.install()
         self.assertNotEqual(run.returncode, 0, run.stdout)
         self.assertIn("is not this repository's hook", run.stderr)
         self.assertEqual(hook.read_text(), "#!/bin/sh\nexit 0\n")

@@ -273,8 +273,9 @@ env = { KYNOS_FIXTURES = "overwrite" }
 run = "cargo nextest run -p kynos --test conformance_corpus --all-features"
 
 [tasks."references:verify"]
-description = "Verify the vendored specification texts are unmodified"
-# An edited file, an unlisted file, and a README digest naming no file.
+description = "Verify the vendored specifications and hk configuration are unmodified"
+# An edited file, an unlisted file, a README digest naming no file, and an hk
+# pin that moved without the configuration `hk.pkl` amends, or the reverse.
 run = '''
 set -eu
 cd references
@@ -303,6 +304,46 @@ while read -r digest; do
     exit 1
   fi
 done <"$quoted"
+
+cd ../.config/hk
+
+sha256sum -c SHA256SUMS --quiet
+
+awk '{ print $2 }' SHA256SUMS | sort >"$listed"
+ls -A | grep -vx SHA256SUMS | sort >"$present"
+
+if ! diff -u "$listed" "$present"; then
+  echo ".config/hk/SHA256SUMS does not list every vendored file" >&2
+  exit 1
+fi
+
+pinned="$(sed -n 's/^hk = "\(.*\)"$/\1/p' ../../mise.toml)"
+vendored="$(sed -n 's/^  "version": "\(.*\)",$/\1/p' hk@*)"
+if [ -z "$pinned" ] || [ "$pinned" != "$vendored" ] || [ ! -f "hk@$pinned" ]; then
+  echo "mise.toml pins hk '$pinned' but .config/hk vendors the configuration of hk '$vendored'; move both together" >&2
+  exit 1
+fi
+
+# hk ignores an `amends` naming no file rather than failing on it, and takes the
+# last of two. What is left of hk.pkl without its strings and line comments must
+# name one module and hold no block comment. Spellings a line-based stripping
+# misreads are refused: an escape of a quote or an interpolation, a `#"` or
+# `"""` string, and a line with an odd number of quotes. hk.pkl is a reviewed
+# file, so this guards against accident and is no parser; behind it,
+# `commit_gates_test.py` and `commits_test.py` run hk over the file itself.
+code="$(sed -e 's/"[^"]*"//g' -e 's,//.*,,' ../../hk.pkl)"
+modules="$(printf '%s\n' "$code" | grep -owE 'amends|extends|import|read' || true)"
+if ! grep -qxF 'amends ".config/hk/Config.pkl"' ../../hk.pkl || [ ! -f Config.pkl ] ||
+  [ "$modules" != amends ] || printf '%s\n' "$code" | grep -qF '/*' ||
+  grep -qE '\\["(]|#"|"""' ../../hk.pkl ||
+  grep -qvxE '([^"]*"[^"]*")*[^"]*' ../../hk.pkl; then
+  cat >&2 <<'EOF'
+hk.pkl must amend the vendored .config/hk/Config.pkl and name no other module.
+It must also hold no block comment, escaped quote, `\(`, `#"`, `"""`, or line
+with an odd number of quotes, comments included; respell one that does.
+EOF
+  exit 1
+fi
 '''
 
 [tasks."containment:check"]
