@@ -698,9 +698,11 @@ CDN answers some downloads with, which is the likelier body behind the failures
 seen, though none was recorded. It keeps no zip on disk, so there is no cached
 one to race on or to find corrupt. hk does cache the evaluated result, but keys
 a configuration amending a URL by its path as well as its content, so a fresh
-clone, a CI runner and every fixture each made the request.
+clone, a CI runner and every `commit_gates_test.py` fixture that installs the
+hooks each made the request.
 [`commit_gates_test.py`](../scripts/commit_gates_test.py) installs the hooks
-against a server giving that answer and asserts it was never asked. `mise run
+against a server answering 200 with a body that is no zip and asserts it was
+never asked. `mise run
 references:verify` holds the copy to its digests, to the hk version `mise.toml`
 pins, and to being what `hk.pkl` amends, since hk ignores an `amends` naming no
 file. That holds for what the repository commits. A developer's own
