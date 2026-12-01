@@ -8536,6 +8536,38 @@ mod test_client {
         assert_eq!(stalled(Some(other), None).await, Err(other));
         assert_eq!(stalled(None, Some(other)).await, Err(other));
     }
+
+    /// A refused head the connection holds whole is written whole, so the
+    /// server's close is an orderly one; one past what it holds is a write
+    /// refused. Either way its answer is read.
+    #[tokio::test]
+    async fn a_refused_head_is_reset_only_where_the_connection_cannot_hold_it() {
+        let http1 =
+            crate::server::protocol::http1::Http1Config::default().max_buffer_size(8 * 1024);
+        for (padding, reset) in [
+            (9_000, false),
+            (20_000, false),
+            (63_000, false),
+            // Past what the server reads before it refuses, and the 64 KiB.
+            (256 * 1024, true),
+        ] {
+            let head = format!(
+                "GET / HTTP/1.1\r\nhost: example\r\nx-padding: {}",
+                "a".repeat(padding)
+            );
+            let closed = Server::new(super::test_service())
+                .http1(http1)
+                .stall(head.into(), documentation_peer())
+                .await
+                .expect("the connection closes");
+
+            assert_eq!(closed.is_reset(), reset, "{padding} octets");
+            assert!(
+                closed.received().starts_with(b"HTTP/1.1 431 "),
+                "{padding} octets: {closed:?}"
+            );
+        }
+    }
 }
 
 /// What a connection's streams pass through to the one accepted, and what
@@ -9575,6 +9607,12 @@ async fn a_connection_whose_server_is_gone_ends() {
 
     let started = tokio::time::Instant::now();
     drop(stop);
+    // Counted in turns: a connection woken by a stop it does not read is
+    // never idle, so the paused clock would bound no wait for it.
+    for _ in 0..1_000 {
+        tokio::task::yield_now().await;
+    }
+    assert!(connection.is_finished(), "the stop was not acted on");
     connection.await.expect("the connection task joins");
     assert!(started.elapsed().is_zero(), "{:?}", started.elapsed());
 }
@@ -9839,8 +9877,15 @@ mod lingering {
             .await
             .expect("the head is written");
         let chunk = [&b"1000\r\n"[..], &[b' '; 0x1000], b"\r\n"].concat();
+        // What the duplex still holds, and what hyper read before it refused.
+        let slack = 64 * 1024 + 417_792;
         let mut written = 0;
-        while let Ok(wrote @ 1..) = client.write(&chunk).await {
+        // Bounded: a paused clock stands still while each write is taken, so a
+        // server that never held off would be written to for ever.
+        while written <= DISCARDED + slack {
+            let Ok(wrote @ 1..) = client.write(&chunk).await else {
+                break;
+            };
             written += wrote;
         }
 
@@ -9849,12 +9894,101 @@ mod lingering {
             "reset after {:?}",
             started.elapsed()
         );
-        // What the duplex still holds, and what hyper read before it refused.
-        let slack = 64 * 1024 + 417_792;
         assert!(
             (DISCARDED..=DISCARDED + slack).contains(&written),
             "{written} octets were taken"
         );
+    }
+
+    /// What a client already sent is discarded in as few reads as a 16 KiB
+    /// buffer takes it in, and no more of it than the bound.
+    #[tokio::test(start_paused = true)]
+    async fn a_body_already_sent_is_discarded_in_large_reads() {
+        use std::{
+            io::Result,
+            pin::Pin,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+            },
+            task::{Context, Poll},
+        };
+
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        /// How much is there to discard, so that the test ends whatever the
+        /// server does.
+        const SENT: usize = 2 * DISCARDED;
+
+        #[derive(Default)]
+        struct Discarded {
+            shut: AtomicBool,
+            reads: AtomicUsize,
+            octets: AtomicUsize,
+        }
+
+        /// A request whose body is always ready to be read, counted from the
+        /// shutdown on.
+        struct Sent {
+            head: Vec<u8>,
+            discarded: Arc<Discarded>,
+        }
+
+        impl AsyncRead for Sent {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<Result<()>> {
+                let of_head = self.head.len().min(buf.remaining());
+                if of_head > 0 {
+                    buf.put_slice(&self.head[..of_head]);
+                    self.head.drain(..of_head);
+                } else if self.discarded.octets.load(Relaxed) < SENT {
+                    let room = buf.initialize_unfilled().len();
+                    buf.advance(room);
+                }
+                if self.discarded.shut.load(Relaxed) {
+                    self.discarded.reads.fetch_add(1, Relaxed);
+                    let read = buf.filled().len();
+                    self.discarded.octets.fetch_add(read, Relaxed);
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for Sent {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<()>> {
+                self.discarded.shut.store(true, Relaxed);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let discarded = Arc::new(Discarded::default());
+        let io = Sent {
+            head: head(1 << 30).into_bytes(),
+            discarded: Arc::clone(&discarded),
+        };
+        Server::new(refusing())
+            .serve_io(io, documentation_peer())
+            .expect("the default configuration is accepted")
+            .await
+            .expect("the connection ends cleanly");
+
+        assert_eq!(discarded.octets.load(Relaxed), DISCARDED);
+        assert_eq!(discarded.reads.load(Relaxed), DISCARDED / (16 << 10));
     }
 
     /// A connection that read its request whole closes at once, whichever way

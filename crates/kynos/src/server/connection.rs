@@ -205,7 +205,7 @@ pub(crate) mod test_client {
     };
 
     /// Room for a head and a few frames each way, as a socket buffer has.
-    const DUPLEX_CAPACITY: usize = 65_536;
+    const DUPLEX_CAPACITY: usize = 64 * 1024;
 
     impl<C> Server<C> {
         /// The service every connection shares, for its description.
@@ -860,7 +860,7 @@ pub(in crate::server) mod linger {
     pub(in crate::server) const DISCARDED: usize = 8 * 1024 * 1024;
 
     /// How many octets one read discards at most.
-    const CHUNK: usize = 16_384;
+    const CHUNK: usize = 16 * 1024;
 
     /// Which exchange an HTTP/1 connection is in, and whether that one's body
     /// was dropped unread: the number doubled, and one more once it was.
