@@ -337,7 +337,11 @@ if ! grep -qxF 'amends ".config/hk/Config.pkl"' ../../hk.pkl || [ ! -f Config.pk
   [ "$modules" != amends ] || printf '%s\n' "$code" | grep -qF '/*' ||
   grep -qE '\\["(]|#"|"""' ../../hk.pkl ||
   grep -qvxE '([^"]*"[^"]*")*[^"]*' ../../hk.pkl; then
-  echo "hk.pkl must amend the vendored .config/hk/Config.pkl and name no other module" >&2
+  cat >&2 <<'EOF'
+hk.pkl must amend the vendored .config/hk/Config.pkl and name no other module.
+It must also hold no block comment, escaped quote, `\(`, `#"`, `"""`, or line
+with an odd number of quotes, comments included; respell one that does.
+EOF
   exit 1
 fi
 '''
