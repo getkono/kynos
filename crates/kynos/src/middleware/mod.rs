@@ -282,6 +282,8 @@ pub trait Interceptor<C: Sync + 'static>: Send + Sync + 'static {
     /// [`reads_admitted`](rate_limit::decision::RateLimitPolicy::reads_admitted)
     /// does, leaves it at its default, naming none. Read only while the
     /// router is built, never per request.
+    // Its one viable mutant is another empty list, which is this one.
+    #[cfg_attr(test, mutants::skip)]
     #[doc(hidden)]
     fn __reads_admitted(&self) -> Vec<crate::__private::GuardType> {
         Vec::new()
