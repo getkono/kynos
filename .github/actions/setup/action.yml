@@ -60,10 +60,11 @@ runs:
 
     # GitHub's asset CDN can answer a fresh download with status 618
     # (`jwt:expired`) and an HTML page. mise counts only 4xx and 5xx as errors,
-    # so it saves the page as the archive, and the checksum refuses it. Hence up
-    # to three attempts: each fetches a refused archive anew, since mise deletes
-    # it, and keeps the tools already installed. Nothing left to install, as
-    # after a cache hit, downloads nothing.
+    # so it saves the page as the archive, and the checksum, or the extraction
+    # where `mise.lock` has none, refuses it. Hence up to three attempts: each
+    # fetches a refused archive anew, since mise deletes it, and keeps the tools
+    # already installed. Nothing left to install, as after a cache hit, downloads
+    # nothing.
     - name: Install tools
       shell: bash
       run: |
