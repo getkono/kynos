@@ -211,7 +211,7 @@ mod zstd_window {
     use crate::{
         http::body::Body,
         middleware::compression::{
-            codec::{Coding, Levels, encode},
+            codec::{Coding, Levels, encode, zstd_window},
             levels::ZstdLevel,
             streaming::{LatencyMode, Streamed},
         },
@@ -234,6 +234,16 @@ mod zstd_window {
             .expect("writing to a String");
         }
         body.into()
+    }
+
+    /// Only the levels whose own window passes 8 MB are capped: one below
+    /// keeps the window it chooses, and the memory that goes with it.
+    #[test]
+    fn only_a_level_past_nineteen_has_its_window_capped() {
+        for (level, capped) in [(1, false), (3, false), (19, false), (20, true), (22, true)] {
+            let level = ZstdLevel::new(level).expect("a level zstd defines");
+            assert_eq!(zstd_window(level).is_some(), capped, "{level:?}");
+        }
     }
 
     /// What a decoder that refuses windows above 8 MB makes of `encoded`.
@@ -471,6 +481,79 @@ mod failing {
         assert!(
             read_fails(&service(true)).await,
             "a failed read reached the client as a complete body"
+        );
+    }
+}
+
+/// Each thing a response can say that keeps its octets as they are.
+mod left_alone {
+    use crate::{
+        http::{HeaderName, HeaderValue, Response, StatusCode, body::Body, header},
+        middleware::{
+            Continued,
+            compression::{Coding, Compression, Negotiated},
+        },
+    };
+
+    /// The coding `Compression` sends `status` with `field` under, for a
+    /// client accepting gzip.
+    async fn sent(status: StatusCode, field: Option<(HeaderName, &'static str)>) -> Option<String> {
+        let mut response = Response::new(Body::from_bytes("octets ".repeat(512).into()));
+        *response.status_mut() = status;
+        if let Some((name, value)) = field {
+            response
+                .headers_mut()
+                .insert(name, HeaderValue::from_static(value));
+        }
+
+        let settled = Compression::<()>::new()
+            .settle(Continued::new(response), Negotiated::Encode(Coding::Gzip))
+            .await
+            .unwrap_or_else(|_| panic!("identity is acceptable"));
+        settled
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .map(|coding| coding.to_str().expect("a token").to_owned())
+    }
+
+    /// Any one of them is enough, and a response saying none is encoded. A
+    /// 206 carrying `multipart/byteranges` is why the status counts without
+    /// `Content-Range`: RFC 9110 section 15.3.7.2 forbids it that field.
+    #[tokio::test]
+    async fn one_sign_of_a_range_or_a_coding_is_enough() {
+        const OK: StatusCode = StatusCode::OK;
+
+        assert_eq!(sent(OK, None).await.as_deref(), Some("gzip"));
+        assert_eq!(
+            sent(OK, Some((header::ETAG, "W/\"weak\"")))
+                .await
+                .as_deref(),
+            Some("gzip")
+        );
+
+        for (status, field) in [
+            (OK, Some((header::ETAG, "\"strong\""))),
+            (OK, Some((header::ACCEPT_RANGES, "bytes"))),
+            (OK, Some((header::CONTENT_RANGE, "bytes 0-9/10"))),
+            (
+                StatusCode::PARTIAL_CONTENT,
+                Some((header::CONTENT_TYPE, "multipart/byteranges; boundary=b")),
+            ),
+            (StatusCode::RANGE_NOT_SATISFIABLE, None),
+        ] {
+            assert_eq!(
+                sent(status, field.clone()).await,
+                None,
+                "{status} {field:?}"
+            );
+        }
+
+        assert_eq!(
+            sent(OK, Some((header::CONTENT_ENCODING, "br")))
+                .await
+                .as_deref(),
+            Some("br"),
+            "a response already encoded was encoded again"
         );
     }
 }
@@ -754,6 +837,13 @@ mod wire {
 mod presizing {
     use crate::middleware::compression::codec::{DRAIN_CHUNK, decoded_capacity, encoded_capacity};
 
+    /// One read takes 8 KiB, so that is the least output worth presizing.
+    #[test]
+    fn an_output_shorter_than_eight_kibibytes_is_not_presized() {
+        assert_eq!(encoded_capacity(32_767), 0);
+        assert_eq!(encoded_capacity(32_768), 8_192);
+    }
+
     /// An output expected within one read is left to that read to size, and
     /// a decode's presize never passes the cap the decode may not cross.
     #[test]
@@ -786,7 +876,7 @@ mod pacing {
     use bytes::Bytes;
 
     use crate::middleware::{
-        compression::codec::{Coding, Levels, YIELD_ABOVE, encode},
+        compression::codec::{Coding, DrainError, Levels, YIELD_ABOVE, drain, encode},
         decompression::Decompression,
     };
 
@@ -864,6 +954,28 @@ mod pacing {
             let (decoded, _) = polled(Decompression::new(u64::MAX).undo(&[coding], encoded));
             assert_eq!(decoded.expect("its own encoding"), past, "{coding:?}");
         }
+    }
+
+    /// The threshold is one mebibyte, which `docs/middleware.md` promises an
+    /// API response of ordinary size stays within.
+    #[test]
+    fn a_mebibyte_is_encoded_in_the_poll_that_starts_it() {
+        let (_, polls) = polled(encode(Coding::Gzip, body(1_048_576), Levels::default()));
+        assert_eq!(polls, 1);
+
+        let (_, polls) = polled(encode(Coding::Gzip, body(1_048_577), Levels::default()));
+        assert!(polls > 1, "a longer body ran in one poll");
+    }
+
+    /// A drain's cap is what it may produce: an output of exactly that many
+    /// octets is whole, and one octet past it is refused.
+    #[test]
+    fn a_drain_produces_up_to_its_cap_and_no_more() {
+        let source = [b'a'; 1_024];
+        let capped = |cap| polled(drain(&source[..], Some(cap), 0, usize::MAX)).0;
+
+        assert_eq!(capped(1_024).expect("an output at its cap"), &source[..]);
+        assert!(matches!(capped(1_023), Err(DrainError::PastCap)));
     }
 
     /// A decode is paced by what it produces, since what arrived can be any

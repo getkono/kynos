@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use super::{
     freshness::{self, CACHEABLE, HOP_BY_HOP, Requested, Unstorable},
-    is_non_error, primary_key, refuses_cross_origin,
+    is_non_error, may_store, primary_key, refuses_cross_origin,
 };
 use crate::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 
@@ -490,6 +490,10 @@ fn a_derived_tag_is_a_strong_digest_of_the_body() {
     let tag = |body: &'static [u8]| super::derived_etag(&bytes::Bytes::from_static(body));
 
     assert_eq!(tag(b""), "\"af63bd4c8601b7df\"");
+    // FNV-1a's published `85944171f73967e8` for `foobar` and `08985907b541d342`
+    // for `fo`, each folded with its length once more.
+    assert_eq!(tag(b"foobar"), "\"345322a7168b996a\"");
+    assert_eq!(tag(b"fo"), "\"dcb28818fed9f5c0\"");
 
     let bodies: [&'static [u8]; 4] = [b"a", b"b", b"ab", b"ba"];
     for body in bodies {
@@ -633,6 +637,30 @@ fn only_a_request_saying_no_store_forbids_storing() {
             Requested::of(&map(fields)).forbids_storing(),
             forbids,
             "{fields:?}"
+        );
+    }
+}
+
+/// A miss keeps the request's fields only where both the method and the
+/// request's own directives leave storing open, so a request that can store
+/// nothing copies nothing.
+#[test]
+fn a_request_may_store_only_where_its_method_and_directives_both_allow_it() {
+    for (method, control, may) in [
+        (Method::GET, None, true),
+        (Method::HEAD, None, true),
+        (Method::GET, Some("no-store"), false),
+        (Method::POST, None, false),
+        (Method::POST, Some("no-store"), false),
+    ] {
+        let fields: Vec<_> = control
+            .map(|value| ("cache-control", value))
+            .into_iter()
+            .collect();
+        assert_eq!(
+            may_store(&method, Requested::of(&map(&fields))),
+            may,
+            "{method} {control:?}"
         );
     }
 }

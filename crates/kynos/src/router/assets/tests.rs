@@ -133,6 +133,116 @@ fn a_set_without_an_index_registers_one_operation_per_file() {
     assert_eq!(AssetSet::embedded(SET).no_index().len(), 3);
 }
 
+/// A set serves nothing exactly where it registers nothing.
+#[test]
+fn a_set_is_empty_only_without_a_file() {
+    assert!(AssetSet::embedded(&[]).is_empty());
+    assert!(!AssetSet::embedded(std::slice::from_ref(&STYLE)).is_empty());
+}
+
+/// An asset's length is its octets', and only a file of none is empty.
+#[test]
+fn an_asset_reports_its_length() {
+    assert_eq!(STYLE.len(), b"body{}".len());
+    assert!(!STYLE.is_empty());
+
+    let empty = Asset::embedded("LICENSE", b"", "\"l\"");
+    assert_eq!(empty.len(), 0);
+    assert!(empty.is_empty());
+}
+
+/// Each response declares the fields it can be sent with and no others:
+/// `Cache-Control` only where the set has one, `Vary` and `Content-Encoding`
+/// only where a coding is stored, and no `Content-Encoding` on a 304
+/// (RFC 9110 section 15.4.5).
+#[test]
+fn a_response_declares_only_the_fields_it_can_carry() {
+    const PLAIN: &[Asset] = &[STYLE];
+    const CODED: &[Asset] = &[Asset::embedded_with_codings(
+        "css/app.css",
+        b"body{}",
+        "\"s\"",
+        BR,
+    )];
+    const NEGOTIATED: [&str; 4] = ["Cache-Control", "Content-Encoding", "ETag", "Vary"];
+
+    let declared = |set: AssetSet, status: &str| -> Vec<String> {
+        let document = crate::Router::<()>::new()
+            .mount(set)
+            .openapi()
+            .expect("a describable router");
+        let operation = document.paths.items["/css/app.css"]
+            .get
+            .as_deref()
+            .expect("the asset's operation");
+        let Some(kynos_openapi::RefOr::Item(response)) = operation.responses.responses.get(status)
+        else {
+            panic!("an inline {status}");
+        };
+        let mut names: Vec<String> = response
+            .headers
+            .keys()
+            .filter(|name| NEGOTIATED.contains(&name.as_str()))
+            .cloned()
+            .collect();
+        names.sort_unstable();
+        names
+    };
+    let cached = |assets| AssetSet::embedded(assets);
+    let uncached = |assets| AssetSet::embedded(assets).no_cache_control();
+
+    for status in ["200", "206"] {
+        assert_eq!(declared(uncached(PLAIN), status), ["ETag"]);
+        assert_eq!(declared(cached(PLAIN), status), ["Cache-Control", "ETag"]);
+        assert_eq!(
+            declared(uncached(CODED), status),
+            ["Content-Encoding", "ETag", "Vary"]
+        );
+        assert_eq!(declared(cached(CODED), status), NEGOTIATED);
+    }
+    assert_eq!(declared(cached(PLAIN), "304"), ["ETag"]);
+    assert_eq!(declared(cached(CODED), "304"), ["ETag", "Vary"]);
+}
+
+/// A stored coding is served under its own tag, which is the one a condition
+/// on it names: the octets differ from the identity form's.
+#[tokio::test]
+async fn a_stored_coding_is_served_under_its_own_tag() {
+    use crate::http::{Request, StatusCode, body::Body, header};
+
+    const CODED: &[Asset] = &[Asset::embedded_with_codings(
+        "app.css", b"body{}", "\"s\"", BR,
+    )];
+    let service = crate::Router::<()>::new()
+        .mount(AssetSet::embedded(CODED))
+        .build(())
+        .expect("a buildable router");
+    let get = |fields: &[(crate::http::HeaderName, &'static str)]| {
+        let mut request = Request::new(Body::empty());
+        *request.uri_mut() = "/app.css".parse().expect("a usable path");
+        for (name, value) in fields {
+            request
+                .headers_mut()
+                .insert(name.clone(), crate::http::HeaderValue::from_static(value));
+        }
+        service.call(request)
+    };
+
+    let identity = get(&[]).await;
+    assert_eq!(identity.headers()[header::ETAG], "\"s\"");
+
+    let coded = get(&[(header::ACCEPT_ENCODING, "br")]).await;
+    assert_eq!(coded.headers()[header::CONTENT_ENCODING], "br");
+    assert_eq!(coded.headers()[header::ETAG], "\"b\"");
+
+    let unchanged = get(&[
+        (header::ACCEPT_ENCODING, "br"),
+        (header::IF_NONE_MATCH, "\"b\""),
+    ])
+    .await;
+    assert_eq!(unchanged.status(), StatusCode::NOT_MODIFIED);
+}
+
 /// An index named something else is the one that is indexed.
 #[test]
 fn the_index_is_whichever_file_the_set_named() {

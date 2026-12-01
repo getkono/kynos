@@ -1,7 +1,10 @@
 use std::{
     future::Future,
     pin::{Pin, pin},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll, Waker},
     time::Duration,
 };
@@ -18,6 +21,7 @@ use crate::{
     router::operation::Route,
 };
 use kynos_openapi::Method;
+use tracing::{level_filters::LevelFilter, subscriber::Interest};
 
 /// Hands `trace` the closing hook for `response`, answering a `GET` routed to
 /// `route` at once.
@@ -681,6 +685,177 @@ fn a_callsite_is_built_once_per_level_and_field_list() {
         first,
         SpanCallsite::interned(Level::Info, &["session_id"])
     ));
+}
+
+/// A subscriber answering each question about a callsite with a fixed answer,
+/// and counting the spans it is handed.
+struct Deciding {
+    interest: fn() -> Interest,
+    enabled: bool,
+    max: LevelFilter,
+    opened: Arc<AtomicUsize>,
+}
+
+impl tracing::Subscriber for Deciding {
+    fn register_callsite(&self, _: &'static tracing::Metadata<'static>) -> Interest {
+        (self.interest)()
+    }
+
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        self.enabled
+    }
+
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        Some(self.max)
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, _: &tracing::Event<'_>) {}
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// The span opens exactly where `tracing`'s own `span!` would open one: never
+/// past the maximum level, whatever else the subscriber says; then by the
+/// interest it took in the callsite; and by asking it again only where that
+/// interest was `sometimes`.
+#[test]
+fn the_span_opens_where_tracings_own_macro_would_open_one() {
+    type Case = (Level, LevelFilter, fn() -> Interest, bool, bool);
+
+    let cases: &[Case] = &[
+        // The most verbose level, under a subscriber that takes it.
+        (
+            Level::Trace,
+            LevelFilter::TRACE,
+            Interest::always,
+            true,
+            true,
+        ),
+        // Past the maximum, though the subscriber would take it if asked.
+        (
+            Level::Debug,
+            LevelFilter::INFO,
+            Interest::always,
+            true,
+            false,
+        ),
+        (
+            Level::Debug,
+            LevelFilter::INFO,
+            Interest::sometimes,
+            true,
+            false,
+        ),
+        // `never` and `always` are answers, and nothing is asked again.
+        (
+            Level::Info,
+            LevelFilter::TRACE,
+            Interest::never,
+            true,
+            false,
+        ),
+        (
+            Level::Info,
+            LevelFilter::TRACE,
+            Interest::always,
+            false,
+            true,
+        ),
+        // `sometimes` is asked of each span.
+        (
+            Level::Info,
+            LevelFilter::TRACE,
+            Interest::sometimes,
+            true,
+            true,
+        ),
+        (
+            Level::Info,
+            LevelFilter::TRACE,
+            Interest::sometimes,
+            false,
+            false,
+        ),
+    ];
+
+    for &(level, max, interest, enabled, opens) in cases {
+        let opened = Arc::new(AtomicUsize::new(0));
+        let deciding = Deciding {
+            interest,
+            enabled,
+            max,
+            opened: Arc::clone(&opened),
+        };
+        tracing::subscriber::with_default(deciding, || {
+            served(
+                &[Arc::new(Trace::new().level(level).span(&[]))],
+                Some(get_user()),
+                request(&[]),
+            );
+        });
+
+        assert_eq!(
+            opened.load(Ordering::SeqCst),
+            usize::from(opens),
+            "{level:?} under {max}, {:?}, enabled: {enabled}",
+            interest()
+        );
+    }
+}
+
+/// `latency_ms` is the time the chain took, in milliseconds: no less than the
+/// handler spent, and no more than its caller waited.
+#[test]
+fn the_latency_is_the_time_the_chain_took_in_milliseconds() {
+    const SPENT: Duration = Duration::from_millis(5);
+
+    struct Slow;
+
+    impl ErasedTerminal<()> for Slow {
+        fn call<'a>(
+            &'a self,
+            _: Request,
+            (): &'a (),
+        ) -> Pin<Box<dyn Future<Output = Response> + Send + 'a>> {
+            std::thread::sleep(SPENT);
+            Box::pin(std::future::ready(Response::new(Body::empty())))
+        }
+    }
+
+    let mut waited = Duration::ZERO;
+    let lines = captured(|| {
+        let layers: [Arc<dyn ErasedInterceptor<()>>; 1] = [Arc::new(Trace::new().span(&[]))];
+        let started = std::time::Instant::now();
+        let future = Next::new(&layers, &Slow, &(), Some(get_user())).run(request(&[]));
+        assert!(
+            pin!(future)
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+        );
+        waited = started.elapsed();
+    });
+
+    let latency: f64 = lines
+        .split_once("latency_ms=")
+        .and_then(|(_, rest)| rest.split(['}', ' ']).next())
+        .and_then(|latency| latency.parse().ok())
+        .unwrap_or_else(|| panic!("no latency in {lines}"));
+    let milliseconds = |duration: Duration| duration.as_secs_f64() * 1000.0;
+    assert!(
+        (milliseconds(SPENT)..=milliseconds(waited)).contains(&latency),
+        "{latency} ms of {waited:?}"
+    );
 }
 
 std::thread_local! {

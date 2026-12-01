@@ -84,7 +84,7 @@ impl<M: MediaType> TextAs<M> {
     /// The `Content-Type` a response states: the marker verbatim when it
     /// declares a charset, else with [`UTF_8`] appended; `None` when that does
     /// not fit in [`CAPACITY`].
-    const CONTENT_TYPE: Option<&'static str> = if charset(M::MEDIA_TYPE).is_some() {
+    pub(super) const CONTENT_TYPE: Option<&'static str> = if charset(M::MEDIA_TYPE).is_some() {
         Some(M::MEDIA_TYPE)
     } else if Self::WITH_CHARSET.1 == 0 {
         None
