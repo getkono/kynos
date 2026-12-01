@@ -273,8 +273,9 @@ env = { KYNOS_FIXTURES = "overwrite" }
 run = "cargo nextest run -p kynos --test conformance_corpus --all-features"
 
 [tasks."references:verify"]
-description = "Verify the vendored specification texts are unmodified"
-# An edited file, an unlisted file, and a README digest naming no file.
+description = "Verify the vendored specifications and hk configuration are unmodified"
+# An edited file, an unlisted file, a README digest naming no file, and an hk
+# pin that moved without the configuration `hk.pkl` amends, or the reverse.
 run = '''
 set -eu
 cd references
@@ -303,6 +304,25 @@ while read -r digest; do
     exit 1
   fi
 done <"$quoted"
+
+cd ../.config/hk
+
+sha256sum -c SHA256SUMS --quiet
+
+awk '{ print $2 }' SHA256SUMS | sort >"$listed"
+ls -A | grep -vx SHA256SUMS | sort >"$present"
+
+if ! diff -u "$listed" "$present"; then
+  echo ".config/hk/SHA256SUMS does not list every vendored file" >&2
+  exit 1
+fi
+
+pinned="$(sed -n 's/^hk = "\(.*\)"$/\1/p' ../../mise.toml)"
+vendored="$(sed -n 's/^  "version": "\(.*\)",$/\1/p' hk@*)"
+if [ -z "$pinned" ] || [ "$pinned" != "$vendored" ] || [ ! -f "hk@$pinned" ]; then
+  echo "mise.toml pins hk '$pinned' but .config/hk vendors the configuration of hk '$vendored'; move both together" >&2
+  exit 1
+fi
 '''
 
 [tasks."containment:check"]
