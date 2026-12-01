@@ -252,7 +252,7 @@ fn only_a_well_formed_concrete_media_type_can_be_sent() {
 /// pairs could not say.
 #[test]
 fn a_range_admits_exactly_the_types_it_covers() {
-    const VALUES: [&str; 8] = [
+    const VALUES: [&str; 10] = [
         "video/mp4",
         "VIDEO/MP4",
         "video/webm",
@@ -261,9 +261,12 @@ fn a_range_admits_exactly_the_types_it_covers() {
         "text/html",
         "text/html; charset=UTF-8",
         "text/html; level=1; charset=\"utf-8\"",
+        // The parameter under another value, and the value under another name.
+        "text/html; charset=latin1",
+        "text/html; level=utf-8",
     ];
     const TABLE: [(&str, &[usize]); 7] = [
-        ("*/*", &[0, 1, 2, 3, 4, 5, 6, 7]),
+        ("*/*", &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
         ("video/*", &[0, 1, 2, 4]),
         ("VIDEO/*", &[0, 1, 2, 4]),
         ("video/mp4", &[0, 1, 4]),

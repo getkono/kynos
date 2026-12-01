@@ -2,6 +2,7 @@
 //! and the checks an API key and an `http` scheme need where their spans are.
 
 use kynos_openapi::model::parameter::header::is_ignored_header_parameter;
+use proc_macro2::Span;
 use syn::{DeriveInput, Expr, Ident, LitBool, LitStr, Token, Type, spanned::Spanned};
 
 use super::flow::{Flow, FlowArgs, check_oauth2, read_flow};
@@ -120,16 +121,10 @@ pub(super) fn parse_args(input: &DeriveInput) -> syn::Result<SchemeArgs> {
                 "reads" => args.reads = Some(meta.value()?.parse()?),
                 "challenge" => args.challenge = Some(meta.value()?.parse()?),
                 "description" => args.description = Some(meta.value()?.parse()?),
-                // A 3.2-only key is refused under 3.1 rather than dropped.
-                "deprecated" if !cfg!(feature = "openapi32") => {
-                    return Err(syn::Error::new(
-                        span,
-                        "`deprecated` writes a Security Scheme Object field that OpenAPI 3.2 \
-                         introduced, and this build describes 3.1; enable the `openapi32` \
-                         feature, or drop it",
-                    ));
+                "deprecated" => {
+                    admit_deprecated(span, cfg!(feature = "openapi32"))?;
+                    args.deprecated = true;
                 }
-                "deprecated" => args.deprecated = true,
                 "unavailable" => args.unavailable = true,
                 "forbids" => args.forbids = Some(meta.value()?.parse()?),
                 "carrier" => {
@@ -196,6 +191,19 @@ pub(super) fn parse_args(input: &DeriveInput) -> syn::Result<SchemeArgs> {
     }
 
     Ok(args)
+}
+
+/// Refuses the 3.2-only `deprecated` in a build without `openapi32`, rather
+/// than dropping it.
+fn admit_deprecated(span: Span, openapi32: bool) -> syn::Result<()> {
+    if openapi32 {
+        return Ok(());
+    }
+    Err(syn::Error::new(
+        span,
+        "`deprecated` writes a Security Scheme Object field that OpenAPI 3.2 introduced, and \
+         this build describes 3.1; enable the `openapi32` feature, or drop it",
+    ))
 }
 
 fn is_kind(name: &str) -> bool {
@@ -349,3 +357,6 @@ fn check_http(kind: &Ident, nested: &Nested) -> syn::Result<()> {
         None => Ok(()),
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -697,6 +697,29 @@ fn a_parameter_rejection_declares_nothing_but_a_bad_request() {
     }
 }
 
+/// What a hand-written extractor failing with an `AuthRejection` declares on a
+/// routed operation: both statuses, and on the 401 the members the router's
+/// policy sends.
+#[test]
+fn a_served_authentication_refusal_declares_the_members_the_router_installs() {
+    use crate::{response::Responses, schema::registry::Registry};
+
+    let registry = &mut Registry::new();
+    let code = serde_json::from_value(serde_json::json!({ "type": "string" })).expect("a schema");
+    registry.declare_problem_policy(vec![("code".to_owned(), code, true)], |_, _| None);
+
+    let served = AuthRejection::__served_responses(registry);
+    assert_eq!(served.responses.keys().collect::<Vec<_>>(), ["401", "403"]);
+
+    let served = serde_json::to_value(served).expect("responses serialize");
+    let unauthorized = &served["401"]["content"]["application/problem+json"]["schema"];
+    assert_eq!(
+        unauthorized["allOf"][1]["properties"]["code"],
+        serde_json::json!({ "type": "string" }),
+        "{unauthorized}"
+    );
+}
+
 /// 401 and 403 exist in exactly one rejection, so an operation acquires them
 /// only through an argument that can raise them.
 #[test]
@@ -891,6 +914,51 @@ fn a_guard_writes_the_challenge_its_status_owes() {
         .iter()
         .collect();
     assert_eq!(challenges, [HeaderValue::from_static("Bearer")]);
+}
+
+/// The challenge a rejection carries is readable before it is sent: a 401's as
+/// it was set, and a 403's as the scope refusal set it.
+#[test]
+fn a_rejection_says_which_challenge_it_carries() {
+    const CHALLENGE: &str = "Bearer error=\"insufficient_scope\"";
+
+    let unauthenticated = AuthRejection::unauthenticated();
+    assert_eq!(unauthenticated.challenge(), None);
+    assert_eq!(
+        unauthenticated.with_challenge(Some("Basic")).challenge(),
+        Some("Basic")
+    );
+
+    let refused = AuthRejection::Forbidden {
+        type_uri: None,
+        challenge: Some(CHALLENGE),
+    };
+    assert_eq!(refused.challenge(), Some(CHALLENGE));
+}
+
+/// A guard's refusal reads as the error it refused with, and declares what that
+/// error does: described alone, and served with the members the router installs.
+#[test]
+fn a_guards_refusal_speaks_and_declares_as_its_error() {
+    use crate::{
+        error::rejection::GuardRejection, response::Responses, schema::registry::Registry,
+    };
+
+    assert_eq!(
+        GuardRejection::new(AuthRejection::unauthenticated()).to_string(),
+        "authentication is required"
+    );
+
+    let registry = &mut Registry::new();
+    let code = serde_json::from_value(serde_json::json!({ "type": "string" })).expect("a schema");
+    registry.declare_problem_policy(vec![("code".to_owned(), code, true)], |_, _| None);
+
+    let described = <GuardRejection>::responses(registry);
+    assert_eq!(described, AuthRejection::responses(registry));
+    let served = <GuardRejection>::__served_responses(registry);
+    assert_eq!(served, AuthRejection::__served_responses(registry));
+    // The policy's member is on the served form alone.
+    assert_ne!(described, served);
 }
 
 /// An unreachable store's 503 is the `about:blank` problem with the reason

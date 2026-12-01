@@ -290,15 +290,15 @@ pub(crate) trait WellFormedRanges: MediaRanges {
             "a `MediaRanges` set is empty, and a delivery's 200 and 206 are described by its \
              entries"
         );
-        let mut at = 0;
-        while at < Self::RANGES.len() {
+        let mut ranges = Self::RANGES;
+        while let [range, rest @ ..] = ranges {
             assert!(
-                is_media_range(Self::RANGES[at]),
+                is_media_range(range),
                 "a `MediaRanges` entry is not a `*/*`, `type/*` or `type/subtype` of tokens with \
                  well-formed parameters and no surrounding whitespace, and a `content` key is \
                  named by each"
             );
-            at += 1;
+            ranges = rest;
         }
     };
 }

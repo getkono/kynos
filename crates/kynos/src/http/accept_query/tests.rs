@@ -38,6 +38,11 @@ fn each_content_key_renders_as_its_member() {
             Some("text/plain;profile=\"a\\\"b\""),
         ),
         ("text/plain;level=1", Some("text/plain;level=\"1\"")),
+        // Each kind of octet RFC 9651 section 3.1.2 admits in a key, and the
+        // one it admits first beside a letter.
+        ("text/plain;a1_-.*=x", Some("text/plain;a1_-.*=x")),
+        ("text/plain;*a=x", Some("text/plain;*a=x")),
+        ("text/plain;1a=x", None),
         // A parameter name RFC 9651 cannot key drops the whole member.
         ("text/plain;a+b=1", None),
         // Section 3 supports `*/*` and `type/*` and no other wildcard.
