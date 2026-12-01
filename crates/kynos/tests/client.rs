@@ -1429,6 +1429,21 @@ async fn a_named_violating_body_is_sent_for_the_422() {
         .await;
 }
 
+/// It is the named body that is sent: one the operation accepts is answered
+/// with its success, and the assertion fails on it.
+#[tokio::test]
+#[should_panic(expected = "POST /reports -> 204")]
+async fn a_named_body_the_operation_accepts_fails_as_the_422() {
+    let client = TestClient::new(reports(None));
+
+    client
+        .assert_body_rejections_violating(
+            || client.post("/reports").header("x-tenant", "acme"),
+            &serde_json::json!({ "title": "late" }),
+        )
+        .await;
+}
+
 /// A template missing what the operation reads first is answered with that
 /// refusal instead, and the assertion names the request it sent.
 #[tokio::test]
