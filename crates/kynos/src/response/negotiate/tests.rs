@@ -530,8 +530,8 @@ async fn negotiation_end_to_end() {
     );
 }
 
-/// `Accept` describes its own rejections, so an extractor reading through it,
-/// whose own rejection names neither, describes both by describing it.
+/// `Accept` describes both statuses its own rejection answers with. It speaks
+/// for that type alone: an extractor refusing as another declares both there.
 #[test]
 fn accept_describes_its_rejections() {
     use crate::{extract::describe::Describe, router::operation::OperationCx};
