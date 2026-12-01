@@ -75,9 +75,34 @@ def hermetic_environment():
     """
     return {
         key: value
-        for key, value in {**scrubbed_environment(), **HERMETIC}.items()
+        for key, value in {
+            **scrubbed_environment(),
+            **tool_directories(),
+            **HERMETIC,
+        }.items()
         if not (key.startswith("HK_") or key.startswith("CONVCO_"))
     }
+
+
+def tool_directories():
+    """Where the tools a fixture runs keep what they need, as names to export.
+
+    Each defaults to somewhere under `HOME`, so a fixture given another `HOME`
+    would find no pinned tool, and no trust in this repository's `mise.toml`.
+    """
+    home = Path.home()
+    located = {
+        "CARGO_HOME": home / ".cargo",
+        "RUSTUP_HOME": home / ".rustup",
+    }
+    for name, base, default in (
+        ("MISE_CACHE_DIR", "XDG_CACHE_HOME", ".cache"),
+        ("MISE_CONFIG_DIR", "XDG_CONFIG_HOME", ".config"),
+        ("MISE_DATA_DIR", "XDG_DATA_HOME", ".local/share"),
+        ("MISE_STATE_DIR", "XDG_STATE_HOME", ".local/state"),
+    ):
+        located[name] = Path(os.environ.get(base) or home / default) / "mise"
+    return {name: os.environ.get(name) or str(path) for name, path in located.items()}
 
 
 def declared_merge_guard():
