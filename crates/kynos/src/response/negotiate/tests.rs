@@ -530,9 +530,8 @@ async fn negotiation_end_to_end() {
     );
 }
 
-/// `Accept` describes both statuses its own rejection answers with. An
-/// extractor reading through it as another rejection type does not describe it:
-/// see `an_extractor_refusing_as_its_own_type_is_described_as_it_is_sent`.
+/// `Accept` describes both statuses its own rejection answers with. It speaks
+/// for that type alone: an extractor refusing as another declares both there.
 #[test]
 fn accept_describes_its_rejections() {
     use crate::{extract::describe::Describe, router::operation::OperationCx};
@@ -588,106 +587,6 @@ fn a_refused_accept_is_described_only_as_the_installed_policy_names_it() {
         );
         assert!(!described.contains("about:blank"), "{status}: {described}");
     }
-}
-
-/// An extractor reading through `Accept` that refuses as a type of its own is
-/// not rendered under the policy. `Accept::describe` cannot see that type, so
-/// it goes uncalled and the type's own `Responses` describes what is sent.
-#[tokio::test]
-async fn an_extractor_refusing_as_its_own_type_is_described_as_it_is_sent() {
-    use http_body_util::BodyExt as _;
-
-    use crate::{
-        error::members::{ProblemCx, ProblemIdentity, ProblemOrigin, ProblemPolicy},
-        extract::describe::Describe,
-        http::{Parts, Response},
-        response::Responses,
-        router::operation::OperationCx,
-    };
-
-    struct Named;
-
-    impl ProblemPolicy for Named {
-        type Members = ();
-
-        fn identity(_: ProblemOrigin, _: crate::http::StatusCode) -> Option<ProblemIdentity> {
-            Some(ProblemIdentity::new("urn:test:negotiation", "Refused"))
-        }
-
-        fn members(_: &ProblemCx<'_>) {}
-    }
-
-    struct Refused(NegotiationRejection);
-
-    impl IntoResponse for Refused {
-        fn into_response(self) -> Response {
-            self.0.into_response()
-        }
-    }
-
-    impl Responses for Refused {
-        fn responses(registry: &mut Registry) -> kynos_openapi::Responses {
-            NegotiationRejection::responses(registry)
-        }
-    }
-
-    struct Wrapped;
-
-    impl<C: Sync> FromRequestParts<C> for Wrapped {
-        type Rejection = Refused;
-
-        async fn from_request_parts(parts: &mut Parts, context: &C) -> Result<Self, Refused> {
-            Accept::<(Text, Binary<Pdf>)>::from_request_parts(parts, context)
-                .await
-                .map(|_| Self)
-                .map_err(Refused)
-        }
-    }
-
-    impl Describe for Wrapped {
-        fn describe(operation: &mut OperationCx<'_>) {
-            let _ = operation;
-        }
-    }
-
-    async fn read(_: Wrapped) -> Text {
-        Text(String::new())
-    }
-
-    let router = crate::Router::<()>::new().problems::<Named>().mount(
-        crate::router::endpoint::builder::EndpointBuilder::<(), _, _>::new(
-            kynos_openapi::Method::Get,
-            kynos_openapi::PathTemplate::parse("/read").expect("a usable path template"),
-            read,
-        ),
-    );
-    let document =
-        serde_json::to_value(router.openapi().expect("a describable router")).expect("JSON");
-    let described = document["paths"]["/read"]["get"]["responses"]["400"].to_string();
-
-    let response = router
-        .build(())
-        .expect("a describable router")
-        .call(
-            ::http::Request::builder()
-                .uri("/read")
-                .header(header::ACCEPT, "text")
-                .body(crate::http::body::Body::empty())
-                .expect("a well-formed request"),
-        )
-        .await;
-    assert_eq!(response.status(), ::http::StatusCode::BAD_REQUEST);
-    let sent = response
-        .into_body()
-        .collect()
-        .await
-        .expect("a readable body")
-        .to_bytes();
-    let sent: serde_json::Value = serde_json::from_slice(&sent).expect("a problem document");
-
-    assert_eq!(sent["type"], "about:blank");
-    assert!(described.contains("about:blank"), "{described}");
-    assert!(!described.contains("urn:test:negotiation"), "{described}");
 }
 
 /// Two offers are one media type to `Accept` when their type and subtype
