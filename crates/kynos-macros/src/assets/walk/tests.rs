@@ -1,4 +1,4 @@
-use super::{Embedded, Found, fold_encodings};
+use super::{AssetArgs, Embedded, Found, excluded, fnv1a, fold_encodings};
 
 /// One walked file, with a tag that names it so a mix-up is readable.
 fn found(path: &str) -> Found {
@@ -254,4 +254,42 @@ fn the_codings_of_one_file_are_ordered_smallest_first() {
             .collect::<Vec<_>>(),
         vec!["br", "gzip", "zstd"]
     );
+}
+
+/// `exclude` names a file by extension, by relative path or by bare name; a
+/// path names that one file, and a bare name every file that has it.
+#[test]
+fn an_exclusion_names_an_extension_a_path_or_a_file() {
+    let excludes = |entry: &str, relative: &str| {
+        let args: AssetArgs = syn::parse_quote! {
+            struct Site;
+            dir = "site",
+            exclude = [#entry],
+        };
+        let name = relative.rsplit('/').next().unwrap_or(relative);
+        excluded(&args, relative, name)
+    };
+
+    assert!(excludes(".map", "js/app.js.map"));
+    assert!(!excludes(".map", "js/app.js"));
+    assert!(excludes("js/app.js", "js/app.js"));
+    assert!(!excludes("js/app.js", "app.js"));
+    assert!(!excludes("js/app.js", "old/app.js"));
+    assert!(excludes("app.js", "app.js"));
+    assert!(excludes("app.js", "js/app.js"));
+}
+
+/// A published FNV-1a vector, folded once more over the length, so an entity
+/// tag a client holds outlives a rebuild of an unchanged file.
+///
+/// The no-byte case's round over a zero length is FNV-1a's own published value
+/// for a single zero byte.
+#[test]
+fn an_unchanged_file_keeps_the_tag_every_build_gave_it() {
+    assert_eq!(fnv1a(b""), 0xaf63_bd4c_8601_b7df);
+    // FNV-1a's published value for `b` is 0xaf63df4c8601f1a5, which shares a
+    // bit with the length, as the one for `foobar`, 0x85944171f73967e8, does
+    // not.
+    assert_eq!(fnv1a(b"b"), 0x08a6_1307_b54d_99ac);
+    assert_eq!(fnv1a(b"foobar"), 0x3453_22a7_168b_996a);
 }

@@ -94,6 +94,16 @@ fn a_catch_all_route_is_refused() {
     );
 }
 
+/// `path!` is the template written, so one mounts where a parsed one does.
+#[test]
+fn a_path_literal_is_the_template_it_spells() {
+    let template: PathTemplate = kynos::path!("/reports/{year}/{month}");
+    assert_eq!(
+        Ok(template),
+        PathTemplate::parse("/reports/{year}/{month}").map_err(|error| error.to_string())
+    );
+}
+
 /// The control: one variable spanning one segment is the ordinary case.
 #[test]
 fn a_single_segment_variable_is_accepted() {
