@@ -248,6 +248,17 @@ impl<C: Sync, T: Send> FromRequestParts<C> for Accept<T> {
 }
 
 impl<T> Describe for Accept<T> {
+    /// Declares the 400 and the 406 as [`NegotiationRejection`] answers them
+    /// where it is an argument's own rejection: rendered under the policy
+    /// [`Router::problems`](crate::router::Router::problems) installs.
+    ///
+    /// An extractor reading through `Accept` calls this only where its
+    /// `Rejection` is `NegotiationRejection` too. A rejection type of its own
+    /// is sent by its own `IntoResponse`, which that policy does not reach and
+    /// this cannot see, so such an extractor leaves this uncalled and declares
+    /// both statuses in that type's [`Responses`], as
+    /// `NegotiationRejection::responses` does where it writes
+    /// `NegotiationRejection::into_response`.
     fn describe(operation: &mut OperationCx<'_>) {
         let responses = NegotiationRejection::__served_responses(operation.registry());
         operation.add_responses(&responses);
