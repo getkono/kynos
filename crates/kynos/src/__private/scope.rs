@@ -93,6 +93,9 @@ pub trait NamedOnce {}
 impl NamedOnce for UnnamedBySerde {}
 
 /// Refuses, where `probe` is [`NamedBySerde`], a `#[scope(...)]` key.
+// Equivalent: the one mutant's `()` is what this body returns. The refusal is
+// the bound's, which the mutant keeps.
+#[cfg_attr(test, mutants::skip)]
 pub fn named_once<P: NamedOnce>(probe: &P) {
     let _ = probe;
 }

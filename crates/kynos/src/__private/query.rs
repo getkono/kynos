@@ -184,12 +184,18 @@ impl FlattenAgrees for UnreadBySerde {}
 
 /// Refuses, where `probe` is [`ReadBySerde`], a `#[param(default = ...)]`
 /// serde is not told.
+// Equivalent: the one mutant's `()` is what this body returns. The refusal is
+// the bound's, which the mutant keeps.
+#[cfg_attr(test, mutants::skip)]
 pub fn default_agrees<P: DefaultAgrees>(probe: &P) {
     let _ = probe;
 }
 
 /// Refuses, where `probe` is [`ReadBySerde`], a `#[param(flatten)]` serde is
 /// not told.
+// Equivalent: the one mutant's `()` is what this body returns. The refusal is
+// the bound's, which the mutant keeps.
+#[cfg_attr(test, mutants::skip)]
 pub fn flatten_agrees<P: FlattenAgrees>(probe: &P) {
     let _ = probe;
 }

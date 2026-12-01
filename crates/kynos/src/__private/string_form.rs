@@ -80,8 +80,7 @@ impl<T: serde::de::DeserializeOwned> Reads for Serde<'_, T> {
 /// The fallback of [`Reads`], for a type with no `DeserializeOwned`.
 pub trait Unread {
     /// Nothing, since nothing is read.
-    fn reads(&self, text: &str) -> Option<Result<(), String>> {
-        let _ = text;
+    fn reads(&self, _: &str) -> Option<Result<(), String>> {
         None
     }
 }
