@@ -691,9 +691,11 @@ The commit-gate suites run hk, so loading its configuration is held to the same
 rule. [`hk.pkl`](../hk.pkl) amends the copy of hk's schema under
 [`.config/hk`](../.config/hk) rather than the release's `package://` URL. hk
 1.53.0 evaluates that URL with its built-in evaluator (`pklr` 1.2.0), which
-downloads the package into memory, checks only the HTTP status, and unzips it:
-a 200 carrying less than a whole zip ends hk with `zip error: invalid Zip
-archive: Could not find EOCD`. It keeps no zip on disk, so there is no cached
+downloads the package into memory, refuses only a 4xx or 5xx, and unzips the
+rest: any other status carrying less than a whole zip ends hk with `zip error:
+invalid Zip archive: Could not find EOCD`. That includes the 618 page GitHub's
+CDN answers some downloads with, which is the likelier body behind the failures
+seen, though none was recorded. It keeps no zip on disk, so there is no cached
 one to race on or to find corrupt. hk does cache the evaluated result, but keys
 a configuration amending a URL by its path as well as its content, so a fresh
 clone, a CI runner and every fixture each made the request.
