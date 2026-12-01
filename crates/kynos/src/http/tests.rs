@@ -1,4 +1,52 @@
-use super::{HeaderMap, HeaderValue, header, header_name_eq, join_names, unquoted_str, vary_on};
+use super::{
+    HeaderMap, HeaderValue, describe_code, header, header_name_eq, join_names, unquoted_str,
+    vary_line, vary_on,
+};
+
+/// A status is described by its reason phrase, and by its code where it has
+/// none.
+#[test]
+fn a_status_is_described_by_its_reason_phrase_or_its_code() {
+    assert_eq!(describe_code(404), "Not Found");
+    assert_eq!(describe_code(299), "a `299` response");
+}
+
+/// A line rewritten with more than one member is allocated once, sized exactly:
+/// one grown on the way, or left with room to spare, has another capacity.
+#[test]
+fn a_rewritten_vary_line_is_sized_exactly() {
+    let line = |lines: &[&'static str], names| {
+        let mut fields = HeaderMap::new();
+        for line in lines {
+            fields.append(header::VARY, HeaderValue::from_static(line));
+        }
+        vary_line(&fields, names)
+            .expect("a name is added")
+            .try_into_mut()
+            .expect("the line's only holder")
+    };
+
+    for (line, expected) in [
+        (line(&["origin"], &["cookie"]), "origin, cookie"),
+        (line(&["a, b", "c"], &["d", "e"]), "a, b, c, d, e"),
+        (line(&[], &["accept", "origin"]), "accept, origin"),
+    ] {
+        assert_eq!(&line[..], expected.as_bytes());
+        assert_eq!(line.capacity(), line.len(), "{expected}");
+    }
+}
+
+/// The one name that is the whole field is borrowed, so it allocates nothing.
+#[test]
+fn a_lone_vary_name_is_borrowed() {
+    const NAMES: &[&str] = &["origin"];
+
+    let names: &'static [&'static str] = std::hint::black_box(NAMES);
+    let line = vary_line(&HeaderMap::new(), names).expect("a name is added");
+
+    assert_eq!(&line[..], b"origin");
+    assert_eq!(line.as_ptr(), names[0].as_ptr());
+}
 
 #[test]
 fn header_names_compare_without_regard_to_case() {
