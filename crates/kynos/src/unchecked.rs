@@ -323,8 +323,9 @@ where
     type Error = Infallible;
     type Future = BoxResponse;
 
-    fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        let _ = context;
+    // Its one viable mutant is `Poll::from(Ok(()))`, which is this value.
+    #[cfg_attr(test, mutants::skip)]
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         Poll::Ready(Ok(()))
     }
 
@@ -380,8 +381,9 @@ where
     type Error = Infallible;
     type Future = BoxResponse;
 
-    fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        let _ = context;
+    // Its one viable mutant is `Poll::from(Ok(()))`, which is this value.
+    #[cfg_attr(test, mutants::skip)]
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         Poll::Ready(Ok(()))
     }
 

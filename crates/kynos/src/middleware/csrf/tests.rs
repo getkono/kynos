@@ -217,6 +217,27 @@ fn every_reason_has_a_stable_snake_case_label() {
     }
 }
 
+/// A log line says which field the refusal was read from, and for an `Origin`
+/// whether the request stated an authority to hold it to.
+#[test]
+fn every_reason_prints_the_field_it_was_read_from() {
+    let printed = [
+        CrossSiteReason::FetchSite,
+        CrossSiteReason::Origin,
+        CrossSiteReason::OriginWithoutAuthority,
+    ]
+    .map(|reason| reason.to_string());
+
+    assert!(printed[0].contains("`Sec-Fetch-Site`"), "{}", printed[0]);
+    assert!(printed[1].contains("`Origin`"), "{}", printed[1]);
+    assert!(
+        printed[2].contains("`Origin`") && printed[2].contains("no request authority"),
+        "{}",
+        printed[2]
+    );
+    assert_ne!(printed[1], printed[2]);
+}
+
 /// Trusting one origin does not trust its subdomains.
 ///
 /// A CSRF allow-list that admits a subdomain admits whoever takes that

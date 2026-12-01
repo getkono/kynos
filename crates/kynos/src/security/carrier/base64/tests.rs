@@ -108,6 +108,21 @@ fn every_refusal_has_a_case() {
     );
 }
 
+/// RFC 4648 section 3.5: one credential has one spelling, so each bit past the
+/// end of the last byte must be zero, under one padding character or two.
+#[test]
+fn a_bit_past_the_last_byte_is_refused_wherever_it_is() {
+    for (canonical, spellings) in [
+        ("Zg==", &["Zh==", "Zi==", "Zk==", "Zo=="][..]),
+        ("Zm8=", &["Zm9=", "Zm+="][..]),
+    ] {
+        assert!(decode(canonical).is_some(), "{canonical:?}");
+        for spelling in spellings {
+            assert_eq!(decode(spelling), None, "{spelling:?} for {canonical:?}");
+        }
+    }
+}
+
 /// Whitespace is not a separator here, whatever other decoders allow.
 #[test]
 fn a_token_carrying_whitespace_is_refused() {
