@@ -380,10 +380,10 @@ fn an_in_memory_body_past_its_octets_is_truncated() {
     let Poll::Ready(Some(Err(error))) = Pin::new(&mut body).poll_frame(&mut context) else {
         panic!("a span it cannot fill fails the body");
     };
-    assert_eq!(
-        error.downcast_ref::<Truncated>(),
-        Some(&Truncated { first: 4, last: 9 })
-    );
+    let truncated = error
+        .downcast_ref::<Truncated>()
+        .expect("the failure names the span the source would not fill");
+    assert_eq!((truncated.first(), truncated.last()), (4, 9));
     assert!(matches!(
         Pin::new(&mut body).poll_frame(&mut context),
         Poll::Ready(None)
@@ -393,7 +393,9 @@ fn an_in_memory_body_past_its_octets_is_truncated() {
 /// The in-memory source answers what it holds, and clamps rather than panicking.
 #[tokio::test]
 async fn the_in_memory_source_slices_what_it_has() {
-    let source = InMemory::new(Bytes::from_static(b"0123456789"));
+    let octets = Bytes::from_static(b"0123456789");
+    let source = InMemory::new(octets.clone());
+    assert_eq!(InMemory::from(octets), source);
 
     assert_eq!(source.complete_length().await.unwrap(), 10);
     assert_eq!(source.read_span(2, 4).await.unwrap(), &b"234"[..]);

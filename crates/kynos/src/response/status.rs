@@ -277,6 +277,8 @@ mod sealed {
 pub trait AcceptedLocation: sealed::Sealed {}
 
 impl sealed::Sealed for () {
+    // There is no location to send, so the `()` mutant is this body.
+    #[cfg_attr(test, mutants::skip)]
     fn send(self, response: &mut Response) {
         let _ = response;
     }

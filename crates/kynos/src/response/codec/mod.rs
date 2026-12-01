@@ -157,7 +157,7 @@ impl std::io::Write for BodyWriter {
 
     #[inline]
     fn write_all(&mut self, octets: &[u8]) -> std::io::Result<()> {
-        if self.spilled.capacity() - self.spilled.len() >= octets.len() {
+        if self.spilled.capacity().wrapping_sub(self.spilled.len()) >= octets.len() {
             self.spilled.extend_from_slice(octets);
         } else {
             unlikely();

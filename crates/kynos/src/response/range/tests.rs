@@ -265,6 +265,35 @@ fn an_ignored_range_sends_the_whole_representation() {
     }
 }
 
+/// The status a selection states, for a sender that frames its own answer,
+/// is the one sections 15.3.1 and 15.3.7 give it.
+#[test]
+fn a_selected_part_states_partial_content() {
+    let part = Selection::Part {
+        first: 2,
+        last: 4,
+        complete_length: 10,
+    };
+
+    assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
+}
+
+/// A `Range` reports the reason its field is not applied before any length is
+/// known, and none once the field was read: whether a spec is satisfiable is
+/// the representation's to say.
+#[test]
+fn a_range_reports_why_its_field_is_not_applied() {
+    for (value, expected) in [
+        ("items=0-1", Some(Ignored::UnknownUnit)),
+        ("bytes=nonsense", Some(Ignored::Malformed)),
+        ("bytes=0-1", None),
+        ("bytes=99-", None),
+    ] {
+        let range = Range::<Binary<OctetStream>>::parse(value);
+        assert_eq!(range.ignored(), expected, "{value}");
+    }
+}
+
 // --- The grammar -----------------------------------------------------------
 
 /// What a field value resolves to against a ten-byte representation.
@@ -1023,6 +1052,40 @@ async fn a_refused_delivery_is_bare_and_a_304_carries_its_validators() {
     );
 }
 
+/// Section 9.3.2: a HEAD sends the fields a GET would and no content, whether
+/// or not the transport beneath it would have dropped that content.
+#[tokio::test]
+async fn a_head_carries_the_fields_of_a_get_and_no_content() {
+    let (get_status, get_names, get_empty) = delivered_head(Method::GET, &[]).await;
+    let (status, names, empty) = delivered_head(Method::HEAD, &[]).await;
+
+    assert_eq!((status, names), (get_status, get_names));
+    assert!(!get_empty, "a GET carries the representation");
+    assert!(empty, "a HEAD carries none of it");
+}
+
+/// An empty representation is delivered as a body of no octets: the span a
+/// body reads is inclusive, so one over nothing would promise an octet.
+#[tokio::test]
+async fn an_empty_representation_is_a_body_of_no_octets() {
+    let response = Served::<_, OctetStream>::new(InMemory::default())
+        .deliver(&Conditions {
+            method: Method::GET,
+            fields: HeaderMap::new(),
+        })
+        .await
+        .expect("an in-memory source cannot fail")
+        .into_response();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        field(&response, &header::CONTENT_LENGTH).as_deref(),
+        Some("0")
+    );
+    assert!(http_body::Body::is_end_stream(response.body()));
+    assert_eq!(http_body::Body::size_hint(response.body()).exact(), Some(0));
+}
+
 /// Section 13.1.3: `If-Modified-Since` is ignored unless the method is GET or
 /// HEAD, and RFC 10008 Appendix A.5 evaluates it for QUERY, answering 304.
 #[tokio::test]
@@ -1398,6 +1461,10 @@ fn a_set_is_described_as_the_content_keys_of_the_200_and_206() {
     for status in ["304", "412"] {
         assert!(document[status].get("content").is_none(), "{status}");
     }
+    assert_eq!(
+        document["304"]["description"],
+        "the client's copy is current"
+    );
     let problem: Vec<&String> = document["416"]["content"]
         .as_object()
         .expect("a 416 carries a problem document")
