@@ -162,12 +162,17 @@ fn positional(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> 
 }
 
 /// Moves the handle's cursor as well, which nothing here reads.
+// Compiled out on the Unix hosts that mutate it, so every mutant survives
+// there; the tests hold it on Windows, as they hold the one above on Unix.
+#[cfg_attr(test, mutants::skip)]
 #[cfg(windows)]
 fn positional(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
     std::os::windows::fs::FileExt::seek_read(file, buffer, offset)
 }
 
 /// A target with neither has no positional read in `std`.
+// Compiled out on every host that mutates it, so every mutant survives.
+#[cfg_attr(test, mutants::skip)]
 #[cfg(not(any(unix, windows)))]
 fn positional(_: &File, _: &mut [u8], _: u64) -> io::Result<usize> {
     Err(io::Error::new(
