@@ -479,14 +479,6 @@ impl Rendered {
     }
 }
 
-/// So an interceptor's chain can settle to one it rendered before the
-/// interceptor took the request.
-impl IntoResponse for Rendered {
-    fn into_response(self) -> Response {
-        Rendered::into_response(self)
-    }
-}
-
 /// `problem`, rendered for the request `head` under `policy`, where the
 /// router installed one: an `about:blank` problem takes the identity it
 /// gives, then the problem carries the members it yields.
