@@ -229,6 +229,9 @@ pub trait ProblemPolicy: 'static {
     ///
     /// Defaults to `None` for every problem.
     #[must_use]
+    // Equivalent: the viable mutant's `None` is what this body returns; the
+    // other does not compile.
+    #[cfg_attr(test, mutants::skip)]
     fn identity(origin: ProblemOrigin, status: StatusCode) -> Option<ProblemIdentity> {
         let _ = (origin, status);
         None
@@ -476,14 +479,6 @@ impl Rendered {
         match self {
             Self::Kept(response) | Self::Refused(response) => response,
         }
-    }
-}
-
-/// So an interceptor's chain can settle to one it rendered before the
-/// interceptor took the request.
-impl IntoResponse for Rendered {
-    fn into_response(self) -> Response {
-        Rendered::into_response(self)
     }
 }
 
