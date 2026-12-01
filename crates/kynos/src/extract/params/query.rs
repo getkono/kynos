@@ -59,6 +59,8 @@ pub trait QueryParams: Sized {
     /// is right for a group holding no value to a bound, as a hand-written
     /// [`DecodeQuery`] may; one that does reports the problems it sends here.
     #[must_use]
+    // Equivalent: the viable mutant's `vec![]` is `Vec::new()`; the other does not compile.
+    #[cfg_attr(test, mutants::skip)]
     fn constraint_problems() -> Vec<crate::schema::constraints::ConstraintProblem> {
         Vec::new()
     }

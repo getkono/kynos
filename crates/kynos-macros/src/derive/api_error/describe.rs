@@ -38,13 +38,16 @@ pub(super) fn responses(
             .find(|described| described.status == status)
             .map(|described| described.text.as_str())
     };
-    // Whether the variant is described, as an expression of the body.
-    let kept = |variant: Option<&Ident>| match variant {
-        Some(variant) if filtered => {
-            let name = variant.to_string();
-            quote!(__kynos_keep(#name))
-        }
-        _ => quote!(true),
+    // Whether the variant is described, as an expression of the body. Only an
+    // enum's failures name one, and an enum is always filtered.
+    let kept = |variant: Option<&Ident>| {
+        variant.map_or_else(
+            || quote!(true),
+            |variant| {
+                let name = variant.to_string();
+                quote!(__kynos_keep(#name))
+            },
+        )
     };
 
     let entries = statuses.iter().map(|status| {

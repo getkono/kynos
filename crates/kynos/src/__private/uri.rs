@@ -127,17 +127,18 @@ pub(crate) fn check_percent_decoded_utf8(text: &str) -> Result<(), usize> {
     let mut began = 0;
     let mut index = 0;
 
-    while index < octets.len() {
+    loop {
         if held == 0 {
             // Holding nothing, the literal text before the next `%` is UTF-8
             // already. `index` only ever steps past `%` and escapes, so it is
             // always on a character boundary.
             let Some(skipped) = text[index..].find('%') else {
-                break;
+                return Ok(());
             };
             index += skipped;
         }
         let Some(octet) = escaped_octet(octets, index) else {
+            // The text ending here included.
             if held > 0 {
                 return Err(began);
             }
@@ -157,14 +158,12 @@ pub(crate) fn check_percent_decoded_utf8(text: &str) -> Result<(), usize> {
         held += 1;
         match std::str::from_utf8(&pending[..held]) {
             Ok(_) => held = 0,
-            // Incomplete, and short of the four octets the longest takes.
-            Err(error) if error.error_len().is_none() && held < pending.len() => {}
+            // Incomplete, so short of the four octets the longest takes.
+            Err(error) if error.error_len().is_none() => {}
             Err(_) => return Err(began),
         }
         index += 3;
     }
-
-    if held > 0 { Err(began) } else { Ok(()) }
 }
 
 /// The octet the escape at `index` encodes, or `None` where none begins there.
@@ -174,7 +173,7 @@ fn escaped_octet(octets: &[u8], index: usize) -> Option<u8> {
         return None;
     };
     let digit = |octet: u8| char::from(octet).to_digit(16);
-    let octet = digit(*high)? << 4 | digit(*low)?;
+    let octet = digit(*high)? * 16 + digit(*low)?;
     u8::try_from(octet).ok()
 }
 
