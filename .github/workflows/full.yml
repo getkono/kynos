@@ -1,7 +1,7 @@
 name: Comprehensive
 
-# Diagnostic for #1530, never merged: cold installs of the locked tools that
-# report what each archive on disk is. No build, test or Cargo cache.
+# Diagnostic for #1530, never merged: cold installs through the setup action
+# (its mise cache is off on this branch). No build, test or Cargo cache.
 on:
   workflow_dispatch:
 
@@ -9,71 +9,83 @@ permissions:
   contents: read
 
 jobs:
-  probe:
-    name: Probe (${{ matrix.os }}, mise ${{ matrix.mise }}, ${{ matrix.copy }})
+  # Every archive's first answer is a 618. `unrelayed` is the fault's control:
+  # it must fail its checksums, or `relayed` passing proves nothing.
+  fault:
+    name: Fault (${{ matrix.os }}, ${{ matrix.arm }})
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-24.04-arm, ubuntu-latest]
-        mise: [2026.7.18, 2026.8.6, 2026.11.16]
-        copy: [1, 2]
+        os: [macos-latest, ubuntu-24.04-arm, ubuntu-latest, windows-latest]
+        arm: [relayed, unrelayed]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+      - name: Start the faulty host
+        shell: bash
+        run: |
+          nohup python3 -I .github/fault.py > "$RUNNER_TEMP/fault.log" 2>&1 &
+      - name: Set up through the relay
+        if: matrix.arm == 'relayed'
+        uses: ./.github/actions/setup
+        env:
+          RELAY_UPSTREAM: http://127.0.0.1:18618
       - name: Install mise alone
+        if: matrix.arm == 'unrelayed'
         uses: jdx/mise-action@v4
         with:
-          version: ${{ matrix.mise }}
+          version: 2026.7.18
           install: false
           cache: false
           env: false
-      - name: Install cold, and describe what arrived
+      - name: Install without the relay, which must fail
+        if: matrix.arm == 'unrelayed'
         shell: bash
         env:
           MISE_HTTP_RETRIES: 8
-          MISE_ALWAYS_KEEP_DOWNLOAD: "1"
-          MISE_LOG_LEVEL: debug
         run: |
-          failed=0
-          for round in 1 2 3 4; do
-            export MISE_DATA_DIR="$RUNNER_TEMP/round-$round/data"
-            export MISE_CACHE_DIR="$RUNNER_TEMP/round-$round/cache"
-            mkdir -p "$MISE_DATA_DIR" "$MISE_CACHE_DIR"
-            log="$RUNNER_TEMP/round-$round.log"
-            status=0
-            mise install --locked > "$log" 2>&1 || status=$?
-            echo "::group::round $round exited $status"
-            # What was requested, how it was answered, and what was retried.
-            grep -aE 'GET|HEAD|retrying|transient|mismatch|Expected|Actual|ERROR|WARN' "$log" || true
-            echo "::endgroup::"
-            echo "round $round exited $status; archives on disk:"
-            find "$MISE_DATA_DIR" "$MISE_CACHE_DIR" -type f \
-              \( -name '*.tar.gz*' -o -name '*.tgz*' -o -name '*.tar.xz*' -o -name '*.zip*' \) \
-              -path '*download*' > "$RUNNER_TEMP/found.txt"
-            while IFS= read -r archive; do
-              bytes=$(wc -c < "$archive" | tr -d ' ')
-              digest=$(shasum -a 256 "$archive" | cut -d' ' -f1)
-              locked=no
-              if grep -q "$digest" mise.lock; then locked=yes; fi
-              echo "round=$round bytes=$bytes locked=$locked sha256=$digest ${archive##*/}"
-              if [ "$locked" = no ]; then
-                echo "  type: $(file -b "$archive")"
-                echo "  first bytes:"
-                head -c 600 "$archive" | od -c | head -40
-              fi
-            done < "$RUNNER_TEMP/found.txt"
-            if [ "$status" -ne 0 ]; then
-              failed=1
-              # The same URL as a plain client sees it now: status, type, length.
-              url=$(grep -aoE 'locks https://[^ ]+' "$log" | head -1 | sed 's/^locks //; s/:$//' || true)
-              if [ -n "$url" ]; then
-                curl -sSL -D - -o "$RUNNER_TEMP/plain" "$url" \
-                  | grep -iE '^(HTTP|content-|server|via|x-cache|x-served|age|etag)' || true
-                wc -c < "$RUNNER_TEMP/plain"
-                shasum -a 256 "$RUNNER_TEMP/plain"
-              fi
-            fi
-          done
-          exit "$failed"
+          export MISE_URL_REPLACEMENTS='{"regex:^https://github\\.com/([^/]+/[^/]+/releases/download/.+)$":"http://127.0.0.1:18618/$1"}'
+          status=0
+          mise install --locked > "$RUNNER_TEMP/install.log" 2>&1 || status=$?
+          grep -aE 'mismatch|Expected|Actual|ERROR|WARN' "$RUNNER_TEMP/install.log" || true
+          echo "exit $status"
+          [ "$status" -ne 0 ]
+          grep -qa 'Checksum mismatch' "$RUNNER_TEMP/install.log"
+      - name: Show what was asked, and that the locked tools are there
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          ARM: ${{ matrix.arm }}
+        run: |
+          cat "$RUNNER_TEMP/fault.log"
+          if [ "$ARM" = relayed ]; then
+            echo "relay log:"; cat "$RUNNER_TEMP/relay.log"
+            mise ls --current
+            [ -z "$(mise ls --current --missing)" ]
+          fi
+
+  # The real host, cold, as a job of the tier would set itself up.
+  real:
+    name: Real (${{ matrix.os }}, ${{ matrix.copy }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-24.04-arm, ubuntu-latest, windows-latest]
+        copy: [1, 2, 3]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up
+        uses: ./.github/actions/setup
+      - name: Show what the relay refused, in a later step
+        shell: bash
+        env:
+          ARCHIVE: EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz
+        run: |
+          echo "relay log:"; cat "$RUNNER_TEMP/relay.log"
+          mise ls --current
+          port=$(grep -oE '127\.0\.0\.1:[0-9]+' <<< "$MISE_URL_REPLACEMENTS")
+          curl -fsS -o "$RUNNER_TEMP/archive" "http://$port/$ARCHIVE"
+          wc -c < "$RUNNER_TEMP/archive"

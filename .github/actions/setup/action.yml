@@ -71,7 +71,7 @@ runs:
       with:
         version: 2026.7.18
         install: true
-        cache: true
+        cache: false
 
     - name: Restore Cargo cache
       if: inputs.cargo-cache-key != ''
