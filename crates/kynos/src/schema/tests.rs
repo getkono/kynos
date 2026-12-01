@@ -1553,6 +1553,21 @@ mod merge_patch {
         assert_eq!(read::<Undefaulted>("{}").notes, Nullable::Null);
     }
 
+    /// Each of the three says which it is, and stays that one when mapped.
+    #[test]
+    fn a_member_is_exactly_one_of_left_out_null_and_a_value() {
+        let cases = [
+            (Nullable::Absent, true, false, Nullable::Absent),
+            (Nullable::Null, false, true, Nullable::Null),
+            (Nullable::Value(2_u8), false, false, Nullable::Value(4_u8)),
+        ];
+        for (member, absent, null, doubled) in cases {
+            assert_eq!(member.is_absent(), absent, "{member:?}");
+            assert_eq!(member.is_null(), null, "{member:?}");
+            assert_eq!(member.map(|value| value * 2), doubled);
+        }
+    }
+
     #[test]
     fn applying_a_member_follows_rfc_7396() {
         let applied = |member: Nullable<u8>| {
