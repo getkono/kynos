@@ -75,8 +75,50 @@ def hermetic_environment():
     """
     return {
         key: value
-        for key, value in {**scrubbed_environment(), **HERMETIC}.items()
+        for key, value in {
+            **scrubbed_environment(),
+            **tool_directories(),
+            **HERMETIC,
+        }.items()
         if not (key.startswith("HK_") or key.startswith("CONVCO_"))
+    }
+
+
+def tool_directories():
+    """Where the tools a fixture runs keep what they need, as names to export.
+
+    Each defaults to somewhere under `HOME`, so a fixture given another `HOME`
+    would find no pinned tool, and no trust in this repository's `mise.toml`.
+    """
+    home = Path.home()
+    located = {
+        "CARGO_HOME": home / ".cargo",
+        "RUSTUP_HOME": home / ".rustup",
+    }
+    for name, base, default in (
+        ("MISE_CACHE_DIR", "XDG_CACHE_HOME", ".cache"),
+        ("MISE_CONFIG_DIR", "XDG_CONFIG_HOME", ".config"),
+        ("MISE_DATA_DIR", "XDG_DATA_HOME", ".local/share"),
+        ("MISE_STATE_DIR", "XDG_STATE_HOME", ".local/state"),
+    ):
+        located[name] = Path(os.environ.get(base) or home / default) / "mise"
+    return {name: os.environ.get(name) or str(path) for name, path in located.items()}
+
+
+def isolated_environment(home):
+    """`hermetic_environment` with `home` for `HOME`, and hk's cache under it.
+
+    hk merges `~/.hkrc.pkl` or `$XDG_CONFIG_HOME/hk/config.pkl` into the
+    repository's configuration, and shares one cache between every project of a
+    user. `tool_directories` keeps the tools found.
+    """
+    return {
+        **hermetic_environment(),
+        "HOME": str(home),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_STATE_HOME": str(home / ".local/state"),
+        "HK_CACHE_DIR": str(home / ".cache/hk"),
     }
 
 
@@ -141,8 +183,16 @@ class GateTestCase(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.repository = Path(directory.name)
 
-        self.env = hermetic_environment()
+        # Beside the repository rather than in it, so no commit stages it.
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = Path(home.name)
+
+        self.env = self.environment()
         self.git("-c", "init.defaultBranch=main", "init", "-q", ".")
+
+    def environment(self):
+        return isolated_environment(self.home)
 
     # -- the repositories -------------------------------------------------
 
@@ -301,7 +351,7 @@ class BothHalvesOverOneMerge(GateTestCase):
         exported = mock.patch.dict(os.environ, {"CONVCO_MERGES": "true"})
         exported.start()
         self.addCleanup(exported.stop)
-        self.env = hermetic_environment()
+        self.env = self.environment()
 
         self.git("merge", "--no-commit", "--no-ff", "topic")
         self.assertAccepted(self.gate(MERGE_SUBJECT))
@@ -578,8 +628,45 @@ class TheGateHkRuns(GateTestCase):
         self.addCleanup(exported.stop)
         before = self.git("rev-parse", "HEAD").stdout.strip()
         self.assert_refused(
-            self.commit("Merge branch 'nothing'", environment=hermetic_environment()), before
+            self.commit("Merge branch 'nothing'", environment=self.environment()), before
         )
+
+    def ambient_home(self):
+        """A developer's home directory, exported, with its tools left reachable."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        home = Path(directory.name)
+        exported = mock.patch.dict(
+            os.environ,
+            {
+                **tool_directories(),
+                "HOME": str(home),
+                "XDG_CACHE_HOME": str(home / ".cache"),
+                "XDG_CONFIG_HOME": str(home / ".config"),
+            },
+        )
+        exported.start()
+        self.addCleanup(exported.stop)
+        return home
+
+    def test_no_configuration_of_the_developers_own_reaches_the_gate(self):
+        """hk merges the first of these it finds into the repository's own, so
+        one that cannot be evaluated refuses every commit."""
+        for name in (".hkrc.pkl", ".config/hk/config.pkl"):
+            with self.subTest(name):
+                home = self.ambient_home()
+                (home / name).parent.mkdir(parents=True, exist_ok=True)
+                (home / name).write_text("not pkl {\n")
+                written = self.commit(CONVENTIONAL_SUBJECT.strip(), self.environment())
+                self.assertEqual(written.returncode, 0, written.stdout + written.stderr)
+
+    def test_the_gate_neither_reads_nor_fills_the_developers_cache(self):
+        """hk keys a configuration with no remote part by content alone, so
+        another checkout's entry would answer for this one."""
+        home = self.ambient_home()
+        written = self.commit(CONVENTIONAL_SUBJECT.strip(), self.environment())
+        self.assertEqual(written.returncode, 0, written.stdout + written.stderr)
+        self.assertFalse((home / ".cache" / "hk").exists())
 
 
 class LinkedWorktree(GateTestCase):

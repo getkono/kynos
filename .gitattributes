@@ -15,6 +15,10 @@ references/** -text linguist-vendored
 
 references/rfc9110.txt -text whitespace=-trailing-space
 
+# hk's configuration schema, vendored and pinned by `.config/hk/SHA256SUMS`,
+# for the same reason.
+.config/hk/** -text linguist-vendored
+
 # A fuzz seed is the bytes a parser is fed, so a CRLF a protocol requires --
 # the PROXY protocol's version 1 line, an HTTP head -- must survive the
 # checkout rather than be normalized into an input the parser refuses.
