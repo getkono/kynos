@@ -50,18 +50,15 @@ pub(crate) fn refusal(slug: &str) -> Option<Refusal> {
 /// Whether `bytes` is a non-empty run of the characters RFC 3986 admits in a
 /// path, `pchar` and `/`, each `%` opening a percent-encoded octet.
 fn characters(bytes: &[u8]) -> bool {
-    let mut index = 0;
+    let mut rest = bytes.iter();
     let mut admitted = !bytes.is_empty();
-    while let (true, Some(&byte)) = (admitted, bytes.get(index)) {
-        let width = if byte == b'%' { 3 } else { 1 };
+    while let (true, Some(&byte)) = (admitted, rest.next()) {
         admitted = if byte == b'%' {
-            bytes
-                .get(index + 1..index + 3)
-                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+            rest.next().is_some_and(u8::is_ascii_hexdigit)
+                && rest.next().is_some_and(u8::is_ascii_hexdigit)
         } else {
             byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/".contains(&byte)
         };
-        index += width;
     }
     admitted
 }
