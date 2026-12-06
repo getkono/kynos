@@ -142,6 +142,40 @@ checksum = "sha256:58854aaeaf84fee3266d1b4d9c45df585fe0478c7cabb4db4fac8f060a636
 url = "https://github.com/obi1kenobi/cargo-semver-checks/releases/download/v0.50.0/cargo-semver-checks-x86_64-pc-windows-msvc.zip"
 url_api = "https://api.github.com/repos/obi1kenobi/cargo-semver-checks/releases/assets/498090877"
 
+[[tools."github:release-plz/release-plz"]]
+version = "release-plz-v0.4.3"
+backend = "github:release-plz/release-plz"
+
+[tools."github:release-plz/release-plz"."platforms.linux-arm64"]
+checksum = "sha256:2cde0ccd8355abb8f710f0173d37fcd2eb216d6d91d81cf340ca6c047a9119c9"
+url = "https://github.com/release-plz/release-plz/releases/download/release-plz-v0.4.3/release-plz-aarch64-unknown-linux-gnu.tar.gz"
+url_api = "https://api.github.com/repos/release-plz/release-plz/releases/assets/701219281"
+
+[tools."github:release-plz/release-plz"."platforms.linux-arm64-musl"]
+checksum = "sha256:f9968983da816f30ad8423b5ce7ac93e1e305f913bab6c164b88fbeab434d7cb"
+url = "https://github.com/release-plz/release-plz/releases/download/release-plz-v0.4.3/release-plz-aarch64-unknown-linux-musl.tar.gz"
+url_api = "https://api.github.com/repos/release-plz/release-plz/releases/assets/701215871"
+
+[tools."github:release-plz/release-plz"."platforms.linux-x64"]
+checksum = "sha256:f4b0cc404cd9a58cd1b33f49e439bba65186773f63e323ea47f3ea57e557a3d3"
+url = "https://github.com/release-plz/release-plz/releases/download/release-plz-v0.4.3/release-plz-x86_64-unknown-linux-gnu.tar.gz"
+url_api = "https://api.github.com/repos/release-plz/release-plz/releases/assets/701209939"
+
+[tools."github:release-plz/release-plz"."platforms.linux-x64-musl"]
+checksum = "sha256:4a4cfa92ea2abaee02b40daa596a95ca2725816a6a32cb03a8f48ddead287681"
+url = "https://github.com/release-plz/release-plz/releases/download/release-plz-v0.4.3/release-plz-x86_64-unknown-linux-musl.tar.gz"
+url_api = "https://api.github.com/repos/release-plz/release-plz/releases/assets/701216315"
+
+[tools."github:release-plz/release-plz"."platforms.macos-arm64"]
+checksum = "sha256:b2c6e636199c7fa9dae8838fbebb49cb99933908eb7dd67f25ec831bb38e1c52"
+url = "https://github.com/release-plz/release-plz/releases/download/release-plz-v0.4.3/release-plz-aarch64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/release-plz/release-plz/releases/assets/701217491"
+
+[tools."github:release-plz/release-plz"."platforms.windows-x64"]
+checksum = "sha256:399810701ef0b3ed4b58f0002e2df2e13268e1fef69c7a322d6f3b45a79cb7a8"
+url = "https://github.com/release-plz/release-plz/releases/download/release-plz-v0.4.3/release-plz-x86_64-pc-windows-msvc.zip"
+url_api = "https://api.github.com/repos/release-plz/release-plz/releases/assets/701226974"
+
 [[tools."github:taiki-e/cargo-hack"]]
 version = "0.6.47"
 backend = "github:taiki-e/cargo-hack"

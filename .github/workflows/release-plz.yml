@@ -38,16 +38,27 @@ jobs:
           # Release-plz uses the API, so no credential goes on disk.
           persist-credentials: false
       # The toolchain every other job uses: `cargo publish` builds the
-      # tarball with all features.
+      # tarball with all features, and the locked release-plz.
       - &setup
         name: Set up
         uses: ./.github/actions/setup
+      - &git-user
+        name: Configure git as the token's user
+        # As `release-plz/git-config` did: the name, else the login, and the
+        # login's noreply address.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          viewer="$(gh api graphql \
+            -f query='query { viewer { name login databaseId } }' \
+            --jq '.data.viewer')"
+          login="$(jq -er .login <<<"$viewer")"
+          name="$(jq -r '.name // empty' <<<"$viewer")"
+          id="$(jq -er .databaseId <<<"$viewer")"
+          git config --global user.name "${name:-$login}"
+          git config --global user.email "$id+$login@users.noreply.github.com"
       - name: Run release-plz
-        # Pinned to a commit: this step publishes, so a repointed tag would be
-        # an unreviewed change. Dependabot keeps the pin current.
-        uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
-        with:
-          command: release
+        run: mise run release:publish
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -69,11 +80,10 @@ jobs:
     steps:
       - *checkout
       - *setup
+      - *git-user
       - name: Run release-plz
         id: release-plz
-        uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
-        with:
-          command: release-pr
+        run: mise run release:pr
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       # Release-plz leaves `fuzz/Cargo.lock` behind (`docs/releasing.md`). What

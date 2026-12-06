@@ -4,6 +4,12 @@ Release-plz does the release. This records the parts it cannot: the loop a human
 drives, and the Trusted Publishing config that lives on crates.io rather than in
 this repository.
 
+Its binary is pinned in `mise.toml`'s `[tools]` and locked by digest in
+`mise.lock`, rather than taken through `release-plz/action`, which downloads
+cargo-binstall unchecked. `release-plz.yml` runs it through the `release:publish`
+and `release:pr` tasks. Dependabot does not reach the pin, so moving it is a
+human's edit.
+
 This is a runbook, plus the [versioning policy](#versioning-stays-0x) it
 releases under. Nothing else here is normative for implementation work.
 

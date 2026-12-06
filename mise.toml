@@ -15,6 +15,11 @@ hk = "1.53.0"
 "github:convco/convco" = "0.7.0"
 "github:obi1kenobi/cargo-semver-checks" = "0.50.0"
 "github:EmbarkStudios/cargo-deny" = "0.20.2"
+# Only the release jobs run it, through `release:publish` and `release:pr`. It
+# is here rather than task-scoped so `mise.lock` holds its digests: it publishes,
+# and a task-scoped tool is checked only against whatever digest GitHub reports
+# for its asset at the time. Tagged like nextest. Nothing bumps it but a human.
+"github:release-plz/release-plz" = "release-plz-v0.4.3"
 # The interpreter every `scripts/` task also pins. Here as well so the CI setup
 # step installs and caches it, and no job downloads it at task time;
 # `tooling:check` holds it equal to those pins and to `PYTHON_FLOOR`.
@@ -827,6 +832,47 @@ description = "Prepare the commit that brings a release branch's fuzz/Cargo.lock
 # `release-plz.yml` runs it, and sends the request it prepares.
 tools = { python = "3.11.16" }
 run = "python3 scripts/release_fuzz_lock.py"
+
+# Release-plz from the `[tools]` pin rather than through `release-plz/action`,
+# which fetches cargo-binstall's latest release with no checksum and no retry.
+# The flags and outputs are the action's at v0.5.148. `release-plz.yml` runs
+# both, with `GITHUB_TOKEN` set and git's user configured.
+[tasks."release:publish"]
+description = "Publish and tag what a merged release pull request versions"
+# No `--token`: release-plz takes a short-lived crates.io token through
+# Trusted Publishing (docs/releasing.md).
+usage = '''
+flag "--dry-run" help="Report what would be published, and publish nothing"
+'''
+run = '''
+set -eu
+: "${GITHUB_TOKEN:?release-plz needs GITHUB_TOKEN}"
+set -- release --git-token "$GITHUB_TOKEN" --forge github -o json
+if [ "${usage_dry_run:-false}" = true ]; then
+  set -- "$@" --dry-run
+fi
+release-plz "$@"
+'''
+
+[tasks."release:pr"]
+description = "Open or refresh the release pull request"
+# `pr`, the first pull request or `{}`, and `prs_created` go to
+# `GITHUB_OUTPUT`, which the fuzz lockfile steps read.
+run = '''
+set -eu
+: "${GITHUB_TOKEN:?release-plz needs GITHUB_TOKEN}"
+: "${GITHUB_REPOSITORY:?release-plz needs GITHUB_REPOSITORY}"
+: "${GITHUB_OUTPUT:?the outputs go to GITHUB_OUTPUT}"
+# An assignment carries release-plz's status to `set -e`.
+out="$(release-plz release-pr --git-token "$GITHUB_TOKEN" \
+  --repo-url "${GITHUB_SERVER_URL:-https://github.com}/$GITHUB_REPOSITORY" \
+  --forge github -o json)"
+echo "release_pr_output: $out"
+printf '%s' "$out" | jq -er '
+  .prs as $prs
+  | "pr=\($prs[0] // {} | tojson)", "prs_created=\($prs | length > 0)"
+' >> "$GITHUB_OUTPUT"
+'''
 
 [tasks.check]
 description = "Run formatting, linting, and tests"
