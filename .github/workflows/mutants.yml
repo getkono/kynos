@@ -54,6 +54,7 @@ jobs:
         uses: ./.github/actions/setup
         with:
           incremental: true
+          tasks: mutants
       - name: Test the mutants on changed lines
         # Under the job's bound, so the report is still uploaded.
         timeout-minutes: 280
@@ -87,6 +88,7 @@ jobs:
         uses: ./.github/actions/setup
         with:
           incremental: true
+          tasks: mutants
       - name: Test this night's shard
         # Under the job's bound, so the report is still uploaded.
         timeout-minutes: 330
