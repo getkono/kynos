@@ -346,9 +346,10 @@ class PythonPins(unittest.TestCase):
 class PythonToolsPin(unittest.TestCase):
     """Whether `mise.toml` pins the scripts' interpreter under `[tools]` too.
 
-    The CI setup step installs and caches `[tools]` only. Without this pin,
-    or with one that differs from the task pins, every job downloads CPython
-    at task time, and nothing else notices until a download host blips.
+    The CI setup step installs `[tools]`, and a task's own tools only for a
+    job that lists the task. Without this pin, or with one that differs from
+    the task pins, every other job downloads CPython at task time, and nothing
+    else notices until a download host blips.
     """
 
     TASK = '[tasks."probe"]\ntools = {{ python = "{pin}" }}\nrun = "python3 scripts/probe.py"\n'
