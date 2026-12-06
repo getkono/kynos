@@ -9,7 +9,7 @@ lockfile = true
 hk = "1.53.0"
 # Upstream release binaries rather than `cargo:`, which compiles from source.
 "github:taiki-e/cargo-llvm-cov" = "0.8.7"
-"github:taiki-e/cargo-hack" = "0.6.36"
+"github:taiki-e/cargo-hack" = "0.6.47"
 # nextest tags releases `cargo-nextest-<version>`, so the tag is the version.
 "github:nextest-rs/nextest" = { version = "cargo-nextest-0.9.140", exe = "cargo-nextest" }
 "github:convco/convco" = "0.7.0"
