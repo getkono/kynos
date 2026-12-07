@@ -34,6 +34,8 @@ jobs:
         uses: actions/checkout@v7
       - name: Set up
         uses: ./.github/actions/setup
+        with:
+          tasks: fuzz
       - name: List the targets
         id: list
         run: |
@@ -55,6 +57,8 @@ jobs:
         uses: actions/checkout@v7
       - name: Set up
         uses: ./.github/actions/setup
+        with:
+          tasks: fuzz
       - name: Search for a failing input
         env:
           SECONDS_PER_TARGET: ${{ inputs.seconds || '1200' }}

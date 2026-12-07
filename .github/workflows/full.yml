@@ -252,8 +252,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
       # No `cargo-cache-key`: the targets build under `fuzz/target/`.
+      # `fuzz:check` replays through `fuzz`, which carries cargo-fuzz.
       - name: Set up
         uses: ./.github/actions/setup
+        with:
+          tasks: fuzz
       - name: Build every target and replay its corpus
         run: mise run fuzz:check
 
@@ -313,6 +316,8 @@ jobs:
         uses: actions/checkout@v7
       - name: Set up
         uses: ./.github/actions/setup
+        with:
+          tasks: profile:requests
       # `profile:valgrind`'s version, from mise.toml: the CPU features Valgrind
       # reports decide which routines a dependency picks.
       - name: Read the pinned Valgrind version

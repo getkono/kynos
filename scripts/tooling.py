@@ -256,8 +256,10 @@ def python_pin_failures(text, scripts, floor=PYTHON_FLOOR):
 def python_tools_pin_failures(text, floor=PYTHON_FLOOR):
     """What `mise.toml`'s `[tools]` `python` pin does not hold.
 
-    The setup step installs and caches `[tools]` only, so the interpreter the
-    `scripts/` tasks pin must be pinned there too, at the same version and at
+    The setup step installs `[tools]`, and beyond it only the tools of the
+    tasks a job lists in its `tasks` input, which most jobs running a
+    `scripts/` task do not; so the interpreter the `scripts/` tasks pin must be
+    pinned there too, at the same version and at
     `floor`; otherwise each job downloads it at task time. `text` is the file;
     unparseable TOML is reported rather than raised.
     """
@@ -273,8 +275,9 @@ def python_tools_pin_failures(text, floor=PYTHON_FLOOR):
     if pin is None:
         return [
             "mise.toml pins no `python` under `[tools]`. The CI setup step "
-            "installs and caches that table only, so every job running a "
-            "scripts/ task downloads its interpreter at task time with no cache "
+            "installs that table, and a task's own tools only for a job that "
+            "lists the task, so a job running a scripts/ task otherwise "
+            "downloads its interpreter at task time with no cache "
             "in front of it, and a transient error from the download host fails "
             "the job. Pin the version the script tasks carry, at the "
             f"{stated} floor"

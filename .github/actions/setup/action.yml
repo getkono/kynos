@@ -17,6 +17,14 @@ inputs:
       edits, so incremental is dead weight.
     required: false
     default: "false"
+  tasks:
+    description: >-
+      Space-separated mise tasks whose own `tools` to install here, under the
+      same retries as `[tools]`, for a job that runs them. A task-scoped tool
+      is otherwise downloaded when the task first runs, where nothing retries
+      a refused download.
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -26,8 +34,8 @@ runs:
     # seconds, so a tool download outlasts a transient failure of its host; a
     # persistent one still fails once they run out. It covers a 408, a 429, a
     # 5xx and a broken transfer, and not a checksum mismatch, which the install
-    # below retries. Job-wide, since a task-scoped tool outside `[tools]` still
-    # downloads at task time.
+    # below retries. Job-wide, since a task-scoped tool no job lists in `tasks`
+    # still downloads at task time.
     - name: Set the build environment
       shell: bash
       env:
@@ -65,11 +73,37 @@ runs:
     # fetches a refused archive anew, since mise deletes it, and keeps the tools
     # already installed. Nothing left to install, as after a cache hit, downloads
     # nothing.
+    #
+    # The `tasks` input's tools are installed in the same attempt. `mise.lock`
+    # holds none of them, so they install unlocked, checked against the digest
+    # GitHub records for the asset instead.
     - name: Install tools
       shell: bash
+      env:
+        TASKS: ${{ inputs.tasks }}
       run: |
+        set -euo pipefail
+        tools=()
+        for task in $TASKS; do
+          # A non-string value is a tool with options, which `tool@version`
+          # cannot carry.
+          spec="$(mise tasks info "$task" --json \
+            | jq -r '.tools | to_entries[]
+                | if (.value | type) == "string" then "\(.key)@\(.value)"
+                  else error("\(.key) has options") end')" || {
+            echo "::error::cannot read the tools of task '$task'"
+            exit 1
+          }
+          if [ -z "$spec" ]; then
+            echo "::error::task '$task' declares no tools of its own"
+            exit 1
+          fi
+          mapfile -t -O "${#tools[@]}" tools <<<"$spec"
+        done
         for attempt in 1 2 3; do
-          if mise install --locked; then
+          if mise install --locked \
+            && { [ "${#tools[@]}" -eq 0 ] \
+              || mise install "${tools[@]}"; }; then
             exit 0
           fi
           echo "::warning::mise install failed on attempt $attempt of 3; its error is above"
