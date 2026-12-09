@@ -38,6 +38,19 @@ fn a_chrono_type_is_marked_once_wherever_it_is_written() {
     }
 }
 
+/// The marker is the constant named as an item's whole initializer: its
+/// tokens carry the user's span, so Clippy lints them as the user's code, and
+/// a `let` binding the unit constant trips `let_unit_value` beside the
+/// intended `deprecated`.
+#[test]
+fn the_marker_names_the_constant_with_no_binding() {
+    let tokens = type_markers(&parse_quote!(chrono::NaiveDate));
+    let expected = quote::quote! {
+        const _: () = ::kynos::__private::temporal::chrono_is_unmaintained;
+    };
+    assert_eq!(tokens.to_string(), expected.to_string());
+}
+
 /// jiff's `civil::DateTime` takes no type arguments, which is what tells the
 /// two backends' `DateTime` apart.
 #[test]

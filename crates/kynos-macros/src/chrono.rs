@@ -55,11 +55,11 @@ pub(crate) fn type_markers(ty: &Type) -> TokenStream2 {
     found
         .into_iter()
         .map(|ty| {
+            // Not `#[allow(deprecated)]`: this use is the warning. The tokens
+            // carry the user's span, so Clippy lints them as the user's code;
+            // naming the constant as the whole initializer binds nothing.
             quote_spanned! { ty.span() =>
-                const _: () = {
-                    // Not `#[allow(deprecated)]`: this use is the warning.
-                    let _ = ::kynos::__private::temporal::chrono_is_unmaintained;
-                };
+                const _: () = ::kynos::__private::temporal::chrono_is_unmaintained;
             }
         })
         .collect()
