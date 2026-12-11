@@ -639,14 +639,19 @@ def released():
     return tag, tables
 
 
-def write_tsv(path, header, names, rows):
-    """A baseline file: `#` prose, one header line, one line per point."""
+def render_tsv(header, names, rows):
+    """A baseline file's text: `#` prose, one header line, one line per point."""
     lines = ["\t".join(["feature", *names])]
     lines += [
         "\t".join([label, *(str(values[name]) for name in names)])
         for label, values in rows.items()
     ]
-    path.write_text(header + "\n".join(lines) + "\n")
+    return header + "\n".join(lines) + "\n"
+
+
+def write_tsv(path, header, names, rows):
+    """`render_tsv`, written to `path`."""
+    path.write_text(render_tsv(header, names, rows))
 
 
 def recorded_versions(recorded):
@@ -872,9 +877,12 @@ def gate(reasons):
     return [
         "### Release gate: not recorded",
         "",
-        "These numbers are not the committed ones. Run `mise run cost:record` "
-        "in a pull request of its own and review each row it moves: that diff "
-        "is where this release's cost is accepted or sent back.",
+        "These numbers are not the committed ones. To accept them, run the "
+        "**Accept cost** workflow from the Actions tab: it opens a pull "
+        "request recording them, described by a digest of what moved, and "
+        "merging it accepts this release's cost (`docs/releasing.md`, step "
+        "3). `mise run cost:record` in a pull request of its own does the "
+        "same by hand.",
         "",
         *[f"- {reason}" for reason in reasons],
         "",
@@ -1175,7 +1183,8 @@ def main():
             print(f"cost: {reason}", file=sys.stderr)
         fail(
             "the release gate found numbers nobody recorded; "
-            "run `mise run cost:record` and review the diff",
+            "run the Accept cost workflow, or `mise run cost:record`, and "
+            "review the diff",
             UNRECORDED,
         )
 

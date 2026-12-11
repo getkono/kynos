@@ -41,24 +41,44 @@ releases under. Nothing else here is normative for implementation work.
 3. **Record what the release costs.** `Cost trend` fails on the release pull
    request unless the baselines under `crates/kynos/cost/` are exactly what
    this release measures, including the floor every feature's delta is taken
-   over. Its job summary lists each number that moved, and everything that
-   moved since the last `kynos-v*` tag. To clear it, run `mise run cost:record`
-   on a branch from `master` and open a pull request; reviewing that diff is
-   deciding whether each increase is one this release means to ship. Merging
-   it refreshes the release pull request, whose CI then has to be asked for
-   again. A release that moved nothing passes as it is.
+   over. To clear it, once that run has finished:
 
-   The refused run's `cost-report` artifact holds the three `cost-*.tsv` files
-   `cost:record` would write, measured on the release's own merge, so copying
-   them over `crates/kynos/cost/` is the same re-record without the local
-   builds, and the route to prefer: it was measured after the version bump.
-   Only the codec sweep has been checked across a bump, and moved nothing
-   there. A merge to `master` that moves a cost before the re-record lands
-   refuses the release again, and the answer is the same step against the new
-   head. So does a runner image that changes rustc or the system C compiler a
-   baseline names, since every number it measured is then the compiler's
-   rather than Kynos's: re-record, and do not record on a machine that is not
-   the runner.
+   1. Run **Accept cost** from the Actions tab (`cost-accept.yml`), on
+      `master`, with no input. It takes the release pull request's newest
+      `Comprehensive` run, and opens a pull request recording the three
+      `cost-*.tsv` tables that run measured.
+   2. Close and reopen that pull request so its CI runs, for the reason step 2
+      gives.
+   3. Read its description, which is the whole review: why the gate refused,
+      every number that moved and against what, and what merging decides.
+      Merge it to accept the cost; close it to send the cost back, which makes
+      an increase nobody meant a fix on `master`.
+   4. Merging refreshes the release pull request, whose CI then has to be
+      asked for again.
+
+   A release that moved nothing passes as it is. The job summary of
+   `Cost trend` is the full report behind that digest, with per-function
+   attribution for codegen; it is for when the digest raises a question, not
+   for every release.
+
+   Reading the numbers: each table is a fixture built once per feature. A
+   feature's row is what enabling it adds over the floor row (`openapi31`, or
+   `(no codec)` for codecs), and the floor is what every program pays. A
+   change of compiler (rustc, or the runner's C compiler) moves every number
+   with no change in Kynos, so across one the digest splits each move by
+   `master`'s last run on the old compiler: *Kynos* is what merged under the
+   old compiler, *compiler + later* the rest. Without such a run, whose
+   artifact may have expired, it says no split was possible. Under one
+   compiler, a move is a change on `master` since the last record.
+
+   The run's numbers are the ones to record because they were measured on the
+   release's own merge, after the version bump; recording them locally with
+   `mise run cost:record` on a branch from `master` is the same by hand, but
+   only on the runner, since a different compiler records different numbers.
+   A merge to `master` that moves a cost before the re-record lands refuses
+   the release again, and so does a runner image that changes rustc or the
+   system C compiler: run **Accept cost** again against the new run. It
+   refuses a run that is not on the release pull request's current head.
 
    This is what makes a tag's baselines that release's own numbers, which is
    how the next release is compared against it without rebuilding it. The gate

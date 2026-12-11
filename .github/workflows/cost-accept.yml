@@ -1,0 +1,194 @@
+name: Accept cost
+
+# The button for step 3 of `docs/releasing.md`'s loop. It takes the open
+# release pull request's newest `Comprehensive` run, and where that run's
+# `Cost trend` refused, opens a pull request against `master` recording what
+# it measured, described by a digest of what moved. Merging that pull request
+# accepts the cost; closing it sends the cost back.
+#
+# Under `GITHUB_TOKEN`, as `release-plz.yml` is, so the pull request it opens
+# starts no checks by itself: a human closes and reopens it.
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: >-
+          The Comprehensive run whose cost to accept. Blank for the newest one
+          on the open release pull request, which is the one to accept.
+        required: false
+        default: ""
+
+# Nothing is granted by default; the job asks for exactly what it needs.
+permissions: {}
+
+# Two presses at once would open two pull requests for one run.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  accept:
+    name: Accept cost
+    # The script and the baselines it compares against are `master`'s.
+    if: github.repository_owner == 'getkono' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      # The run's jobs and its `cost-report` artifact.
+      actions: read
+      # The new branch, and the commit on it.
+      contents: write
+      # The release pull request, read, and the one this opens.
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Set up
+        uses: ./.github/actions/setup
+        with:
+          tasks: cost:accept
+      # Only a `full.yml` run on the release pull request's current head is
+      # accepted: an older head's numbers would be refused by the gate again,
+      # and any other run's were not measured on the release at all.
+      - name: Find the refused run
+        id: run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN: ${{ inputs.run }}
+        run: |
+          set -euo pipefail
+          pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open \
+            --json number,title,headRefName,headRefOid \
+            --jq '[.[] | select(.headRefName | startswith("release-plz-"))]')"
+          if [ "$(jq length <<<"$pr")" -ne 1 ]; then
+            echo "::error::expected one open release-plz- pull request, found $(jq length <<<"$pr")"
+            exit 1
+          fi
+          number="$(jq -er '.[0].number' <<<"$pr")"
+          head="$(jq -er '.[0].headRefOid' <<<"$pr")"
+          if [ -z "$RUN" ]; then
+            RUN="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow full.yml \
+              --commit "$head" --event pull_request --limit 1 \
+              --json databaseId --jq '.[0].databaseId // empty')"
+            if [ -z "$RUN" ]; then
+              echo "::error::#$number has no Comprehensive run at $head; ask it for CI first (docs/releasing.md step 2)"
+              exit 1
+            fi
+          fi
+          run="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN")"
+          if ! jq -e --arg head "$head" --arg repo "$GITHUB_REPOSITORY" '
+              .path == ".github/workflows/full.yml"
+              and .event == "pull_request"
+              and .head_sha == $head
+              and .head_repository.full_name == $repo' <<<"$run" >/dev/null; then
+            echo "::error::run $RUN is not a Comprehensive run on #$number's head $head"
+            exit 1
+          fi
+          verdict="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name == "Cost trend") | .conclusion')"
+          case "$verdict" in
+            success)
+              echo "::notice::#$number's Cost trend passed in run $RUN; there is no cost to accept"
+              exit 0 ;;
+            failure) ;;
+            *)
+              echo "::error::run $RUN's Cost trend has not refused (${verdict:-not run}); wait for it to finish"
+              exit 1 ;;
+          esac
+          {
+            echo "id=$RUN"
+            echo "url=$(jq -er .html_url <<<"$run")"
+            echo "pr=$number"
+            echo "head=$head"
+            echo "title=$(jq -er '.[0].title' <<<"$pr")"
+          } >> "$GITHUB_OUTPUT"
+      - name: Download the run's cost report
+        if: steps.run.outputs.id != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN: ${{ steps.run.outputs.id }}
+        run: |
+          gh run download "$RUN" --repo "$GITHUB_REPOSITORY" --name cost-report \
+            --dir "$RUNNER_TEMP/cost-report"
+      # Across a compiler change the release's moves mix the compiler's with
+      # Kynos's. `master`'s newest run still on the recorded compilers splits
+      # them; none is left once its artifacts expire, and the digest says so.
+      - name: Find master's last run on the recorded compiler
+        id: bridge
+        if: steps.run.outputs.id != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          compilers() { grep -E '^# (toolchain|host|cc):' "$1" 2>/dev/null || true; }
+          recorded="$(compilers crates/kynos/cost/binary.tsv)"
+          if [ "$(compilers "$RUNNER_TEMP/cost-report/cost-binary.tsv")" = "$recorded" ]; then
+            exit 0
+          fi
+          for run in $(gh run list --repo "$GITHUB_REPOSITORY" --workflow full.yml \
+              --branch master --event push --status completed --limit 100 \
+              --json databaseId --jq '.[].databaseId'); do
+            dir="$RUNNER_TEMP/bridge-$run"
+            gh run download "$run" --repo "$GITHUB_REPOSITORY" --name cost-report \
+              --dir "$dir" 2>/dev/null || continue
+            if [ "$(compilers "$dir/cost-binary.tsv")" = "$recorded" ]; then
+              gh run view "$run" --repo "$GITHUB_REPOSITORY" --json url,headSha \
+                --jq '"url=\(.url)", "sha=\(.headSha)"' >> "$GITHUB_OUTPUT"
+              echo "dir=$dir" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            rm -rf "$dir"
+          done
+          echo "::notice::no master run on the recorded compiler is left; the digest cannot split the compiler's moves from Kynos's"
+      # A table the script cannot read is refused; nothing from the artifact
+      # is executed or committed as it arrived.
+      - name: Prepare the commit and its description
+        id: prepare
+        if: steps.run.outputs.id != ''
+        env:
+          BRIDGE: ${{ steps.bridge.outputs.dir }}
+          BRIDGE_URL: ${{ steps.bridge.outputs.url }}
+          BRIDGE_SHA: ${{ steps.bridge.outputs.sha }}
+          REPORT: ${{ runner.temp }}/cost-report
+          RUN_ID: ${{ steps.run.outputs.id }}
+          RUN_URL: ${{ steps.run.outputs.url }}
+          RELEASE_PR: ${{ steps.run.outputs.pr }}
+          RELEASE_HEAD: ${{ steps.run.outputs.head }}
+          RELEASE_TITLE: ${{ steps.run.outputs.title }}
+          HEAD: ${{ github.sha }}
+        run: mise run cost:accept
+      # Through the API, so no credential goes on disk. The commit names the
+      # head it was prepared over, so a moved branch refuses it.
+      - name: Open the pull request
+        if: steps.prepare.outputs.request != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ steps.prepare.outputs.branch }}
+          TITLE: ${{ steps.prepare.outputs.title }}
+          REQUEST: ${{ steps.prepare.outputs.request }}
+          BODY: ${{ steps.prepare.outputs.body }}
+        run: |
+          set -euo pipefail
+          open="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" \
+            --state open --json url --jq '.[0].url // empty')"
+          if [ -n "$open" ]; then
+            echo "::notice::this run's cost is already proposed at $open"
+            exit 0
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/heads/$BRANCH" -f sha="$GITHUB_SHA" >/dev/null
+          oid="$(gh api graphql --input "$REQUEST" \
+            --jq '.data.createCommitOnBranch.commit.oid // empty')"
+          if [ -z "$oid" ]; then
+            echo "GitHub reported no commit on $BRANCH" >&2
+            exit 1
+          fi
+          url="$(gh pr create --repo "$GITHUB_REPOSITORY" --base master \
+            --head "$BRANCH" --title "$TITLE" --body-file "$BODY")"
+          echo "::notice::opened $url; close and reopen it to run its CI"
+          {
+            echo "Opened $url. Close and reopen it to run its CI, then review it:"
+            echo
+            cat "$BODY"
+          } >> "$GITHUB_STEP_SUMMARY"

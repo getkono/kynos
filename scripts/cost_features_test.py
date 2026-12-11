@@ -1053,6 +1053,7 @@ class ReleaseGate(unittest.TestCase):
             ["`binary.tsv` has no recorded baseline"],
         )
         self.assertIn("### Release gate: not recorded", text)
+        self.assertIn("**Accept cost** workflow", text)
         self.assertIn("mise run cost:record", text)
         self.assertLess(text.index("Release gate"), text.index("Binary delta"))
 
