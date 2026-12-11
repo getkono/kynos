@@ -639,14 +639,19 @@ def released():
     return tag, tables
 
 
-def write_tsv(path, header, names, rows):
-    """A baseline file: `#` prose, one header line, one line per point."""
+def render_tsv(header, names, rows):
+    """A baseline file's text: `#` prose, one header line, one line per point."""
     lines = ["\t".join(["feature", *names])]
     lines += [
         "\t".join([label, *(str(values[name]) for name in names)])
         for label, values in rows.items()
     ]
-    path.write_text(header + "\n".join(lines) + "\n")
+    return header + "\n".join(lines) + "\n"
+
+
+def write_tsv(path, header, names, rows):
+    """`render_tsv`, written to `path`."""
+    path.write_text(render_tsv(header, names, rows))
 
 
 def recorded_versions(recorded):
