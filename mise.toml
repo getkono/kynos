@@ -215,12 +215,23 @@ description = "Record the measured deltas as the committed baseline"
 env = { KYNOS_COST = "overwrite" }
 run = "mise run cost:features"
 
-[tasks."cost:test"]
-description = "Test the cost sweep's parsers and its report"
-# The sweep's parsers and report, which regress silently; compiles nothing, so
-# it is in `check`.
+[tasks."cost:accept"]
+description = "Prepare the pull request that records a refused release run's cost"
+# `cost-accept.yml` runs it over the downloaded `cost-report` artifact, and
+# sends what it prepares (docs/releasing.md).
 tools = { python = "3.11.16" }
-run = "python3 scripts/cost_features_test.py"
+run = "python3 scripts/cost_accept.py"
+
+[tasks."cost:test"]
+description = "Test the cost sweep's parsers and its report, and the digest that accepts it"
+# The sweep's parsers and report, which regress silently; compiles nothing, so
+# it is in `check`. The second script otherwise runs only when a release is
+# refused, where a fault in it shows at the worst time.
+tools = { python = "3.11.16" }
+run = [
+  "python3 scripts/cost_features_test.py",
+  "python3 scripts/cost_accept_test.py",
+]
 
 [tasks."profile:valgrind"]
 description = "Build the Valgrind the request-path profile runs under"
