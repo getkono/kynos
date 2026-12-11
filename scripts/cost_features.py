@@ -877,9 +877,12 @@ def gate(reasons):
     return [
         "### Release gate: not recorded",
         "",
-        "These numbers are not the committed ones. Run `mise run cost:record` "
-        "in a pull request of its own and review each row it moves: that diff "
-        "is where this release's cost is accepted or sent back.",
+        "These numbers are not the committed ones. To accept them, run the "
+        "**Accept cost** workflow from the Actions tab: it opens a pull "
+        "request recording them, described by a digest of what moved, and "
+        "merging it accepts this release's cost (`docs/releasing.md`, step "
+        "3). `mise run cost:record` in a pull request of its own does the "
+        "same by hand.",
         "",
         *[f"- {reason}" for reason in reasons],
         "",
@@ -1180,7 +1183,8 @@ def main():
             print(f"cost: {reason}", file=sys.stderr)
         fail(
             "the release gate found numbers nobody recorded; "
-            "run `mise run cost:record` and review the diff",
+            "run the Accept cost workflow, or `mise run cost:record`, and "
+            "review the diff",
             UNRECORDED,
         )
 
