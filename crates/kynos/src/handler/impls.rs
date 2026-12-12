@@ -57,16 +57,20 @@ macro_rules! guard_ahead {
 }
 
 /// Merges one argument's description and the responses of the rejection it
-/// raises as `FromRequestParts` or `FromRequest`; for a body extractor whose
-/// every 413 is the body limit's, less that 413 where an interceptor setting
-/// the limit covers the operation, since the extractor then never sends it.
+/// raises as `FromRequestParts` or `FromRequest`: none for a head extractor
+/// that never refuses, and for a body extractor whose every 413 is the body
+/// limit's, less that 413 where an interceptor setting the limit covers the
+/// operation, since the extractor then never sends it.
 macro_rules! describe_argument {
     ($ty:ident as FromRequestParts, $operation:expr) => {{
         <$ty as Describe>::describe($operation);
-        let rejected = <<$ty as FromRequestParts<C>>::Rejection as Responses>::__served_responses(
-            $operation.registry(),
-        );
-        $operation.add_responses(&rejected);
+        if <$ty as FromRequestParts<C>>::__REFUSES {
+            let rejected =
+                <<$ty as FromRequestParts<C>>::Rejection as Responses>::__served_responses(
+                    $operation.registry(),
+                );
+            $operation.add_responses(&rejected);
+        }
     }};
     ($ty:ident as FromRequest, $operation:expr) => {{
         <$ty as Describe>::describe($operation);

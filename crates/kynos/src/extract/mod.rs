@@ -71,6 +71,15 @@ pub trait FromRequestParts<C>: Sized + Send {
     /// description.
     type Rejection: crate::response::IntoResponse + crate::response::Responses;
 
+    /// Not part of the API: whether this extractor can return its rejection.
+    ///
+    /// `false` leaves the rejection's responses out of the description, for an
+    /// extractor whose rejection type is shared with fallible ones but which
+    /// never sends it, such as [`Headers`](params::header::Headers) of a group
+    /// whose [`FALLIBLE`](params::header::DecodeHeaders::FALLIBLE) is `false`.
+    #[doc(hidden)]
+    const __REFUSES: bool = true;
+
     /// Extracts the value, or explains why it could not.
     fn from_request_parts(
         parts: &mut Parts,
