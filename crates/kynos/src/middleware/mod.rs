@@ -969,7 +969,50 @@ pub struct Exchange<'a> {
 }
 
 impl<'a> Exchange<'a> {
-    pub(crate) fn new(
+    /// Reports a response head.
+    ///
+    /// The router reports each one it writes; this is for a test that hands
+    /// an observer an exchange directly, without serving a request. A field
+    /// added later starts from a default and gets a setter of its own, so this
+    /// signature stays as it is.
+    ///
+    /// ```
+    /// use std::{sync::Mutex, time::Duration};
+    ///
+    /// use kynos::{
+    ///     http::{Method, Response, StatusCode, body::Body},
+    ///     middleware::{Exchange, Observer},
+    ///     openapi::Method as Operation,
+    ///     router::operation::Route,
+    /// };
+    ///
+    /// /// Counts responses by operation and status.
+    /// #[derive(Default)]
+    /// struct Metrics(Mutex<Vec<(String, StatusCode)>>);
+    ///
+    /// impl<C> Observer<C> for Metrics {
+    ///     fn on_response(&self, exchange: &Exchange<'_>, _: &C) {
+    ///         let operation = exchange.route.map_or("unmatched", |route| route.operation_id());
+    ///         let mut seen = self.0.lock().unwrap();
+    ///         seen.push((operation.to_owned(), exchange.response.status()));
+    ///     }
+    /// }
+    ///
+    /// let metrics = Metrics::default();
+    /// let mut response = Response::new(Body::empty());
+    /// *response.status_mut() = StatusCode::NOT_FOUND;
+    /// let route = Route::new("/pets/{id}", "getPet", Operation::Get);
+    ///
+    /// let exchange = Exchange::new(&Method::GET, &response, Some(route), Duration::ZERO);
+    /// Observer::<()>::on_response(&metrics, &exchange, &());
+    ///
+    /// assert_eq!(
+    ///     *metrics.0.lock().unwrap(),
+    ///     [("getPet".to_owned(), StatusCode::NOT_FOUND)]
+    /// );
+    /// ```
+    #[must_use]
+    pub fn new(
         method: &'a crate::http::Method,
         response: &'a Response,
         route: Option<Route<'a>>,
@@ -998,7 +1041,12 @@ pub struct Abandonment<'a> {
 }
 
 impl<'a> Abandonment<'a> {
-    pub(crate) fn new(
+    /// Reports a request dropped before its response head.
+    ///
+    /// For a test handing an observer an abandonment directly, as
+    /// [`Exchange::new`] is for a response; it stays as stable as that one.
+    #[must_use]
+    pub fn new(
         method: &'a crate::http::Method,
         route: Option<Route<'a>>,
         elapsed: std::time::Duration,
@@ -1023,7 +1071,12 @@ pub struct Completion {
 }
 
 impl Completion {
-    pub(crate) fn new(elapsed: std::time::Duration, body_bytes: u64) -> Self {
+    /// Reports a response body read to its end.
+    ///
+    /// For a test handing an observer a completion directly, as
+    /// [`Exchange::new`] is for a response; it stays as stable as that one.
+    #[must_use]
+    pub fn new(elapsed: std::time::Duration, body_bytes: u64) -> Self {
         Self {
             elapsed,
             body_bytes,
