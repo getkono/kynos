@@ -73,7 +73,10 @@ building the router again, which would build its context and run every
 `observe` a second time. Each clone's `openapi()` is its own, while a reference
 serves one set of bytes for all of them, so an edit that would render it again
 (mutual TLS, `into_tower_unchecked`) is refused with `Error::DescriptionShared`
-while another clone lives. A router mounting no reference is never refused.
+while another clone lives. A router mounting no reference is never refused, nor
+is one whose every reference serves another document through `Docs::serving`:
+that reference serves a snapshot rendered once at build, which no edit renders
+again.
 
 ## What to do, and why
 
