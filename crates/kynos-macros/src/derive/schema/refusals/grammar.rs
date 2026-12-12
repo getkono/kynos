@@ -2,13 +2,14 @@
 //! takes. A key outside it, a qualified key, and a key written twice on one
 //! field, across lists too, are refused.
 
+mod content;
+
 use proc_macro2::Span;
 use syn::{DeriveInput, Expr, Field, Fields, Lit, LitStr, Type, spanned::Spanned};
 
 use crate::derive::attribute::{Keys, key_name};
-use crate::derive::common::non_token_message;
 use crate::derive::schema::{
-    COUNTS, NUMERIC,
+    COUNTS, EACH, NUMERIC,
     attributes::{
         as_literal, described_as_keys, described_via_keys, is_flattened, is_phantom, open_span,
     },
@@ -19,6 +20,9 @@ use crate::derive::schema::{
 
 /// Keys written alone, with no value.
 const FLAGS: &[&str] = &["unique_items", "open"];
+
+/// Keys bounding an object's members, which a flattened field does not own.
+const OBJECT_BOUNDS: &[&str] = &["min_properties", "max_properties", "values"];
 
 /// Validates every `#[schema(...)]` in the input, before any code is emitted,
 /// so [`constraints`](crate::derive::schema::attributes::constraints) need not.
@@ -40,10 +44,21 @@ pub(super) fn check_constraints(input: &DeriveInput, container: &Container) -> s
             let mut keys =
                 Keys::new("is already set, and a field's `#[schema(...)]` takes each key once")
                     .except(|key| key == "as" || key == "via");
+            let flattened = is_flattened(field);
             for attr in &field.attrs {
                 if attr.path().is_ident("schema") {
                     attr.parse_nested_meta(|meta| {
                         keys.read(&meta.path)?;
+                        if flattened && OBJECT_BOUNDS.contains(&key_name(&meta.path).as_str()) {
+                            return Err(syn::Error::new(
+                                meta.path.span(),
+                                "a flattened field is no one object: serde writes its members \
+                                 into the object carrying it, which the parent's schema \
+                                 describes, so a bound on the field's own members would \
+                                 describe nothing. Bound a named field holding the map, or \
+                                 drop `#[serde(flatten)]`",
+                            ));
+                        }
                         check_constraint(&meta)
                     })?;
                 }
@@ -206,19 +221,7 @@ pub(super) fn check_constraint(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Re
 
     if COUNTS.contains(&name.as_str()) {
         let value: Expr = meta.value()?.parse()?;
-        let Some(literal) = as_literal(&value) else {
-            return Ok(());
-        };
-        return match &literal {
-            Lit::Int(value) => value.base10_parse::<u64>().map(|_| ()),
-            other => Err(syn::Error::new(
-                other.span(),
-                format!(
-                    "`{name}` takes a non-negative whole number: a literal, or a `const` \
-                     expression of a primitive integer type"
-                ),
-            )),
-        };
+        return as_literal(&value).map_or(Ok(()), |literal| check_count(&name, &literal));
     }
 
     if name == "pattern" {
@@ -227,37 +230,15 @@ pub(super) fn check_constraint(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Re
     }
 
     if name == "content_encoding" {
-        let encoding: LitStr = meta.value()?.parse()?;
-        if ENCODINGS.contains(&encoding.value().as_str()) {
-            return Ok(());
-        }
-        return Err(syn::Error::new(
-            encoding.span(),
-            format!(
-                "{:?} is not an encoding `contentEncoding` names: JSON Schema takes them from \
-                 RFC 4648 and RFC 2045, which are `base16`, `base32`, `base32hex`, `base64`, \
-                 `base64url` and `quoted-printable`, written in lowercase. A string carrying \
-                 its content unencoded needs no key",
-                encoding.value()
-            ),
-        ));
+        return content::check_encoding(&meta.value()?.parse()?);
     }
 
     if name == "content_media_type" {
-        let media_type: LitStr = meta.value()?.parse()?;
-        if is_media_type(&media_type.value()) {
-            return Ok(());
-        }
-        return Err(syn::Error::new(
-            media_type.span(),
-            format!(
-                "{:?} is not a media type, which `contentMediaType` must be: a type and a \
-                 subtype, each a token, joined by `/` and optionally followed by `; name=value` \
-                 parameters, as in `image/png` or `text/plain; charset=utf-8` (RFC 9110 \
-                 section 8.3.1)",
-                media_type.value()
-            ),
-        ));
+        return content::check_media_type(&meta.value()?.parse()?);
+    }
+
+    if EACH.contains(&name.as_str()) {
+        return check_each(meta, &name);
     }
 
     if name == "as" {
@@ -277,11 +258,51 @@ pub(super) fn check_constraint(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Re
              `kynos::schema::constraints::Constraints`: `minimum`, `maximum`, \
              `exclusive_minimum`, `exclusive_maximum`, `multiple_of`, `min_length`, \
              `max_length`, `pattern`, `min_items`, `max_items`, `unique_items`, \
-             `content_encoding` and `content_media_type`; plus `open`, which says a flattened \
-             field's members are not named, `as = T`, which describes a field as the type \
-             `T`, and `via = path`, which names the function converting it into that `T`"
+             `min_properties`, `max_properties`, `content_encoding` and \
+             `content_media_type`, and `items(...)` and `values(...)`, which list them for \
+             each item or value; plus `open`, which says a flattened field's members are \
+             not named, `as = T`, which describes a field as the type `T`, and `via = path`, \
+             which names the function converting it into that `T`"
         ),
     ))
+}
+
+/// An `items(...)` or `values(...)`: a list of the field grammar's
+/// constraints, at least one, each written once.
+fn check_each(meta: &syn::meta::ParseNestedMeta<'_>, name: &str) -> syn::Result<()> {
+    let each = if name == "items" { "item" } else { "value" };
+    let mut keys = Keys::new(format!(
+        "is already set, and `{name}(...)` takes each key once"
+    ));
+    // An empty list is syn's to refuse: it expects a nested attribute.
+    meta.parse_nested_meta(|inner| {
+        let key = keys.read(&inner.path)?;
+        if ["open", "as", "via"].contains(&key.as_str()) {
+            return Err(syn::Error::new(
+                inner.path.span(),
+                format!(
+                    "`{key}` says how the field itself is described, and `{name}(...)` lists \
+                     only the bounds each {each} is held to. Write it beside `{name}(...)`, not \
+                     inside it"
+                ),
+            ));
+        }
+        check_constraint(&inner)
+    })
+}
+
+/// A count `name`'s literal value: a whole number within `u64`.
+fn check_count(name: &str, literal: &Lit) -> syn::Result<()> {
+    match literal {
+        Lit::Int(value) => value.base10_parse::<u64>().map(|_| ()),
+        other => Err(syn::Error::new(
+            other.span(),
+            format!(
+                "`{name}` takes a non-negative whole number: a literal, or a `const` expression \
+                 of a primitive integer type"
+            ),
+        )),
+    }
 }
 
 /// A numeric bound `name`'s literal value: a number, written in plain decimal, since
@@ -317,81 +338,3 @@ fn check_number(name: &str, literal: &Lit) -> syn::Result<()> {
         ),
     ))
 }
-
-/// The `contentEncoding` values JSON Schema 2020-12 (validation, section 8.3)
-/// points to: RFC 4648's, and RFC 2045's sections 6.7 and 6.8.
-const ENCODINGS: &[&str] = &[
-    "base16",
-    "base32",
-    "base32hex",
-    "base64",
-    "base64url",
-    "quoted-printable",
-];
-
-/// Whether `value` is RFC 9110's `media-type` (section 8.3.1):
-/// `type "/" subtype *( OWS ";" OWS [ parameter ] )`, each `parameter` a
-/// `token "=" ( token / quoted-string )`.
-fn is_media_type(value: &str) -> bool {
-    const OWS: [char; 2] = [' ', '\t'];
-    let token = |text: &str| non_token_message(text, "", "").is_none();
-
-    let end = value.find([';', ' ', '\t']).unwrap_or(value.len());
-    let Some((kind, subtype)) = value[..end].split_once('/') else {
-        return false;
-    };
-    if !token(kind) || !token(subtype) {
-        return false;
-    }
-
-    let mut rest = &value[end..];
-    while !rest.is_empty() {
-        let Some(after) = rest.trim_start_matches(OWS).strip_prefix(';') else {
-            return false;
-        };
-        rest = after.trim_start_matches(OWS);
-        // An empty parameter, which the grammar's `[ parameter ]` allows.
-        if rest.is_empty() || rest.starts_with(';') {
-            continue;
-        }
-        let Some((name, after)) = rest.split_once('=') else {
-            return false;
-        };
-        if !token(name) {
-            return false;
-        }
-        rest = if let Some(quoted) = after.strip_prefix('"') {
-            let Some(after) = after_quoted_string(quoted) else {
-                return false;
-            };
-            after
-        } else {
-            let end = after.find([';', ' ', '\t']).unwrap_or(after.len());
-            if !token(&after[..end]) {
-                return false;
-            }
-            &after[end..]
-        };
-    }
-    true
-}
-
-/// What follows a `quoted-string` (RFC 9110 section 5.6.4) whose opening quote
-/// has been read, or `None` where it never closes or holds a control character.
-fn after_quoted_string(text: &str) -> Option<&str> {
-    let mut characters = text.char_indices();
-    while let Some((index, character)) = characters.next() {
-        let character = match character {
-            '"' => return Some(&text[index + 1..]),
-            '\\' => characters.next()?.1,
-            other => other,
-        };
-        if character.is_ascii_control() && character != '\t' {
-            return None;
-        }
-    }
-    None
-}
-
-#[cfg(test)]
-mod tests;

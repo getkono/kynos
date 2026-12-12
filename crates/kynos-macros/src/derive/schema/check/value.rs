@@ -5,7 +5,7 @@ use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{quote, quote_spanned};
 use syn::{Field, Ident, Type, spanned::Spanned};
 
-use crate::derive::schema::attributes::{Bound, bounds, described_as, described_via};
+use crate::derive::schema::attributes::{Bound, BoundValue, bounds, described_as, described_via};
 
 /// [`value_checks`], or under `#[schema(as = T)]` the same on the `T` converted
 /// through `From<&F>`, spanned at `T` so a missing conversion is reported there;
@@ -44,13 +44,42 @@ pub(crate) fn value_checks(field: &Field) -> TokenStream2 {
 
 /// `field`'s bounds, then `ty`'s own, on `value`, a `&#ty`.
 fn checks_on(field: &Field, ty: &Type) -> TokenStream2 {
-    let keywords = bounds(field)
+    let keywords = keyword_checks(bounds(field), ty);
+    quote! {
+        #keywords
+        ::kynos::schema::Schema::check_constraints(value, at, violations);
+    }
+}
+
+/// One call per bound on `value`, a `&#ty`. An `items(...)` or `values(...)`
+/// runs its own list on each item or value, typed through the kind trait that
+/// walks them; that type's own bounds are `ty`'s `Schema` check's to run.
+fn keyword_checks(bounds: Vec<Bound>, ty: &Type) -> TokenStream2 {
+    let keywords = bounds
         .into_iter()
         .map(|Bound { key, value: bound }| match bound {
             // Without the feature, `refusals` refuses every `pattern`.
             #[cfg(feature = "pattern")]
-            Some(crate::derive::schema::attributes::BoundValue::Pattern(pattern)) => {
+            Some(BoundValue::Pattern(pattern)) => {
                 crate::derive::schema::pattern::check(ty, &pattern)
+            }
+            Some(BoundValue::Each(each)) => {
+                let (kind, member) = if key == "items" {
+                    (quote!(EachItem), quote!(Item))
+                } else {
+                    (quote!(EachValue), quote!(Value))
+                };
+                let member: Type =
+                    syn::parse_quote!(<#ty as ::kynos::schema::constraints::#kind>::#member);
+                let checks = keyword_checks(each, &member);
+                quote! {
+                    ::kynos::__private::constraints::#key::<#ty, _>(
+                        value,
+                        at,
+                        violations,
+                        |value, at, violations| { #checks },
+                    );
+                }
             }
             bound => {
                 let bound = bound.map(|bound| quote!(#bound,));
@@ -59,8 +88,5 @@ fn checks_on(field: &Field, ty: &Type) -> TokenStream2 {
                 }
             }
         });
-    quote! {
-        #(#keywords)*
-        ::kynos::schema::Schema::check_constraints(value, at, violations);
-    }
+    quote!(#(#keywords)*)
 }

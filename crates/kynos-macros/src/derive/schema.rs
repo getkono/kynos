@@ -15,9 +15,16 @@
 //!             | pattern = "<ECMA-262 regex>"      with the `pattern` feature
 //!             | min_items = <integer> | max_items = <integer>
 //!             | unique_items
+//!             | min_properties = <integer> | max_properties = <integer>
 //!             | content_encoding = "<RFC 4648 or RFC 2045 encoding>"
 //!             | content_media_type = "<RFC 9110 media type>"
+//!             | items( <constraint> [, <constraint>]* )
+//!             | values( <constraint> [, <constraint>]* )
 //! ```
+//!
+//! `items(...)` holds each item of an array, and `values(...)` each value of
+//! a map, to the constraints it lists, which nest: `items(items(...))` bounds
+//! the items of each item of a `Vec<Vec<_>>`.
 //!
 //! A `<number>` or `<integer>` is a plain decimal literal, or any other
 //! expression, which `attributes::bounds` evaluates in a `const` item asserting
@@ -81,7 +88,18 @@ const NUMERIC: &[&str] = &[
 ];
 
 /// Keys taking a non-negative count.
-const COUNTS: &[&str] = &["min_length", "max_length", "min_items", "max_items"];
+const COUNTS: &[&str] = &[
+    "min_length",
+    "max_length",
+    "min_items",
+    "max_items",
+    "min_properties",
+    "max_properties",
+];
+
+/// Keys taking a list of constraints, which each item or value of the field
+/// is held to.
+const EACH: &[&str] = &["items", "values"];
 
 /// Keys taking a string JSON Schema reads as an annotation: described on a
 /// string field and asserted by nothing.

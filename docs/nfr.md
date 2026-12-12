@@ -994,12 +994,21 @@ serde writes and the one it reads. One concern, so one file.
 
 `schema/constraints.rs` is `status.rs`'s shape. It declares `Constraints`, the
 `Pointer` and `Violations` a check reports through, the `ConstraintProblem` and
-`ConstraintDetail` a broken bound answers with, and the four kind traits —
-`Numeric`, `Textual`, `Items`, `UniqueItems` — a bound reaches a value by, so a
-split would turn `constraints::Numeric` into `constraints::kinds::Numeric` and
-likewise for the rest. What pushed it over was enforcing the bounds it used to
-only describe, and the two halves are one concern: a field bound's two
-projections, which a new keyword changes together.
+`ConstraintDetail` a broken bound answers with, and the kind traits —
+`Numeric`, `Textual`, `Items`, `UniqueItems`, `Properties`, `EachItem`,
+`EachValue` — a bound reaches a value by, so a split would turn
+`constraints::Numeric` into `constraints::kinds::Numeric` and likewise for the
+rest. What pushed it over was enforcing the bounds it used to only describe,
+and the two halves are one concern: a field bound's two projections, which a
+new keyword changes together.
+
+`__private/constraints.rs` is the third projection of the same keywords: one
+function per key that the `Schema` derive's expansion calls, beside the
+`const` checks a written bound passes through and the helpers that place an
+aliased or defaulted member's failures. Its paths are what the expansion
+names, so a split would move them for no reader. What pushed it over was
+`items(...)` and `values(...)`, which walk a field's items and values. A new
+keyword changes it with `schema/constraints.rs`, so one concern, one file.
 
 `kynos-openapi`'s `validate/violation.rs` is `status.rs`'s shape. It declares
 `Severity`, `Violation` and `SpecError`, the one vocabulary a validation run
@@ -1253,6 +1262,7 @@ The budget, which may only shrink:
 - `crates/kynos-openapi/src/pattern.rs`
 - `crates/kynos-openapi/src/validate/violation.rs`
 - `crates/kynos-profile/src/lib.rs`
+- `crates/kynos/src/__private/constraints.rs`
 - `crates/kynos/src/__private/fuzz.rs`
 - `crates/kynos/src/__private/problem.rs`
 - `crates/kynos/src/error/members.rs`

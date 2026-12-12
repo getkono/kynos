@@ -172,6 +172,34 @@ mod schema {
         ]
     }
 
+    /// Where a bound on a field's members cannot go; a function of its own
+    /// for the reason `serde_ledger` gives.
+    fn member_bound_ledger() -> Vec<Case> {
+        vec![
+            case(
+                "a property bound on a flattened field, whose members the parent holds",
+                quote::quote!(
+                    struct Thing {
+                        #[serde(flatten)]
+                        #[schema(open, max_properties = 8)]
+                        extra: BTreeMap<String, String>,
+                    }
+                ),
+                "a flattened field is no one object",
+            ),
+            case(
+                "a key describing the field itself, written inside `items(...)`",
+                quote::quote!(
+                    struct Labels {
+                        #[schema(items(as = String))]
+                        labels: Vec<Label>,
+                    }
+                ),
+                "says how the field itself is described",
+            ),
+        ]
+    }
+
     /// The numbers a numeric bound refuses; a function of its own for the
     /// reason `serde_ledger` gives.
     fn number_ledger() -> Vec<Case> {
@@ -999,6 +1027,7 @@ mod schema {
         each_case_is_refused(number_ledger(), expand_inner);
         each_case_is_refused(content_ledger(), expand_inner);
         each_case_is_refused(described_as_ledger(), expand_inner);
+        each_case_is_refused(member_bound_ledger(), expand_inner);
         each_case_is_refused(serde_ledger(), expand_inner);
         each_case_is_refused(variant_ledger(), expand_inner);
         each_case_is_refused(field_ledger(), expand_inner);
@@ -1041,6 +1070,58 @@ mod schema {
                         }
                     ),
                     "`unique_items` is already set",
+                ),
+                case(
+                    "a key written twice inside `items(...)`",
+                    quote::quote!(
+                        struct Order {
+                            #[schema(items(max_length = 8, max_length = 9))]
+                            codes: Vec<String>,
+                        }
+                    ),
+                    "`max_length` is already set, and `items(...)` takes each key once",
+                ),
+                case(
+                    "an `items(...)` listing no bound, which syn refuses",
+                    quote::quote!(
+                        struct Order {
+                            #[schema(items())]
+                            codes: Vec<String>,
+                        }
+                    ),
+                    "expected nested attribute",
+                ),
+                case(
+                    "`items(...)` written twice, in two lists",
+                    quote::quote!(
+                        struct Order {
+                            #[schema(items(max_length = 8))]
+                            #[schema(items(min_length = 1))]
+                            codes: Vec<String>,
+                        }
+                    ),
+                    "`items` is already set",
+                ),
+                case(
+                    "a key outside the grammar inside `values(...)`",
+                    quote::quote!(
+                        struct Order {
+                            #[schema(values(format = "uuid"))]
+                            ids: BTreeMap<String, String>,
+                        }
+                    ),
+                    "`format` says what a value",
+                ),
+                case(
+                    "`values(...)` on a flattened field",
+                    quote::quote!(
+                        struct Order {
+                            #[serde(flatten)]
+                            #[schema(open, values(max_length = 8))]
+                            extra: BTreeMap<String, String>,
+                        }
+                    ),
+                    "a flattened field is no one object",
                 ),
                 case(
                     "open written twice",
@@ -1202,6 +1283,7 @@ mod schema {
                 include_str!("schema/refusals.rs"),
                 include_str!("schema/refusals/absence.rs"),
                 include_str!("schema/refusals/grammar.rs"),
+                include_str!("schema/refusals/grammar/content.rs"),
                 include_str!("schema/refusals/naming.rs"),
                 include_str!("schema/refusals/object_keys.rs"),
                 include_str!("schema/refusals/recursion.rs"),
@@ -1216,6 +1298,7 @@ mod schema {
                 + number_ledger().len()
                 + content_ledger().len()
                 + described_as_ledger().len()
+                + member_bound_ledger().len()
                 + serde_ledger().len()
                 + variant_ledger().len()
                 + field_ledger().len()
@@ -1230,7 +1313,7 @@ mod schema {
     ///
     /// Beside the ledger rather than in it: its rows prove each site fires,
     /// and these prove where the set's edge is. `content_media_type`'s grammar
-    /// is swept in `schema/refusals/grammar.rs`.
+    /// is swept in `schema/refusals/grammar/content/tests.rs`.
     #[test]
     fn a_content_encoding_is_held_to_its_set() {
         let declare = |key: &str, value: &str| -> DeriveInput {

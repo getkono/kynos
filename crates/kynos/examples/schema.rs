@@ -82,8 +82,14 @@ struct Product {
     price_cents: u64,
 
     /// `unique_items` is a flag, because `uniqueItems: false` is the default
-    /// and saying it changes nothing.
-    #[schema(min_items = 1, max_items = 10, unique_items)]
+    /// and saying it changes nothing. `items(...)` bounds each tag rather than
+    /// the list, so a bounded string needs no newtype of its own.
+    #[schema(
+        min_items = 1,
+        max_items = 10,
+        unique_items,
+        items(min_length = 1, max_length = 32)
+    )]
     tags: Vec<String>,
 
     /// An `Option` is what makes a property optional. There is no
@@ -148,6 +154,9 @@ struct Tier {
 /// emits none, because a vacuous constraint is noise.
 #[derive(Schema, Serialize, Deserialize)]
 struct Catalogue {
+    /// `max_properties` bounds how many entries a map holds, as `max_items`
+    /// bounds a list.
+    #[schema(max_properties = 10_000)]
     products: HashMap<Sku, Product>,
     pricing: HashMap<Sku, Pricing>,
 }

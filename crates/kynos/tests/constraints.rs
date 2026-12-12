@@ -12,7 +12,7 @@
 // check against an oracle rather than an assertion written from the derive.
 #![cfg(all(feature = "macros", feature = "json", feature = "test-util"))]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use kynos::{
     Schema,
@@ -221,6 +221,159 @@ async fn every_broken_bound_is_reported() {
     document["seats"] = json!(0);
     document["lines"] = json!([{ "quantity": 0 }]);
     refuses::<Order>(document, &["/lines/0/quantity", "/name", "/seats"]).await;
+}
+
+/// A map a webhook sends as headers, which lends its kind to a newtype.
+#[derive(Debug, Schema, Deserialize)]
+struct Headers(BTreeMap<String, String>);
+
+/// Maps bounded by how many properties they hold: plainly, as an `Option`,
+/// and through a newtype.
+#[derive(Debug, Schema, Deserialize)]
+struct Webhook {
+    #[schema(min_properties = 1, max_properties = 2)]
+    headers: BTreeMap<String, String>,
+    #[schema(max_properties = 1)]
+    #[serde(default)]
+    labels: Option<HashMap<String, u32>>,
+    #[schema(max_properties = 1)]
+    extra: Headers,
+}
+
+#[tokio::test]
+async fn a_map_is_held_to_how_many_properties_it_holds() {
+    let webhook = json!({ "headers": { "a": "1" }, "labels": null, "extra": {} });
+    admits::<Webhook>(webhook.clone()).await;
+
+    let with = |member: &str, value: Value| {
+        let mut document = webhook.clone();
+        document[member] = value;
+        document
+    };
+    admits::<Webhook>(with("headers", json!({ "a": "1", "b": "2" }))).await;
+    admits::<Webhook>(with("labels", json!({ "a": 1 }))).await;
+    refuses::<Webhook>(with("headers", json!({})), &["/headers"]).await;
+    refuses::<Webhook>(
+        with("headers", json!({ "a": "1", "b": "2", "c": "3" })),
+        &["/headers"],
+    )
+    .await;
+    refuses::<Webhook>(with("labels", json!({ "a": 1, "b": 2 })), &["/labels"]).await;
+    refuses::<Webhook>(with("extra", json!({ "a": "1", "b": "2" })), &["/extra"]).await;
+}
+
+/// Items and values bounded without a newtype: a list, a set, an `Option` of
+/// a map, a list of lists, and a list of a type that bounds itself.
+#[derive(Debug, Schema, Deserialize)]
+struct Labelled {
+    #[schema(max_items = 3, items(min_length = 1, max_length = 4))]
+    labels: Vec<String>,
+    #[schema(items(maximum = 9))]
+    slots: BTreeSet<u32>,
+    #[schema(max_properties = 2, values(max_length = 3))]
+    #[serde(default)]
+    headers: Option<BTreeMap<String, String>>,
+    #[schema(items(max_items = 2, items(minimum = 1)))]
+    grid: Vec<Vec<i32>>,
+    #[schema(items(max_length = 4))]
+    skus: Vec<Sku>,
+}
+
+fn labelled() -> Value {
+    json!({
+        "labels": ["a", "abcd"],
+        "slots": [0, 9],
+        "headers": { "x-a": "abc" },
+        "grid": [[1, 2], []],
+        "skus": ["abcd"],
+    })
+}
+
+#[tokio::test]
+async fn each_item_and_value_is_held_to_the_bounds_listed_for_it() {
+    let with = |member: &str, value: Value| {
+        let mut document = labelled();
+        document[member] = value;
+        document
+    };
+    admits::<Labelled>(labelled()).await;
+    admits::<Labelled>(with("headers", json!(null))).await;
+
+    refuses::<Labelled>(with("labels", json!(["a", ""])), &["/labels/1"]).await;
+    refuses::<Labelled>(
+        with("labels", json!(["abcde", "a", ""])),
+        &["/labels/0", "/labels/2"],
+    )
+    .await;
+    // The list's own bound and its items' are told apart.
+    refuses::<Labelled>(with("labels", json!(["a", "a", "a", "a"])), &["/labels"]).await;
+    // A set's item is reported at the set.
+    refuses::<Labelled>(with("slots", json!([1, 10])), &["/slots"]).await;
+    refuses::<Labelled>(
+        with("headers", json!({ "x/a": "abcd" })),
+        &["/headers/x~1a"],
+    )
+    .await;
+    refuses::<Labelled>(with("grid", json!([[1], [1, 0]])), &["/grid/1/1"]).await;
+    refuses::<Labelled>(with("grid", json!([[1, 1, 1]])), &["/grid/0"]).await;
+    // The item type's own bound still holds beside the one listed for it.
+    refuses::<Labelled>(
+        with("skus", json!(["ab", "abcde"])),
+        &["/skus/0", "/skus/1"],
+    )
+    .await;
+}
+
+/// A map key that gives no member name, so the default `MapKey::as_member`.
+#[derive(Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+struct Opaque(String);
+
+impl SchemaTrait for Opaque {
+    fn schema(registry: &mut kynos::schema::registry::Registry) -> kynos::openapi::Schema {
+        String::schema(registry)
+    }
+}
+
+impl kynos::schema::MapKey for Opaque {}
+
+#[derive(Debug, Schema, Deserialize)]
+struct Unnamed {
+    #[schema(values(max_length = 3))]
+    by_opaque: BTreeMap<Opaque, String>,
+}
+
+#[tokio::test]
+async fn a_value_whose_key_names_no_member_is_reported_at_the_map() {
+    admits::<Unnamed>(json!({ "by_opaque": { "a": "abc" } })).await;
+    // With no member name, a pointer cannot reach the value, so the map
+    // holding it is where it broke.
+    refuses::<Unnamed>(
+        json!({ "by_opaque": { "a": "abcd", "b": "abc" } }),
+        &["/by_opaque"],
+    )
+    .await;
+}
+
+/// A list bound item by item is described with the bounds under `items`,
+/// beside what the item type emits; a map with them under
+/// `additionalProperties`.
+#[test]
+fn an_item_bound_is_described_under_items_and_a_value_bound_under_additional_properties() {
+    let schema = emitted::<Labelled>();
+    let properties = &schema["properties"];
+    assert_eq!(
+        properties["labels"],
+        json!({
+            "type": "array",
+            "maxItems": 3,
+            "items": { "type": "string", "minLength": 1, "maxLength": 4 },
+        })
+    );
+    assert_eq!(
+        properties["headers"]["additionalProperties"],
+        json!({ "type": "string", "maxLength": 3 })
+    );
+    assert_eq!(properties["skus"]["items"]["maxLength"], json!(4));
 }
 
 /// A newtype, which is its member's value on the wire.
@@ -1291,6 +1444,25 @@ mod pattern {
         admits::<Handle>(handle_with("mark", json!("xy"))).await;
         refuses::<Handle>(handle_with("slug", json!("Ada")), &["/slug"]).await;
         refuses::<Handle>(handle_with("code", json!("ab")), &["/code"]).await;
+    }
+
+    /// Tags and headers whose every item or value must match.
+    #[derive(Debug, Schema, Deserialize)]
+    struct Tagged {
+        #[schema(items(pattern = "^[a-z]+$"))]
+        tags: Vec<String>,
+        #[schema(values(pattern = "^[0-9]+$"))]
+        counts: BTreeMap<String, String>,
+    }
+
+    #[tokio::test]
+    async fn each_item_and_value_is_held_to_the_pattern_listed_for_it() {
+        admits::<Tagged>(json!({ "tags": ["a"], "counts": { "a": "1" } })).await;
+        refuses::<Tagged>(
+            json!({ "tags": ["a", "B"], "counts": { "a": "x" } }),
+            &["/counts/a", "/tags/1"],
+        )
+        .await;
     }
 
     #[tokio::test]
