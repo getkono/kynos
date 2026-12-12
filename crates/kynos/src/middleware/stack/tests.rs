@@ -250,6 +250,42 @@ fn two_limiters_overlap_only_where_their_refusals_differ() {
     );
 }
 
+/// An interceptor naming a limiter's shared refusal, which any interceptor can
+/// copy, is exempt only where it claims exactly that refusal: each of its
+/// fields, and its statuses. Claiming less or more, it overlaps as any other.
+#[test]
+fn a_copied_refusal_exempts_only_the_refusal_it_names() {
+    const LEGACY: &[&str] = &["x-ratelimit-limit", "x-ratelimit-remaining"];
+    let copy = |adds, statuses| Declared {
+        shares: limiter(LEGACY, None).shares,
+        ..declared(adds, statuses)
+    };
+
+    for other in [
+        copy(&LEGACY[..1], &[429]),
+        copy(
+            &["x-ratelimit-limit", "x-ratelimit-remaining", "x-other"],
+            &[429],
+        ),
+        copy(LEGACY, &[]),
+        copy(LEGACY, &[429, 503]),
+    ] {
+        assert_eq!(
+            limiter(LEGACY, None).overlap(&other),
+            Some(Overlap::Header("x-ratelimit-limit".to_owned())),
+            "{other:?}"
+        );
+    }
+    assert_eq!(
+        copy(&[], &[429]).overlap(&limiter(LEGACY, None)),
+        Some(Overlap::Status(429))
+    );
+    assert_eq!(
+        copy(&["x-other"], &[503]).overlap(&copy(&["x-other"], &[503])),
+        Some(Overlap::Header("x-other".to_owned()))
+    );
+}
+
 /// The run-time half of the rule `CompatibleWith` asserts: a shared response
 /// header, compared without case as RFC 9110 names fields, or a shared status
 /// is an overlap, and reading the same request header is not.
