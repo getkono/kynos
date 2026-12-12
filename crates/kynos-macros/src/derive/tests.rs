@@ -175,17 +175,29 @@ mod schema {
     /// Where a bound on a field's members cannot go; a function of its own
     /// for the reason `serde_ledger` gives.
     fn member_bound_ledger() -> Vec<Case> {
-        vec![case(
-            "a property bound on a flattened field, whose members the parent holds",
-            quote::quote!(
-                struct Thing {
-                    #[serde(flatten)]
-                    #[schema(open, max_properties = 8)]
-                    extra: BTreeMap<String, String>,
-                }
+        vec![
+            case(
+                "a property bound on a flattened field, whose members the parent holds",
+                quote::quote!(
+                    struct Thing {
+                        #[serde(flatten)]
+                        #[schema(open, max_properties = 8)]
+                        extra: BTreeMap<String, String>,
+                    }
+                ),
+                "a flattened field is no one object",
             ),
-            "a flattened field is no one object",
-        )]
+            case(
+                "a key describing the field itself, written inside `items(...)`",
+                quote::quote!(
+                    struct Labels {
+                        #[schema(items(as = String))]
+                        labels: Vec<Label>,
+                    }
+                ),
+                "says how the field itself is described",
+            ),
+        ]
     }
 
     /// The numbers a numeric bound refuses; a function of its own for the
@@ -1058,6 +1070,58 @@ mod schema {
                         }
                     ),
                     "`unique_items` is already set",
+                ),
+                case(
+                    "a key written twice inside `items(...)`",
+                    quote::quote!(
+                        struct Order {
+                            #[schema(items(max_length = 8, max_length = 9))]
+                            codes: Vec<String>,
+                        }
+                    ),
+                    "`max_length` is already set, and `items(...)` takes each key once",
+                ),
+                case(
+                    "an `items(...)` listing no bound, which syn refuses",
+                    quote::quote!(
+                        struct Order {
+                            #[schema(items())]
+                            codes: Vec<String>,
+                        }
+                    ),
+                    "expected nested attribute",
+                ),
+                case(
+                    "`items(...)` written twice, in two lists",
+                    quote::quote!(
+                        struct Order {
+                            #[schema(items(max_length = 8))]
+                            #[schema(items(min_length = 1))]
+                            codes: Vec<String>,
+                        }
+                    ),
+                    "`items` is already set",
+                ),
+                case(
+                    "a key outside the grammar inside `values(...)`",
+                    quote::quote!(
+                        struct Order {
+                            #[schema(values(format = "uuid"))]
+                            ids: BTreeMap<String, String>,
+                        }
+                    ),
+                    "`format` says what a value",
+                ),
+                case(
+                    "`values(...)` on a flattened field",
+                    quote::quote!(
+                        struct Order {
+                            #[serde(flatten)]
+                            #[schema(open, values(max_length = 8))]
+                            extra: BTreeMap<String, String>,
+                        }
+                    ),
+                    "a flattened field is no one object",
                 ),
                 case(
                     "open written twice",

@@ -6364,6 +6364,12 @@ pub const kynos::schema::Nullable<T>::CONSTRAINT_PROBLEM: core::option::Option<k
 pub fn kynos::schema::Nullable<T>::check_constraints(&self, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations)
 pub fn kynos::schema::Nullable<T>::name() -> core::option::Option<kynos_openapi::model::components::ComponentName>
 pub fn kynos::schema::Nullable<T>::schema(&mut kynos::schema::registry::Registry) -> kynos_openapi::model::schema::Schema
+impl<T: kynos::schema::constraints::EachItem> kynos::schema::constraints::EachItem for kynos::schema::Nullable<T>
+pub type kynos::schema::Nullable<T>::Item = <T as kynos::schema::constraints::EachItem>::Item
+pub fn kynos::schema::Nullable<T>::each_item<F>(&self, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations, F) where F: core::ops::function::FnMut(&<T as kynos::schema::constraints::EachItem>::Item, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations)
+impl<T: kynos::schema::constraints::EachValue> kynos::schema::constraints::EachValue for kynos::schema::Nullable<T>
+pub type kynos::schema::Nullable<T>::Value = <T as kynos::schema::constraints::EachValue>::Value
+pub fn kynos::schema::Nullable<T>::each_value<F>(&self, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations, F) where F: core::ops::function::FnMut(&<T as kynos::schema::constraints::EachValue>::Value, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations)
 impl<T: kynos::schema::constraints::Items> kynos::schema::constraints::Items for kynos::schema::Nullable<T>
 pub fn kynos::schema::Nullable<T>::item_count(&self) -> core::option::Option<usize>
 impl<T: kynos::schema::constraints::Numeric> kynos::schema::constraints::Numeric for kynos::schema::Nullable<T>
@@ -9714,6 +9720,7 @@ pub kynos::schema::constraints::Constraints::content_media_type: core::option::O
 pub kynos::schema::constraints::Constraints::exclusive_maximum: core::option::Option<f64>
 pub kynos::schema::constraints::Constraints::exclusive_minimum: core::option::Option<f64>
 pub kynos::schema::constraints::Constraints::format: core::option::Option<alloc::string::String>
+pub kynos::schema::constraints::Constraints::items: core::option::Option<alloc::boxed::Box<kynos::schema::constraints::Constraints>>
 pub kynos::schema::constraints::Constraints::max_items: core::option::Option<u64>
 pub kynos::schema::constraints::Constraints::max_length: core::option::Option<u64>
 pub kynos::schema::constraints::Constraints::max_properties: core::option::Option<u64>
@@ -9725,6 +9732,7 @@ pub kynos::schema::constraints::Constraints::minimum: core::option::Option<f64>
 pub kynos::schema::constraints::Constraints::multiple_of: core::option::Option<f64>
 pub kynos::schema::constraints::Constraints::pattern: core::option::Option<alloc::string::String>
 pub kynos::schema::constraints::Constraints::unique_items: core::option::Option<bool>
+pub kynos::schema::constraints::Constraints::values: core::option::Option<alloc::boxed::Box<kynos::schema::constraints::Constraints>>
 impl kynos::schema::constraints::Constraints
 pub fn kynos::schema::constraints::Constraints::apply(&self, kynos_openapi::model::schema::Schema) -> kynos_openapi::model::schema::Schema
 pub fn kynos::schema::constraints::Constraints::content_encoding(self, impl core::convert::Into<alloc::string::String>) -> Self
@@ -9733,6 +9741,7 @@ pub const fn kynos::schema::constraints::Constraints::exclusive_maximum(self, f6
 pub const fn kynos::schema::constraints::Constraints::exclusive_minimum(self, f64) -> Self
 pub fn kynos::schema::constraints::Constraints::format(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn kynos::schema::constraints::Constraints::is_empty(&self) -> bool
+pub fn kynos::schema::constraints::Constraints::items(self, Self) -> Self
 pub const fn kynos::schema::constraints::Constraints::max_items(self, u64) -> Self
 pub const fn kynos::schema::constraints::Constraints::max_length(self, u64) -> Self
 pub const fn kynos::schema::constraints::Constraints::max_properties(self, u64) -> Self
@@ -9745,6 +9754,7 @@ pub const fn kynos::schema::constraints::Constraints::multiple_of(self, f64) -> 
 pub const fn kynos::schema::constraints::Constraints::new() -> Self
 pub fn kynos::schema::constraints::Constraints::pattern(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub const fn kynos::schema::constraints::Constraints::unique_items(self, bool) -> Self
+pub fn kynos::schema::constraints::Constraints::values(self, Self) -> Self
 impl core::clone::Clone for kynos::schema::constraints::Constraints
 pub fn kynos::schema::constraints::Constraints::clone(&self) -> kynos::schema::constraints::Constraints
 impl core::cmp::PartialEq for kynos::schema::constraints::Constraints
@@ -9804,6 +9814,60 @@ impl core::marker::Unpin for kynos::schema::constraints::Violations
 impl core::marker::UnsafeUnpin for kynos::schema::constraints::Violations
 impl core::panic::unwind_safe::RefUnwindSafe for kynos::schema::constraints::Violations
 impl core::panic::unwind_safe::UnwindSafe for kynos::schema::constraints::Violations
+pub trait kynos::schema::constraints::EachItem
+pub type kynos::schema::constraints::EachItem::Item: ?core::marker::Sized
+pub fn kynos::schema::constraints::EachItem::each_item<F>(&self, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations, F) where F: core::ops::function::FnMut(&Self::Item, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations)
+impl<T, S> kynos::schema::constraints::EachItem for std::collections::hash::set::HashSet<T, S>
+pub type std::collections::hash::set::HashSet<T, S>::Item = T
+pub fn std::collections::hash::set::HashSet<T, S>::each_item<F>(&self, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations, F) where F: core::ops::function::FnMut(&T, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations)
+impl<T, const N: usize> kynos::schema::constraints::EachItem for [T; N]
+pub type [T; N]::Item = T
+pub fn [T; N]::each_item<F>(&self, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations, F) where F: core::ops::function::FnMut(&T, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations)
+impl<T: kynos::schema::constraints::EachItem + ?core::marker::Sized> kynos::schema::constraints::EachItem for alloc::boxed::Box<T>
+pub type alloc::boxed::Box<T>::Item = <T as kynos::schema::constraints::EachItem>::Item
+pub fn alloc::boxed::Box<T>::each_item<F>(&self, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations, F) where F: core::ops::function::FnMut(&<T as kynos::schema::constraints::EachItem>::Item, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations)
+impl<T: kynos::schema::constraints::EachItem + ?core::marker::Sized> kynos::schema::constraints::EachItem for alloc::sync::Arc<T>
+pub type alloc::sync::Arc<T>::Item = <T as kynos::schema::constraints::EachItem>::Item
+pub fn alloc::sync::Arc<T>::each_item<F>(&self, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations, F) where F: core::ops::function::FnMut(&<T as kynos::schema::constraints::EachItem>::Item, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations)
+impl<T: kynos::schema::constraints::EachItem> kynos::schema::constraints::EachItem for core::option::Option<T>
+pub type core::option::Option<T>::Item = <T as kynos::schema::constraints::EachItem>::Item
+pub fn core::option::Option<T>::each_item<F>(&self, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations, F) where F: core::ops::function::FnMut(&<T as kynos::schema::constraints::EachItem>::Item, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations)
+impl<T: kynos::schema::constraints::EachItem> kynos::schema::constraints::EachItem for kynos::schema::Nullable<T>
+pub type kynos::schema::Nullable<T>::Item = <T as kynos::schema::constraints::EachItem>::Item
+pub fn kynos::schema::Nullable<T>::each_item<F>(&self, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations, F) where F: core::ops::function::FnMut(&<T as kynos::schema::constraints::EachItem>::Item, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations)
+impl<T> kynos::schema::constraints::EachItem for [T]
+pub type [T]::Item = T
+pub fn [T]::each_item<F>(&self, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations, F) where F: core::ops::function::FnMut(&T, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations)
+impl<T> kynos::schema::constraints::EachItem for alloc::collections::btree::set::BTreeSet<T>
+pub type alloc::collections::btree::set::BTreeSet<T>::Item = T
+pub fn alloc::collections::btree::set::BTreeSet<T>::each_item<F>(&self, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations, F) where F: core::ops::function::FnMut(&T, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations)
+impl<T> kynos::schema::constraints::EachItem for alloc::collections::vec_deque::VecDeque<T>
+pub type alloc::collections::vec_deque::VecDeque<T>::Item = T
+pub fn alloc::collections::vec_deque::VecDeque<T>::each_item<F>(&self, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations, F) where F: core::ops::function::FnMut(&T, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations)
+impl<T> kynos::schema::constraints::EachItem for alloc::vec::Vec<T>
+pub type alloc::vec::Vec<T>::Item = T
+pub fn alloc::vec::Vec<T>::each_item<F>(&self, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations, F) where F: core::ops::function::FnMut(&T, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations)
+pub trait kynos::schema::constraints::EachValue
+pub type kynos::schema::constraints::EachValue::Value: ?core::marker::Sized
+pub fn kynos::schema::constraints::EachValue::each_value<F>(&self, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations, F) where F: core::ops::function::FnMut(&Self::Value, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations)
+impl<K: kynos::schema::MapKey, V, S> kynos::schema::constraints::EachValue for std::collections::hash::map::HashMap<K, V, S>
+pub type std::collections::hash::map::HashMap<K, V, S>::Value = V
+pub fn std::collections::hash::map::HashMap<K, V, S>::each_value<F>(&self, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations, F) where F: core::ops::function::FnMut(&V, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations)
+impl<K: kynos::schema::MapKey, V> kynos::schema::constraints::EachValue for alloc::collections::btree::map::BTreeMap<K, V>
+pub type alloc::collections::btree::map::BTreeMap<K, V>::Value = V
+pub fn alloc::collections::btree::map::BTreeMap<K, V>::each_value<F>(&self, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations, F) where F: core::ops::function::FnMut(&V, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations)
+impl<T: kynos::schema::constraints::EachValue + ?core::marker::Sized> kynos::schema::constraints::EachValue for alloc::boxed::Box<T>
+pub type alloc::boxed::Box<T>::Value = <T as kynos::schema::constraints::EachValue>::Value
+pub fn alloc::boxed::Box<T>::each_value<F>(&self, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations, F) where F: core::ops::function::FnMut(&<T as kynos::schema::constraints::EachValue>::Value, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations)
+impl<T: kynos::schema::constraints::EachValue + ?core::marker::Sized> kynos::schema::constraints::EachValue for alloc::sync::Arc<T>
+pub type alloc::sync::Arc<T>::Value = <T as kynos::schema::constraints::EachValue>::Value
+pub fn alloc::sync::Arc<T>::each_value<F>(&self, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations, F) where F: core::ops::function::FnMut(&<T as kynos::schema::constraints::EachValue>::Value, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations)
+impl<T: kynos::schema::constraints::EachValue> kynos::schema::constraints::EachValue for core::option::Option<T>
+pub type core::option::Option<T>::Value = <T as kynos::schema::constraints::EachValue>::Value
+pub fn core::option::Option<T>::each_value<F>(&self, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations, F) where F: core::ops::function::FnMut(&<T as kynos::schema::constraints::EachValue>::Value, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations)
+impl<T: kynos::schema::constraints::EachValue> kynos::schema::constraints::EachValue for kynos::schema::Nullable<T>
+pub type kynos::schema::Nullable<T>::Value = <T as kynos::schema::constraints::EachValue>::Value
+pub fn kynos::schema::Nullable<T>::each_value<F>(&self, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations, F) where F: core::ops::function::FnMut(&<T as kynos::schema::constraints::EachValue>::Value, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations)
 pub trait kynos::schema::constraints::Items
 pub fn kynos::schema::constraints::Items::item_count(&self) -> core::option::Option<usize>
 impl<T, S> kynos::schema::constraints::Items for std::collections::hash::set::HashSet<T, S>
@@ -10100,6 +10164,12 @@ pub const kynos::schema::Nullable<T>::CONSTRAINT_PROBLEM: core::option::Option<k
 pub fn kynos::schema::Nullable<T>::check_constraints(&self, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations)
 pub fn kynos::schema::Nullable<T>::name() -> core::option::Option<kynos_openapi::model::components::ComponentName>
 pub fn kynos::schema::Nullable<T>::schema(&mut kynos::schema::registry::Registry) -> kynos_openapi::model::schema::Schema
+impl<T: kynos::schema::constraints::EachItem> kynos::schema::constraints::EachItem for kynos::schema::Nullable<T>
+pub type kynos::schema::Nullable<T>::Item = <T as kynos::schema::constraints::EachItem>::Item
+pub fn kynos::schema::Nullable<T>::each_item<F>(&self, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations, F) where F: core::ops::function::FnMut(&<T as kynos::schema::constraints::EachItem>::Item, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations)
+impl<T: kynos::schema::constraints::EachValue> kynos::schema::constraints::EachValue for kynos::schema::Nullable<T>
+pub type kynos::schema::Nullable<T>::Value = <T as kynos::schema::constraints::EachValue>::Value
+pub fn kynos::schema::Nullable<T>::each_value<F>(&self, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations, F) where F: core::ops::function::FnMut(&<T as kynos::schema::constraints::EachValue>::Value, kynos::schema::constraints::Pointer<'_>, &mut kynos::schema::constraints::Violations)
 impl<T: kynos::schema::constraints::Items> kynos::schema::constraints::Items for kynos::schema::Nullable<T>
 pub fn kynos::schema::Nullable<T>::item_count(&self) -> core::option::Option<usize>
 impl<T: kynos::schema::constraints::Numeric> kynos::schema::constraints::Numeric for kynos::schema::Nullable<T>

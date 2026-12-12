@@ -9,7 +9,7 @@ use syn::{DeriveInput, Expr, Field, Fields, Lit, LitStr, Type, spanned::Spanned}
 
 use crate::derive::attribute::{Keys, key_name};
 use crate::derive::schema::{
-    COUNTS, NUMERIC,
+    COUNTS, EACH, NUMERIC,
     attributes::{
         as_literal, described_as_keys, described_via_keys, is_flattened, is_phantom, open_span,
     },
@@ -22,7 +22,7 @@ use crate::derive::schema::{
 const FLAGS: &[&str] = &["unique_items", "open"];
 
 /// Keys bounding an object's members, which a flattened field does not own.
-const OBJECT_BOUNDS: &[&str] = &["min_properties", "max_properties"];
+const OBJECT_BOUNDS: &[&str] = &["min_properties", "max_properties", "values"];
 
 /// Validates every `#[schema(...)]` in the input, before any code is emitted,
 /// so [`constraints`](crate::derive::schema::attributes::constraints) need not.
@@ -237,6 +237,10 @@ pub(super) fn check_constraint(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Re
         return content::check_media_type(&meta.value()?.parse()?);
     }
 
+    if EACH.contains(&name.as_str()) {
+        return check_each(meta, &name);
+    }
+
     if name == "as" {
         let _: Type = meta.value()?.parse()?;
         return Ok(());
@@ -255,11 +259,36 @@ pub(super) fn check_constraint(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Re
              `exclusive_minimum`, `exclusive_maximum`, `multiple_of`, `min_length`, \
              `max_length`, `pattern`, `min_items`, `max_items`, `unique_items`, \
              `min_properties`, `max_properties`, `content_encoding` and \
-             `content_media_type`; plus `open`, which says a flattened \
-             field's members are not named, `as = T`, which describes a field as the type \
-             `T`, and `via = path`, which names the function converting it into that `T`"
+             `content_media_type`, and `items(...)` and `values(...)`, which list them for \
+             each item or value; plus `open`, which says a flattened field's members are \
+             not named, `as = T`, which describes a field as the type `T`, and `via = path`, \
+             which names the function converting it into that `T`"
         ),
     ))
+}
+
+/// An `items(...)` or `values(...)`: a list of the field grammar's
+/// constraints, at least one, each written once.
+fn check_each(meta: &syn::meta::ParseNestedMeta<'_>, name: &str) -> syn::Result<()> {
+    let each = if name == "items" { "item" } else { "value" };
+    let mut keys = Keys::new(format!(
+        "is already set, and `{name}(...)` takes each key once"
+    ));
+    // An empty list is syn's to refuse: it expects a nested attribute.
+    meta.parse_nested_meta(|inner| {
+        let key = keys.read(&inner.path)?;
+        if ["open", "as", "via"].contains(&key.as_str()) {
+            return Err(syn::Error::new(
+                inner.path.span(),
+                format!(
+                    "`{key}` says how the field itself is described, and `{name}(...)` lists \
+                     only the bounds each {each} is held to. Write it beside `{name}(...)`, not \
+                     inside it"
+                ),
+            ));
+        }
+        check_constraint(&inner)
+    })
 }
 
 /// A count `name`'s literal value: a whole number within `u64`.

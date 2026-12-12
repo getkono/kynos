@@ -1010,14 +1010,24 @@ no response body is.
 - **A keyword applies to its own kind only**, as in JSON Schema: an absent
   `Option`, and a `Nullable` left out or sent as `null`, satisfies every
   bound. A bound on a type of another kind is a compile error through
-  `Numeric`, `Textual`, `Items`, `UniqueItems` or `Properties`, since a check
-  that can never fire is a silent weak schema. A derived newtype takes the
-  kinds of its member.
+  `Numeric`, `Textual`, `Items`, `UniqueItems`, `Properties`, `EachItem` or
+  `EachValue`, since a check that can never fire is a silent weak schema. A
+  derived newtype takes the kinds of its member, bar the last two.
 - **A map is bounded by how many properties it holds**, through
   `min_properties` and `max_properties`, as an array is by `min_items` and
   `max_items`. Both are refused on a flattened field, whose members serde
   writes into the object carrying it, so the field's own schema bounds
   nothing on the wire.
+- **`items(...)` and `values(...)` bound each item or value**, listing the
+  same keys: `#[schema(max_items = 32, items(max_length = 128))]` on a
+  `Vec<String>` bounds the list and each label in it, with no newtype per
+  bound. The list lands under the field's `items` or `additionalProperties`,
+  beside what the item type emits, and is checked on each item at its index
+  and on each value under its key, a set's item and a value whose key gives
+  no member name at the field. A list nests, `items(items(...))` for a
+  `Vec<Vec<_>>`; it names at least one bound, and no `as`, `via` or `open`,
+  which describe the field itself. `values(...)` is refused on a flattened
+  field for the reason the property counts are.
 - **A field described `as` another type is checked as that type.**
   `#[schema(as = T)]` on a field of type `F` is for an `F` whose own serde
   carries `T`'s form, such as bytes written as hex. The schema is `T`'s,
@@ -1141,6 +1151,7 @@ thread that uses it.
 | 51 | A `Nullable` named field serde reads, of a struct or an enum's struct variant, recognised by its type's last path segment as an `Option` is, carries `#[serde(default)]`, bare or naming a function, on the field or its struct, and is refused otherwise, as [Merge patches](#merge-patches) sets out; a `#[serde(transparent)]` struct's member, a positional member, a `flatten`ed member, which the `Flatten` bound refuses instead, and one `skip` or `skip_deserializing` leaves unread are left alone, since serde never reads any of them as a missing member; the default keeps it out of `required` under rule 19 | the `Nullable` row of the field ledger, `an_undefaulted_nullable_is_refused_wherever_serde_reads_it_missing` and `a_nullable_serde_never_reads_as_a_missing_null_is_accepted` in [`derive/tests.rs`](../crates/kynos-macros/src/derive/tests.rs); `a_nullable_member_is_optional_and_bounded_by_its_value` in [`tests/derives.rs`](../crates/kynos/tests/derives.rs); the `merge_patch` module of [`schema/tests.rs`](../crates/kynos/src/schema/tests.rs) for what serde reads with and without the default; and `tests/ui/macros/schema_nullable_without_default.rs` for the wording, with `schema_nullable_with_default.rs` in the pass suite |
 | 52 | A named field of a non-generic type deriving `Schema` and implementing `DeserializeOwned` that carries `#[param(flatten)]` also carries `#[serde(flatten)]`, and one carrying `#[param(default = ...)]` also carries serde's `default`, bare or naming a function, on the field or its struct, and each is refused by the type checker otherwise, as [Parameter values](#parameter-values) sets out, since `Query<T>` and the `QueryString<T>` the schema describes would read the group differently; a group with no `DeserializeOwned`, which no `QueryString<T>` reads, is not refused, one whose `Deserialize` is hand-written is, since the keys checked are the ones `#[derive(Deserialize)]` reads, unless it also derives `Serialize`, which lets it spell them and pass with its hand-written `Deserialize` left to honour them unchecked, and whether serde's default returns the same value is not checked | `a_param_serde_is_not_told_is_probed` and `a_param_serde_is_also_told_is_not_probed` in [`derive/tests.rs`](../crates/kynos-macros/src/derive/tests.rs); and `tests/ui/macros/schema_query_params_unspelt_to_serde.rs` for the wording, with `schema_query_params_spelt_to_serde.rs` and `schema_query_params_without_serde.rs` in the pass suite |
 | 53 | A field's `min_properties` and `max_properties` are its `minProperties` and `maxProperties`, accepted only where the field reaches `Properties` and enforced as rule 45 sets out, and refused on a flattened field | `a_map_is_held_to_how_many_properties_it_holds` in [`tests/constraints.rs`](../crates/kynos/tests/constraints.rs), against the `jsonschema` validator; the derive's ledger in [`derive/tests.rs`](../crates/kynos-macros/src/derive/tests.rs); and `tests/ui/macros/schema_property_bound_on_an_array.rs` and `schema_object_bound_on_a_flattened_field.rs` for the wording, with `schema_field_constraints.rs` in the pass suite |
+| 54 | A field's `items(...)` and `values(...)` hold each item of an array, and each value of a map, to the constraints they list, emitted under `items` and `additionalProperties` and enforced as rule 45 sets out, at each item's index and under each value's key; they nest, are accepted only where the field reaches `EachItem` or `EachValue` and each item or value the kind its bounds need, and are refused empty, holding `as`, `via` or `open`, or, for `values(...)`, on a flattened field | `each_item_and_value_is_held_to_the_bounds_listed_for_it`, `an_item_bound_is_described_under_items_and_a_value_bound_under_additional_properties` and, under `pattern`, `each_item_and_value_is_held_to_the_pattern_listed_for_it` in [`tests/constraints.rs`](../crates/kynos/tests/constraints.rs), against the `jsonschema` validator; the derive's ledger and `a_constraint_refuses_a_qualified_or_repeated_key` in [`derive/tests.rs`](../crates/kynos-macros/src/derive/tests.rs); and `tests/ui/macros/schema_item_bound_on_a_string.rs` and `schema_each_refusals.rs` for the wording, with `schema_field_constraints.rs` in the pass suite |
 
 ## Rationale
 

@@ -1,0 +1,11 @@
+error: `as` says how the field itself is described, and `items(...)` lists only the bounds each item is held to. Write it beside `items(...)`, not inside it
+  --> tests/ui/macros/schema_each_refusals.rs:10:20
+   |
+10 |     #[schema(items(as = String))]
+   |                    ^^
+
+error: unexpected end of input, expected nested attribute
+  --> tests/ui/macros/schema_each_refusals.rs:16:21
+   |
+16 |     #[schema(values())]
+   |                     ^

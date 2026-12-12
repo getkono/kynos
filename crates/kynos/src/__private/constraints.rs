@@ -10,7 +10,7 @@ pub mod pattern;
 use std::marker::PhantomData;
 
 use crate::schema::constraints::{
-    Items, Numeric, Pointer, Properties, Textual, UniqueItems, Violations,
+    EachItem, EachValue, Items, Numeric, Pointer, Properties, Textual, UniqueItems, Violations,
 };
 
 #[doc(hidden)]
@@ -210,6 +210,26 @@ pub fn max_properties<T: Properties + ?Sized>(
     {
         violations.report(at, format!("must hold at most {bound} properties"));
     }
+}
+
+/// `items(...)`: runs `check`, the bounds the list names, on each item.
+#[doc(hidden)]
+pub fn items<T, F>(value: &T, at: Pointer<'_>, violations: &mut Violations, check: F)
+where
+    T: EachItem + ?Sized,
+    F: FnMut(&T::Item, Pointer<'_>, &mut Violations),
+{
+    value.each_item(at, violations, check);
+}
+
+/// `values(...)`: runs `check`, the bounds the list names, on each value.
+#[doc(hidden)]
+pub fn values<T, F>(value: &T, at: Pointer<'_>, violations: &mut Violations, check: F)
+where
+    T: EachValue + ?Sized,
+    F: FnMut(&T::Value, Pointer<'_>, &mut Violations),
+{
+    value.each_value(at, violations, check);
 }
 
 fn count_of(count: usize) -> u64 {

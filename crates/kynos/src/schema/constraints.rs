@@ -18,6 +18,12 @@
 //! is `null` and satisfies every bound, as does a [`Nullable`] left out or
 //! sent as `null`.
 //!
+//! `items(...)` and `values(...)` hold each item of an array, or each value
+//! of a map, to the bounds they list, so a list of bounded strings needs no
+//! newtype per bound. They reach the field through [`EachItem`] and
+//! [`EachValue`], and each item or value through the kind trait of the bound,
+//! as a field does; the bounds land under `items` or `additionalProperties`.
+//!
 //! `content_encoding` and `content_media_type` are the two keys that are not
 //! bounds: JSON Schema makes `contentEncoding` and `contentMediaType`
 //! annotations, which a validator does not assert, so the derive describes
@@ -31,9 +37,9 @@
 //! ASCII as ECMA-262 does, and refuses one the engine cannot run, such as a
 //! lookaround. The engine matches in time linear in the string, and compiles
 //! each field's pattern once per process. A map key's pattern, from
-//! [`MapKey::key_constraints`](crate::schema::MapKey::key_constraints), is
-//! translated the same way when the router is built, which refuses one that
-//! does not translate, and compiled once per process too.
+//! [`MapKey::key_constraints`], is translated the same way when the router is
+//! built, which refuses one that does not translate, and compiled once per
+//! process too.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
@@ -43,7 +49,7 @@ use std::{
 
 use kynos_openapi::Schema as OpenApiSchema;
 
-use crate::schema::Nullable;
+use crate::schema::{MapKey, Nullable};
 
 /// Constraints attached to a field by `#[derive(Schema)]`.
 ///
@@ -78,6 +84,12 @@ pub struct Constraints {
     pub min_properties: Option<u64>,
     /// `maxProperties`, for map fields.
     pub max_properties: Option<u64>,
+    /// The constraints each item of an array field is held to, emitted under
+    /// its `items`.
+    pub items: Option<Box<Constraints>>,
+    /// The constraints each value of a map field is held to, emitted under its
+    /// `additionalProperties`.
+    pub values: Option<Box<Constraints>>,
     /// `format`, a semantic annotation such as `uuid` or `date-time`.
     pub format: Option<String>,
     /// `contentEncoding`, an annotation naming how a string field encodes
@@ -156,6 +168,8 @@ impl Constraints {
             unique_items: None,
             min_properties: None,
             max_properties: None,
+            items: None,
+            values: None,
             format: None,
             content_encoding: None,
             content_media_type: None,
@@ -183,6 +197,21 @@ impl Constraints {
         content_encoding => "contentEncoding",
         content_media_type => "contentMediaType",
     );
+
+    /// Holds each item of an array to `each`, emitted under its `items`.
+    #[must_use]
+    pub fn items(mut self, each: Self) -> Self {
+        self.items = Some(Box::new(each));
+        self
+    }
+
+    /// Holds each value of a map to `each`, emitted under its
+    /// `additionalProperties`.
+    #[must_use]
+    pub fn values(mut self, each: Self) -> Self {
+        self.values = Some(Box::new(each));
+        self
+    }
 
     /// Whether any constraint is set.
     ///
@@ -242,6 +271,19 @@ impl Constraints {
             content_encoding,
             content_media_type,
         );
+
+        // Narrowed in place where the type emitted the subschema, and added
+        // where it did not, as beside a `$ref`: there `items` or
+        // `additionalProperties` holding the bounds alone is the same
+        // intersection.
+        let each = |constraints: &Option<Box<Self>>, held: &mut Option<Box<OpenApiSchema>>| {
+            if let Some(constraints) = constraints.as_deref().filter(|each| !each.is_empty()) {
+                let schema = held.take().map_or(OpenApiSchema::Bool(true), |held| *held);
+                *held = Some(Box::new(constraints.apply(schema)));
+            }
+        };
+        each(&self.items, &mut object.items);
+        each(&self.values, &mut object.additional_properties);
 
         OpenApiSchema::Object(object)
     }
@@ -588,7 +630,9 @@ pub enum ConstraintDetail {
             of one; implement `kynos::schema::constraints::Numeric` for a newtype that is a \
             number on the wire",
     note = "or, on a `Schema` field whose serde form is a number, describe it as one with \
-            `#[schema(as = u64)]`, converting through `From<&{Self}>` or `via = path`"
+            `#[schema(as = u64)]`, converting through `From<&{Self}>` or `via = path`",
+    note = "or, to bound each item of an array or each value of a map, list the bound in \
+            `items(...)` or `values(...)`, as in `#[schema(items(maximum = 100))]`"
 )]
 pub trait Numeric {
     /// This value as a JSON number, or `None` where it is `null`.
@@ -614,7 +658,9 @@ pub trait Numeric {
             apply to `String`, and to an `Option`, `Nullable`, `Box` or `Arc` of one; implement \
             `kynos::schema::constraints::Textual` for a newtype that is a string on the wire",
     note = "or, on a `Schema` field whose serde form is a string, describe it as one with \
-            `#[schema(as = String)]`, converting through `From<&{Self}>` or `via = path`"
+            `#[schema(as = String)]`, converting through `From<&{Self}>` or `via = path`",
+    note = "or, to bound each item of an array or each value of a map, list the bound in \
+            `items(...)` or `values(...)`, as in `#[schema(items(max_length = 128))]`"
 )]
 pub trait Textual {
     /// This value as a JSON string, or `None` where it is `null`.
@@ -681,6 +727,49 @@ pub trait UniqueItems {
 pub trait Properties {
     /// How many properties this object holds, or `None` where it is `null`.
     fn property_count(&self) -> Option<usize>;
+}
+
+/// A value whose items `items(...)` bounds, each where the document put it.
+///
+/// A sequence's item is reported at its index. A set's is reported at the
+/// set, since its iteration order is not the order the document listed it in.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not an array, so `items(...)` cannot apply to it",
+    label = "not an array",
+    note = "`items(...)` bounds each item of a sequence or set, and of an `Option`, `Nullable`, \
+            `Box` or `Arc` of one; a map's values take `values(...)`"
+)]
+pub trait EachItem {
+    /// The type of each item.
+    type Item: ?Sized;
+
+    /// Runs `check` on each item, with the pointer naming it; on none where
+    /// this is `null`.
+    fn each_item<F>(&self, at: Pointer<'_>, violations: &mut Violations, check: F)
+    where
+        F: FnMut(&Self::Item, Pointer<'_>, &mut Violations);
+}
+
+/// A value whose values `values(...)` bounds, each under its member name.
+///
+/// A value whose key type gives no member name through
+/// [`MapKey::as_member`] is reported at the map, as its own schema's check
+/// reports it.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a map, so `values(...)` cannot apply to it",
+    label = "not a map",
+    note = "`values(...)` bounds each value of a `BTreeMap` or `HashMap`, and of an `Option`, \
+            `Nullable`, `Box` or `Arc` of one; an array's items take `items(...)`"
+)]
+pub trait EachValue {
+    /// The type of each value.
+    type Value: ?Sized;
+
+    /// Runs `check` on each value, with the pointer naming it; on none where
+    /// this is `null`.
+    fn each_value<F>(&self, at: Pointer<'_>, violations: &mut Violations, check: F)
+    where
+        F: FnMut(&Self::Value, Pointer<'_>, &mut Violations);
 }
 
 /// Emits [`Numeric`] for each primitive number.
@@ -816,6 +905,90 @@ impl<K, V> Properties for BTreeMap<K, V> {
     }
 }
 
+/// Emits [`EachItem`] for a sequence of `T`, each item at its index.
+macro_rules! each_item_at_index {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl<T> EachItem for $ty {
+                type Item = T;
+
+                fn each_item<F>(&self, at: Pointer<'_>, violations: &mut Violations, mut check: F)
+                where
+                    F: FnMut(&T, Pointer<'_>, &mut Violations),
+                {
+                    for (index, item) in self.iter().enumerate() {
+                        check(item, at.index(index), violations);
+                    }
+                }
+            }
+        )+
+    };
+}
+
+each_item_at_index!(Vec<T>, VecDeque<T>, [T]);
+
+impl<T, const N: usize> EachItem for [T; N] {
+    type Item = T;
+
+    fn each_item<F>(&self, at: Pointer<'_>, violations: &mut Violations, check: F)
+    where
+        F: FnMut(&T, Pointer<'_>, &mut Violations),
+    {
+        self.as_slice().each_item(at, violations, check);
+    }
+}
+
+/// Emits [`EachItem`] for a set of `T`, each item at the set.
+macro_rules! each_item_at_set {
+    ($({$($generics:tt)*} $ty:ty),+ $(,)?) => {
+        $(
+            impl<$($generics)*> EachItem for $ty {
+                type Item = T;
+
+                fn each_item<F>(&self, at: Pointer<'_>, violations: &mut Violations, mut check: F)
+                where
+                    F: FnMut(&T, Pointer<'_>, &mut Violations),
+                {
+                    violations.within(at, |inner| {
+                        for item in self {
+                            check(item, Pointer::root(), inner);
+                        }
+                    });
+                }
+            }
+        )+
+    };
+}
+
+each_item_at_set!({T, S} HashSet<T, S>, {T} BTreeSet<T>);
+
+/// Emits [`EachValue`] for a map from `K` to `V`, each value under its key.
+macro_rules! each_value {
+    ($({$($generics:tt)*} $ty:ty),+ $(,)?) => {
+        $(
+            impl<$($generics)*> EachValue for $ty {
+                type Value = V;
+
+                fn each_value<F>(&self, at: Pointer<'_>, violations: &mut Violations, mut check: F)
+                where
+                    F: FnMut(&V, Pointer<'_>, &mut Violations),
+                {
+                    for (key, value) in self {
+                        match key.as_member() {
+                            Some(name) => check(value, at.member(name), violations),
+                            None => violations.within(at, |inner| {
+                                check(value, Pointer::root(), inner);
+                            }),
+                        }
+                    }
+                }
+            }
+        )+
+    };
+}
+
+each_value!({K: MapKey, V, S} HashMap<K, V, S>, {K: MapKey, V} BTreeMap<K, V>);
+
 /// Emits each keyword trait for `Option` and `Nullable`, which hold no value
 /// when absent or `null`, and for the wrappers with no wire form of their own.
 macro_rules! through {
@@ -878,3 +1051,62 @@ impl<T: Textual + ?Sized> Textual for Arc<T> {
         T::text(self)
     }
 }
+
+/// Emits [`EachItem`] and [`EachValue`] for `Option` and `Nullable`, which
+/// hold nothing to walk when absent or `null`, and for the wrappers with no
+/// wire form of their own.
+macro_rules! each_through {
+    ($($trait:ident :: $method:ident -> $output:ident),+ $(,)?) => {
+        $(
+            impl<T: $trait> $trait for Option<T> {
+                type $output = T::$output;
+
+                fn $method<F>(&self, at: Pointer<'_>, violations: &mut Violations, check: F)
+                where
+                    F: FnMut(&T::$output, Pointer<'_>, &mut Violations),
+                {
+                    if let Some(value) = self {
+                        value.$method(at, violations, check);
+                    }
+                }
+            }
+
+            impl<T: $trait> $trait for Nullable<T> {
+                type $output = T::$output;
+
+                fn $method<F>(&self, at: Pointer<'_>, violations: &mut Violations, check: F)
+                where
+                    F: FnMut(&T::$output, Pointer<'_>, &mut Violations),
+                {
+                    if let Some(value) = self.as_value() {
+                        value.$method(at, violations, check);
+                    }
+                }
+            }
+
+            impl<T: $trait + ?Sized> $trait for Box<T> {
+                type $output = T::$output;
+
+                fn $method<F>(&self, at: Pointer<'_>, violations: &mut Violations, check: F)
+                where
+                    F: FnMut(&T::$output, Pointer<'_>, &mut Violations),
+                {
+                    T::$method(self, at, violations, check);
+                }
+            }
+
+            impl<T: $trait + ?Sized> $trait for Arc<T> {
+                type $output = T::$output;
+
+                fn $method<F>(&self, at: Pointer<'_>, violations: &mut Violations, check: F)
+                where
+                    F: FnMut(&T::$output, Pointer<'_>, &mut Violations),
+                {
+                    T::$method(self, at, violations, check);
+                }
+            }
+        )+
+    };
+}
+
+each_through!(EachItem::each_item -> Item, EachValue::each_value -> Value);

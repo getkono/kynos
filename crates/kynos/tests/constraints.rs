@@ -262,6 +262,90 @@ async fn a_map_is_held_to_how_many_properties_it_holds() {
     refuses::<Webhook>(with("extra", json!({ "a": "1", "b": "2" })), &["/extra"]).await;
 }
 
+/// Items and values bounded without a newtype: a list, a set, an `Option` of
+/// a map, a list of lists, and a list of a type that bounds itself.
+#[derive(Debug, Schema, Deserialize)]
+struct Labelled {
+    #[schema(max_items = 3, items(min_length = 1, max_length = 4))]
+    labels: Vec<String>,
+    #[schema(items(maximum = 9))]
+    slots: BTreeSet<u32>,
+    #[schema(max_properties = 2, values(max_length = 3))]
+    #[serde(default)]
+    headers: Option<BTreeMap<String, String>>,
+    #[schema(items(max_items = 2, items(minimum = 1)))]
+    grid: Vec<Vec<i32>>,
+    #[schema(items(max_length = 4))]
+    skus: Vec<Sku>,
+}
+
+fn labelled() -> Value {
+    json!({
+        "labels": ["a", "abcd"],
+        "slots": [0, 9],
+        "headers": { "x-a": "abc" },
+        "grid": [[1, 2], []],
+        "skus": ["abcd"],
+    })
+}
+
+#[tokio::test]
+async fn each_item_and_value_is_held_to_the_bounds_listed_for_it() {
+    let with = |member: &str, value: Value| {
+        let mut document = labelled();
+        document[member] = value;
+        document
+    };
+    admits::<Labelled>(labelled()).await;
+    admits::<Labelled>(with("headers", json!(null))).await;
+
+    refuses::<Labelled>(with("labels", json!(["a", ""])), &["/labels/1"]).await;
+    refuses::<Labelled>(
+        with("labels", json!(["abcde", "a", ""])),
+        &["/labels/0", "/labels/2"],
+    )
+    .await;
+    // The list's own bound and its items' are told apart.
+    refuses::<Labelled>(with("labels", json!(["a", "a", "a", "a"])), &["/labels"]).await;
+    // A set's item is reported at the set.
+    refuses::<Labelled>(with("slots", json!([1, 10])), &["/slots"]).await;
+    refuses::<Labelled>(
+        with("headers", json!({ "x/a": "abcd" })),
+        &["/headers/x~1a"],
+    )
+    .await;
+    refuses::<Labelled>(with("grid", json!([[1], [1, 0]])), &["/grid/1/1"]).await;
+    refuses::<Labelled>(with("grid", json!([[1, 1, 1]])), &["/grid/0"]).await;
+    // The item type's own bound still holds beside the one listed for it.
+    refuses::<Labelled>(
+        with("skus", json!(["ab", "abcde"])),
+        &["/skus/0", "/skus/1"],
+    )
+    .await;
+}
+
+/// A list bound item by item is described with the bounds under `items`,
+/// beside what the item type emits; a map with them under
+/// `additionalProperties`.
+#[test]
+fn an_item_bound_is_described_under_items_and_a_value_bound_under_additional_properties() {
+    let schema = emitted::<Labelled>();
+    let properties = &schema["properties"];
+    assert_eq!(
+        properties["labels"],
+        json!({
+            "type": "array",
+            "maxItems": 3,
+            "items": { "type": "string", "minLength": 1, "maxLength": 4 },
+        })
+    );
+    assert_eq!(
+        properties["headers"]["additionalProperties"],
+        json!({ "type": "string", "maxLength": 3 })
+    );
+    assert_eq!(properties["skus"]["items"]["maxLength"], json!(4));
+}
+
 /// A newtype, which is its member's value on the wire.
 #[derive(Debug, Schema, Deserialize)]
 struct Sku(#[schema(min_length = 3)] String);
@@ -1330,6 +1414,25 @@ mod pattern {
         admits::<Handle>(handle_with("mark", json!("xy"))).await;
         refuses::<Handle>(handle_with("slug", json!("Ada")), &["/slug"]).await;
         refuses::<Handle>(handle_with("code", json!("ab")), &["/code"]).await;
+    }
+
+    /// Tags and headers whose every item or value must match.
+    #[derive(Debug, Schema, Deserialize)]
+    struct Tagged {
+        #[schema(items(pattern = "^[a-z]+$"))]
+        tags: Vec<String>,
+        #[schema(values(pattern = "^[0-9]+$"))]
+        counts: BTreeMap<String, String>,
+    }
+
+    #[tokio::test]
+    async fn each_item_and_value_is_held_to_the_pattern_listed_for_it() {
+        admits::<Tagged>(json!({ "tags": ["a"], "counts": { "a": "1" } })).await;
+        refuses::<Tagged>(
+            json!({ "tags": ["a", "B"], "counts": { "a": "x" } }),
+            &["/counts/a", "/tags/1"],
+        )
+        .await;
     }
 
     #[tokio::test]

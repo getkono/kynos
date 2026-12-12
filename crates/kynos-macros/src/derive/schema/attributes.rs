@@ -3,8 +3,8 @@ use quote::{ToTokens, quote_spanned};
 use syn::Expr;
 
 use super::{
-    ANNOTATIONS, COUNTS, Field, Fields, IdentExt, Lit, LitFloat, LitInt, LitStr, NUMERIC, Spanned,
-    TokenStream2, Type, Variant,
+    ANNOTATIONS, COUNTS, EACH, Field, Fields, IdentExt, Lit, LitFloat, LitInt, LitStr, NUMERIC,
+    Spanned, TokenStream2, Type, Variant,
     container::{Container, Visitor, string_value},
     quote, skip_value,
 };
@@ -459,6 +459,9 @@ pub(super) enum BoundValue {
     /// A `content_encoding` or `content_media_type`, as written: an annotation
     /// the check holds the field's kind to and nothing else.
     Annotation(LitStr),
+    /// An `items(...)` or `values(...)`: the bounds each item or value is
+    /// held to, in the order written.
+    Each(Vec<Bound>),
 }
 
 impl ToTokens for BoundValue {
@@ -467,6 +470,7 @@ impl ToTokens for BoundValue {
             Self::Number(number) => number.to_tokens(tokens),
             Self::Count(count) => count.to_tokens(tokens),
             Self::Pattern(text) | Self::Annotation(text) => text.to_tokens(tokens),
+            Self::Each(bounds) => constraints_of(bounds).to_tokens(tokens),
         }
     }
 }
@@ -481,93 +485,109 @@ pub(super) fn bounds(field: &Field) -> Vec<Bound> {
             continue;
         }
         // `check_constraints` already reported any malformed shape.
-        let _ = attr.parse_nested_meta(|meta| {
-            let Some(key) = meta.path.get_ident() else {
-                return skip_value(&meta);
-            };
-            let name = key.to_string();
-
-            // None is a constraint: `object_body` reads `open`,
-            // `described_as` reads `as` and `described_via` reads `via`.
-            if name == "open" {
-                return Ok(());
-            }
-            if name == "as" || name == "via" {
-                return skip_schema_value(&meta);
-            }
-
-            if name == "unique_items" {
-                bounds.push(Bound {
-                    key: key.clone(),
-                    value: None,
-                });
-                return Ok(());
-            }
-
-            let written: Expr = meta.value()?.parse()?;
-            let value = if NUMERIC.contains(&name.as_str()) {
-                number(&name, &written).map(BoundValue::Number)
-            } else if COUNTS.contains(&name.as_str()) {
-                count(&name, &written).map(BoundValue::Count)
-            } else if name == "pattern" {
-                match as_literal(&written) {
-                    Some(Lit::Str(pattern)) => Some(BoundValue::Pattern(pattern)),
-                    _ => None,
-                }
-            } else if ANNOTATIONS.contains(&name.as_str()) {
-                match as_literal(&written) {
-                    Some(Lit::Str(annotation)) => Some(BoundValue::Annotation(annotation)),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-
-            if let Some(value) = value {
-                bounds.push(Bound {
-                    key: key.clone(),
-                    value: Some(value),
-                });
-            }
-            Ok(())
-        });
+        let _ = attr.parse_nested_meta(|meta| read_bound(&meta, &mut bounds));
     }
 
     bounds
 }
 
-/// A field's `#[schema(...)]` constraints, as a `Constraints` expression.
-/// Built from `default` and assigned into, as `Constraints` is `#[non_exhaustive]`.
-pub(crate) fn constraints(field: &Field) -> Option<TokenStream2> {
-    let assignments: Vec<TokenStream2> = bounds(field)
-        .into_iter()
-        .map(|Bound { key, value }| match value {
-            None => quote! {
-                constraints.#key = ::core::option::Option::Some(true);
-            },
-            Some(BoundValue::Pattern(text) | BoundValue::Annotation(text)) => quote! {
-                constraints.#key = ::core::option::Option::Some(
-                    <::std::string::String as ::core::convert::From<_>>::from(#text),
-                );
-            },
-            Some(value) => quote! {
-                constraints.#key = ::core::option::Option::Some(#value);
-            },
-        })
-        .collect();
+/// The constraint one `#[schema(...)]` member declares, pushed onto `bounds`;
+/// an `items(...)` or `values(...)` reads its own list the same way.
+fn read_bound(meta: &syn::meta::ParseNestedMeta<'_>, bounds: &mut Vec<Bound>) -> syn::Result<()> {
+    let Some(key) = meta.path.get_ident() else {
+        return skip_value(meta);
+    };
+    let name = key.to_string();
 
-    if assignments.is_empty() {
-        return None;
+    // None is a constraint: `object_body` reads `open`,
+    // `described_as` reads `as` and `described_via` reads `via`.
+    if name == "open" {
+        return Ok(());
+    }
+    if name == "as" || name == "via" {
+        return skip_schema_value(meta);
     }
 
-    Some(quote! {
+    if name == "unique_items" {
+        bounds.push(Bound {
+            key: key.clone(),
+            value: None,
+        });
+        return Ok(());
+    }
+
+    if EACH.contains(&name.as_str()) {
+        let mut each = Vec::new();
+        meta.parse_nested_meta(|inner| read_bound(&inner, &mut each))?;
+        bounds.push(Bound {
+            key: key.clone(),
+            value: Some(BoundValue::Each(each)),
+        });
+        return Ok(());
+    }
+
+    let written: Expr = meta.value()?.parse()?;
+    let value = if NUMERIC.contains(&name.as_str()) {
+        number(&name, &written).map(BoundValue::Number)
+    } else if COUNTS.contains(&name.as_str()) {
+        count(&name, &written).map(BoundValue::Count)
+    } else if name == "pattern" {
+        match as_literal(&written) {
+            Some(Lit::Str(pattern)) => Some(BoundValue::Pattern(pattern)),
+            _ => None,
+        }
+    } else if ANNOTATIONS.contains(&name.as_str()) {
+        match as_literal(&written) {
+            Some(Lit::Str(annotation)) => Some(BoundValue::Annotation(annotation)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    if let Some(value) = value {
+        bounds.push(Bound {
+            key: key.clone(),
+            value: Some(value),
+        });
+    }
+    Ok(())
+}
+
+/// A field's `#[schema(...)]` constraints, as a `Constraints` expression.
+pub(crate) fn constraints(field: &Field) -> Option<TokenStream2> {
+    let bounds = bounds(field);
+    (!bounds.is_empty()).then(|| constraints_of(&bounds))
+}
+
+/// `bounds` as a `Constraints` expression. Built from `default` and assigned
+/// into, as `Constraints` is `#[non_exhaustive]`.
+fn constraints_of(bounds: &[Bound]) -> TokenStream2 {
+    let assignments = bounds.iter().map(|Bound { key, value }| match value {
+        None => quote! {
+            constraints.#key = ::core::option::Option::Some(true);
+        },
+        Some(BoundValue::Pattern(text) | BoundValue::Annotation(text)) => quote! {
+            constraints.#key = ::core::option::Option::Some(
+                <::std::string::String as ::core::convert::From<_>>::from(#text),
+            );
+        },
+        Some(each @ BoundValue::Each(_)) => quote! {
+            constraints.#key = ::core::option::Option::Some(::std::boxed::Box::new(#each));
+        },
+        Some(value) => quote! {
+            constraints.#key = ::core::option::Option::Some(#value);
+        },
+    });
+
+    quote! {
         {
             let mut constraints =
                 <::kynos::schema::constraints::Constraints as ::core::default::Default>::default();
             #(#assignments)*
             constraints
         }
-    })
+    }
 }
 
 /// A numeric literal as an `f64` one, its digits kept as written: plain

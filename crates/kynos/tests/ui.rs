@@ -136,6 +136,8 @@ fn every_guided_diagnostic_has_a_snapshot() {
             "macros/schema_query_params_unspelt_to_serde.stderr",
         ),
         ("Describe", "traits/describe.stderr"),
+        ("EachItem", "macros/schema_item_bound_on_a_string.stderr"),
+        ("EachValue", "macros/schema_item_bound_on_a_string.stderr"),
         ("EndpointMeta", "traits/endpoint_meta.stderr"),
         ("Flatten", "traits/flatten.stderr"),
         (
