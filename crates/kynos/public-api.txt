@@ -2371,6 +2371,9 @@ pub fn kynos::extract::params::header::DecodeHeaders::decode(&http::header::map:
 impl kynos::extract::params::header::DecodeHeaders for ()
 pub const ()::FALLIBLE: bool
 pub fn ()::decode(&http::header::map::HeaderMap) -> core::result::Result<Self, kynos::error::rejection::HeaderRejection>
+impl kynos::extract::params::header::DecodeHeaders for kynos::http::if_match::IfMatch
+pub const kynos::http::if_match::IfMatch::FALLIBLE: bool
+pub fn kynos::http::if_match::IfMatch::decode(&http::header::map::HeaderMap) -> core::result::Result<Self, kynos::error::rejection::HeaderRejection>
 impl kynos::extract::params::header::DecodeHeaders for kynos::middleware::conditional::Preconditions
 pub const kynos::middleware::conditional::Preconditions::FALLIBLE: bool
 pub fn kynos::middleware::conditional::Preconditions::decode(&http::header::map::HeaderMap) -> core::result::Result<Self, kynos::error::rejection::HeaderRejection>
@@ -2433,6 +2436,14 @@ pub const kynos::http::etag::ETag::VARIES: &'static [&'static str]
 pub fn kynos::http::etag::ETag::constraint_problems() -> alloc::vec::Vec<kynos::schema::constraints::ConstraintProblem>
 pub fn kynos::http::etag::ETag::parameters(&mut kynos::schema::registry::Registry) -> alloc::vec::Vec<kynos_openapi::model::parameter::Parameter>
 pub fn kynos::http::etag::ETag::response_headers(&mut kynos::schema::registry::Registry) -> kynos_openapi::Map<kynos_openapi::model::reference::RefOr<kynos_openapi::model::parameter::header::Header>>
+impl kynos::extract::params::header::HeaderParams for kynos::http::if_match::IfMatch
+pub const kynos::http::if_match::IfMatch::DESCRIBED: bool
+pub const kynos::http::if_match::IfMatch::NAMES: &'static [&'static str]
+pub const kynos::http::if_match::IfMatch::REPEATABLE: bool
+pub const kynos::http::if_match::IfMatch::VARIES: &'static [&'static str]
+pub fn kynos::http::if_match::IfMatch::constraint_problems() -> alloc::vec::Vec<kynos::schema::constraints::ConstraintProblem>
+pub fn kynos::http::if_match::IfMatch::parameters(&mut kynos::schema::registry::Registry) -> alloc::vec::Vec<kynos_openapi::model::parameter::Parameter>
+pub fn kynos::http::if_match::IfMatch::response_headers(&mut kynos::schema::registry::Registry) -> kynos_openapi::Map<kynos_openapi::model::reference::RefOr<kynos_openapi::model::parameter::header::Header>>
 impl kynos::extract::params::header::HeaderParams for kynos::http::retry_after::RetryAfter
 pub const kynos::http::retry_after::RetryAfter::DESCRIBED: bool
 pub const kynos::http::retry_after::RetryAfter::NAMES: &'static [&'static str]
@@ -3384,6 +3395,39 @@ impl core::marker::Unpin for kynos::http::forwarded::TrustedProxies
 impl core::marker::UnsafeUnpin for kynos::http::forwarded::TrustedProxies
 impl core::panic::unwind_safe::RefUnwindSafe for kynos::http::forwarded::TrustedProxies
 impl core::panic::unwind_safe::UnwindSafe for kynos::http::forwarded::TrustedProxies
+pub mod kynos::http::if_match
+pub struct kynos::http::if_match::IfMatch
+impl kynos::http::if_match::IfMatch
+pub fn kynos::http::if_match::IfMatch::holds(&self, core::option::Option<&kynos::http::etag::ETag>) -> bool
+pub fn kynos::http::if_match::IfMatch::is_present(&self) -> bool
+impl core::clone::Clone for kynos::http::if_match::IfMatch
+pub fn kynos::http::if_match::IfMatch::clone(&self) -> kynos::http::if_match::IfMatch
+impl core::cmp::Eq for kynos::http::if_match::IfMatch
+impl core::cmp::PartialEq for kynos::http::if_match::IfMatch
+pub fn kynos::http::if_match::IfMatch::eq(&self, &kynos::http::if_match::IfMatch) -> bool
+impl core::default::Default for kynos::http::if_match::IfMatch
+pub fn kynos::http::if_match::IfMatch::default() -> kynos::http::if_match::IfMatch
+impl core::fmt::Debug for kynos::http::if_match::IfMatch
+pub fn kynos::http::if_match::IfMatch::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kynos::http::if_match::IfMatch
+impl kynos::extract::params::header::DecodeHeaders for kynos::http::if_match::IfMatch
+pub const kynos::http::if_match::IfMatch::FALLIBLE: bool
+pub fn kynos::http::if_match::IfMatch::decode(&http::header::map::HeaderMap) -> core::result::Result<Self, kynos::error::rejection::HeaderRejection>
+impl kynos::extract::params::header::HeaderParams for kynos::http::if_match::IfMatch
+pub const kynos::http::if_match::IfMatch::DESCRIBED: bool
+pub const kynos::http::if_match::IfMatch::NAMES: &'static [&'static str]
+pub const kynos::http::if_match::IfMatch::REPEATABLE: bool
+pub const kynos::http::if_match::IfMatch::VARIES: &'static [&'static str]
+pub fn kynos::http::if_match::IfMatch::constraint_problems() -> alloc::vec::Vec<kynos::schema::constraints::ConstraintProblem>
+pub fn kynos::http::if_match::IfMatch::parameters(&mut kynos::schema::registry::Registry) -> alloc::vec::Vec<kynos_openapi::model::parameter::Parameter>
+pub fn kynos::http::if_match::IfMatch::response_headers(&mut kynos::schema::registry::Registry) -> kynos_openapi::Map<kynos_openapi::model::reference::RefOr<kynos_openapi::model::parameter::header::Header>>
+impl !core::marker::Freeze for kynos::http::if_match::IfMatch
+impl core::marker::Send for kynos::http::if_match::IfMatch
+impl core::marker::Sync for kynos::http::if_match::IfMatch
+impl core::marker::Unpin for kynos::http::if_match::IfMatch
+impl core::marker::UnsafeUnpin for kynos::http::if_match::IfMatch
+impl core::panic::unwind_safe::RefUnwindSafe for kynos::http::if_match::IfMatch
+impl core::panic::unwind_safe::UnwindSafe for kynos::http::if_match::IfMatch
 pub mod kynos::http::media
 pub struct kynos::http::media::Html
 impl core::clone::Clone for kynos::http::media::Html

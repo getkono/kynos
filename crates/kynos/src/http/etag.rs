@@ -17,7 +17,9 @@
 //!
 //! Only [`ETag`] is public. A handler that attaches one has the `Conditional`
 //! interceptor or a ranged `Served` response evaluate the request's
-//! preconditions against it.
+//! preconditions against it; one that changes the resource evaluates
+//! `If-Match` against it itself, through
+//! [`IfMatch`](crate::http::if_match::IfMatch).
 
 use kynos_openapi::model::schema::types::SchemaType;
 
@@ -285,15 +287,34 @@ pub(crate) fn if_none_match_lines<'a, S: AsRef<str>>(
 /// exists. A field that is not visible ASCII names nothing.
 #[must_use]
 pub(crate) fn matches_strongly(field: &HeaderValue, current: Option<&str>) -> bool {
+    line_holds(field, |candidate| {
+        current.is_some_and(|current| strong_match(candidate, current))
+    })
+}
+
+/// Whether one `If-Match` field line holds: it is `*`, or `names` accepts one
+/// of the tags it lists. A line that is not visible ASCII names nothing.
+pub(crate) fn line_holds(field: &HeaderValue, mut names: impl FnMut(&str) -> bool) -> bool {
     let Ok(text) = field.to_str() else {
         return false;
     };
 
-    if text.trim() == ANY {
-        return true;
-    }
+    text.trim() == ANY || split(text).any(&mut names)
+}
 
-    current.is_some_and(|current| split(text).any(|candidate| strong_match(candidate, current)))
+/// Whether `candidate`, a tag as a field lists it, is `tag` under the [strong
+/// comparison](strong_match): what [`strong_match`] answers against `tag`'s
+/// [encoding](ETag::encode), without building it.
+///
+/// A tag that does not encode names nothing, as it could never be sent.
+#[must_use]
+pub(crate) fn names_strongly(candidate: &str, tag: &ETag) -> bool {
+    !tag.weak
+        && candidate
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            .is_some_and(|opaque| opaque == tag.value)
+        && tag.value.bytes().all(is_etagc)
 }
 
 /// Whether a request's `If-Match` holds for a representation tagged

@@ -20,7 +20,8 @@ const SUMMARY: &str = "a precondition the request named does not hold";
 /// A precondition the request named does not hold: RFC 9110 section 15.5.13's
 /// 412, which sends no change.
 ///
-/// Raised by the handler, which alone knows the current representation. A
+/// Raised by the handler, which alone knows the current representation, as
+/// [`IfMatch::holds`](crate::http::if_match::IfMatch::holds) decides. A
 /// handler returns it, or an `ApiError` holding it in a transparent variant,
 /// so the 412 is declared on exactly the operations whose return type names
 /// it. An [`Interceptor`](crate::middleware::Interceptor) of the application's own

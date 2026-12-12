@@ -1,4 +1,6 @@
-use super::{ANY, if_match, matches, matches_strongly, split, strong_match, weak_match};
+use super::{
+    ANY, if_match, matches, matches_strongly, names_strongly, split, strong_match, weak_match,
+};
 use crate::http::{HeaderMap, HeaderValue, header};
 
 /// A list assembled from members, and the members it was assembled from.
@@ -306,4 +308,36 @@ fn an_unencodable_tag_refuses_its_group() {
         EncodeHeaders::encode(&super::ETag::weak("a")),
         Ok(vec![(header::ETAG, HeaderValue::from_static(r#"W/"a""#))])
     );
+}
+
+/// `names_strongly` answers what `strong_match` answers against the tag's
+/// encoding, for every pairing of the list alphabet with a strong, weak and
+/// unencodable tag, and names nothing where the tag does not encode.
+#[test]
+fn naming_a_tag_strongly_is_matching_its_encoding_strongly() {
+    let candidates = [
+        r#""a""#, r#""a,b""#, r#"W/"a""#, r#""""#, r#""a"b""#, "a", r#""a"#, "*",
+    ];
+    let tags = [
+        super::ETag::strong("a"),
+        super::ETag::weak("a"),
+        super::ETag::strong("a,b"),
+        super::ETag::strong(""),
+        super::ETag::strong("a\"b"),
+        super::ETag::strong("é"),
+    ];
+
+    for tag in &tags {
+        let encoded = tag.encode();
+        for candidate in candidates {
+            let expected = encoded.as_ref().is_some_and(|encoded| {
+                strong_match(candidate, encoded.to_str().expect("an encoding is ASCII"))
+            });
+            assert_eq!(
+                names_strongly(candidate, tag),
+                expected,
+                "`{candidate}` against {tag:?}"
+            );
+        }
+    }
 }
