@@ -1447,8 +1447,9 @@ fn reads_body(body: &str) -> &str {
 /// Walking the directory is what closes that.
 #[test]
 fn every_observer_kynos_ships_is_accounted_for() {
-    /// Sorted.
-    const WITNESSED: &[&str] = &["Trace"];
+    /// Sorted. `Arc` and `Box` forward to the observer they hold, and
+    /// `middleware/tests.rs` holds them to every hook the trait declares.
+    const WITNESSED: &[&str] = &["Arc", "Box", "Trace"];
 
     let declared: BTreeSet<String> = implementations_of("Observer")
         .into_iter()
