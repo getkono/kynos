@@ -98,6 +98,17 @@ pub trait FromRequest<C>: Sized + Send {
     /// description.
     type Rejection: crate::response::IntoResponse + crate::response::Responses;
 
+    /// Not part of the API: whether every 413 this extractor refuses with is
+    /// the operation's body limit, with no bound of its own beneath it.
+    ///
+    /// Where it is, an interceptor covering the operation that sets that
+    /// limit answers the 413 in its place, so the rejection's own 413 is left
+    /// out of the description. `false` keeps it declared, as an extractor
+    /// that bounds part of the body itself, such as the `multipart` feature's
+    /// `MultipartForm`, still sends it.
+    #[doc(hidden)]
+    const __ONLY_LIMIT_413: bool = false;
+
     /// Consumes the body, read against the head, or explains why it could not.
     fn from_request(
         parts: &mut Parts,

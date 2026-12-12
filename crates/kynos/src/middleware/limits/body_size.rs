@@ -294,7 +294,9 @@ fn refused_body_responses<T: ProblemType, U: ProblemType>(
 /// mounting it on a single endpoint is how one large upload is let through:
 /// `kynos::routes![upload.intercept(BodySize::new(..))]` for an attribute
 /// route. Its 413 replaces the extractor's in the description too: an
-/// operation it covers declares only the 413 this sends.
+/// operation it covers declares only the 413 this sends, unless its body
+/// extractor also bounds part of the body itself, as a `MultipartForm`'s text
+/// part is, and so still sends its own.
 ///
 /// # What it costs a streaming read
 ///

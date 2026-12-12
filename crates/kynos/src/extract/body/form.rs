@@ -47,6 +47,8 @@ pub(super) const MEDIA_TYPE: &str = mime_names::APPLICATION_FORM_URLENCODED;
 impl<C: Sync, T: serde::de::DeserializeOwned + Schema + Send> FromRequest<C> for Form<T> {
     type Rejection = BodyRejection;
 
+    const __ONLY_LIMIT_413: bool = true;
+
     async fn from_request(
         parts: &mut Parts,
         body: Body,

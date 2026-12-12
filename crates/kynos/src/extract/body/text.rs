@@ -27,6 +27,8 @@ pub(super) const MEDIA_TYPE: &str = mime_names::TEXT_PLAIN;
 impl<C: Sync> FromRequest<C> for Text {
     type Rejection = BodyRejection;
 
+    const __ONLY_LIMIT_413: bool = true;
+
     async fn from_request(
         parts: &mut Parts,
         body: Body,

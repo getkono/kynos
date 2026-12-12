@@ -737,8 +737,9 @@ impl BodyRejection {
     ];
 
     /// [`DECLARED`](Self::DECLARED) but the 413, where an interceptor setting
-    /// the body limit answers it instead: the extractor reads under that
-    /// limit, and the interceptor hands on no body past it.
+    /// the body limit answers it instead for an extractor whose every 413 is
+    /// that limit's: it reads under the limit, and the interceptor hands on no
+    /// body past it.
     const DECLARED_UNDER_LIMIT: &[StatusCode] = &[
         StatusCode::BAD_REQUEST,
         StatusCode::UNSUPPORTED_MEDIA_TYPE,

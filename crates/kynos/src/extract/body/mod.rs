@@ -338,6 +338,7 @@ where
     R: FromRequest<C, Rejection = BodyRejection> + RequestContent,
 {
     type Rejection = BodyRejection;
+    const __ONLY_LIMIT_413: bool = L::__ONLY_LIMIT_413 && R::__ONLY_LIMIT_413;
 
     async fn from_request(
         parts: &mut Parts,

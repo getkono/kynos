@@ -116,11 +116,11 @@ pub trait Responses {
     }
 
     /// [`__served_responses`](Responses::__served_responses), for the
-    /// rejection of an argument whose operation an interceptor setting the
-    /// body limit covers, such as
+    /// rejection of a body argument whose every 413 is the body limit's,
+    /// where an interceptor setting that limit covers the operation, such as
     /// [`BodySize`](crate::middleware::limits::body_size::BodySize): that
-    /// interceptor answers the 413 past the limit, so a body extractor's own
-    /// is left out.
+    /// interceptor answers the 413 past the limit, so the extractor's own is
+    /// left out.
     ///
     /// Not part of the stable API, as that method: `__served_responses`
     /// unless the type overrides it.

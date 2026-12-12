@@ -345,10 +345,9 @@ impl OperationCx<'_> {
     /// Records that an interceptor covering the operation sets the limit its
     /// body extractor reads under, and answers the 413 past it itself.
     ///
-    /// Called before the handler's arguments are described, since each
-    /// argument's rejection then declares no 413 of its own: the extractor
-    /// is handed no body past a limit it reads under, so its 413 is never
-    /// sent.
+    /// Called before the handler's arguments are described, since a body
+    /// argument whose every 413 is the body limit's then declares no 413 of
+    /// its own: it is handed no body past the limit it reads under.
     pub(crate) fn replace_body_limit(&mut self) {
         self.body_limit_replaced = true;
     }

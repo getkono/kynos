@@ -60,6 +60,8 @@ where
 {
     type Rejection = T::Rejection;
 
+    const __ONLY_LIMIT_413: bool = T::__ONLY_LIMIT_413;
+
     async fn from_request(
         parts: &mut Parts,
         body: Body,

@@ -276,8 +276,9 @@ pub trait Interceptor<C: Sync + 'static>: Send + Sync + 'static {
     /// Not part of the API: whether this interceptor sets the limit a body
     /// extractor beneath it reads under, refusing past it with its own 413.
     ///
-    /// The extractor's 413 can then never be sent, so an operation this
-    /// covers declares this interceptor's 413 alone. Only
+    /// An extractor whose every 413 is that limit's can then never send its
+    /// own, so an operation this covers declares this interceptor's 413 in
+    /// its place. Only
     /// [`BodySize`](limits::body_size::BodySize) and the `compression`
     /// feature's `Decompression` set it: the limit is crate-private, so no
     /// other interceptor moves it.

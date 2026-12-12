@@ -355,6 +355,10 @@ async fn octets(mut field: multer::Field<'_>, limit: Option<u64>) -> Result<Byte
 impl<C: Sync, T: FromMultipart + Schema + Send> FromRequest<C> for MultipartForm<T> {
     type Rejection = BodyRejection;
 
+    // Each part is read under `T::admit`'s bound as well as the body's, and
+    // a covering limit moves only the body's, so the 413 stays declared.
+    const __ONLY_LIMIT_413: bool = false;
+
     // `head`, since `parts` names the form's parts below.
     async fn from_request(
         head: &mut Parts,
