@@ -865,6 +865,91 @@ pub trait Observer<C>: Send + Sync + 'static {
     }
 }
 
+/// Forwards every hook to the shared observer, so one observer can be
+/// installed on several routers.
+///
+/// ```
+/// use std::sync::Arc;
+///
+/// use kynos::{Router, middleware::{Exchange, Observer}};
+///
+/// struct Metrics;
+///
+/// impl<C> Observer<C> for Metrics {
+///     fn on_response(&self, exchange: &Exchange<'_>, _: &C) {
+///         let _ = exchange.response.status();
+///     }
+/// }
+///
+/// let metrics = Arc::new(Metrics);
+/// let public = Router::<()>::new().observe(Arc::clone(&metrics));
+/// let operator = Router::<()>::new().observe(metrics);
+/// # let _ = (public, operator);
+/// ```
+impl<C, O: Observer<C> + ?Sized> Observer<C> for Arc<O> {
+    fn on_request(&self, request: &Request, route: Option<Route<'_>>, context: &C) {
+        (**self).on_request(request, route, context);
+    }
+
+    fn on_response(&self, exchange: &Exchange<'_>, context: &C) {
+        (**self).on_response(exchange, context);
+    }
+
+    fn on_abandoned(&self, abandonment: &Abandonment<'_>, context: &C) {
+        (**self).on_abandoned(abandonment, context);
+    }
+
+    fn on_complete(&self, route: Option<Route<'_>>, completion: &Completion, context: &C) {
+        (**self).on_complete(route, completion, context);
+    }
+
+    fn on_disconnect(&self, route: Option<Route<'_>>, elapsed: std::time::Duration, context: &C) {
+        (**self).on_disconnect(route, elapsed, context);
+    }
+
+    fn on_panic(
+        &self,
+        payload: &(dyn std::any::Any + Send),
+        route: Option<Route<'_>>,
+        context: &C,
+    ) {
+        (**self).on_panic(payload, route, context);
+    }
+}
+
+/// Forwards every hook to the boxed observer, so a `Box<dyn Observer<C>>`
+/// chosen at runtime installs as one.
+impl<C, O: Observer<C> + ?Sized> Observer<C> for Box<O> {
+    fn on_request(&self, request: &Request, route: Option<Route<'_>>, context: &C) {
+        (**self).on_request(request, route, context);
+    }
+
+    fn on_response(&self, exchange: &Exchange<'_>, context: &C) {
+        (**self).on_response(exchange, context);
+    }
+
+    fn on_abandoned(&self, abandonment: &Abandonment<'_>, context: &C) {
+        (**self).on_abandoned(abandonment, context);
+    }
+
+    fn on_complete(&self, route: Option<Route<'_>>, completion: &Completion, context: &C) {
+        (**self).on_complete(route, completion, context);
+    }
+
+    fn on_disconnect(&self, route: Option<Route<'_>>, elapsed: std::time::Duration, context: &C) {
+        (**self).on_disconnect(route, elapsed, context);
+    }
+
+    fn on_panic(
+        &self,
+        payload: &(dyn std::any::Any + Send),
+        route: Option<Route<'_>>,
+        context: &C,
+    ) {
+        (**self).on_panic(payload, route, context);
+    }
+}
+
 /// A response head about to be written, as [`Observer::on_response`] reports
 /// it.
 #[derive(Clone, Copy, Debug)]

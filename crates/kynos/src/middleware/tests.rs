@@ -775,3 +775,141 @@ mod box_width {
         );
     }
 }
+
+/// The `Arc` and `Box` forwarding impls, held to every hook the trait
+/// declares.
+mod forwarding {
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use crate::{
+        http::{Method, Request, Response, body::Body},
+        middleware::{Abandonment, Completion, Exchange, Observer},
+        router::operation::Route,
+    };
+
+    /// The hooks [`drive`] calls, in its order.
+    const HOOKS: [&str; 6] = [
+        "on_request",
+        "on_response",
+        "on_abandoned",
+        "on_complete",
+        "on_disconnect",
+        "on_panic",
+    ];
+
+    /// Records each hook it hears, so a wrapper that let the default no-op
+    /// answer one in its place shows as a missing name. The log is shared, so
+    /// it stays readable once the recorder is erased into a wrapper.
+    struct Recorder(Arc<Mutex<Vec<&'static str>>>);
+
+    impl Recorder {
+        fn hear(&self, hook: &'static str) {
+            self.0.lock().expect("an unpoisoned log").push(hook);
+        }
+    }
+
+    impl Observer<()> for Recorder {
+        fn on_request(&self, _: &Request, _: Option<Route<'_>>, (): &()) {
+            self.hear("on_request");
+        }
+
+        fn on_response(&self, _: &Exchange<'_>, (): &()) {
+            self.hear("on_response");
+        }
+
+        fn on_abandoned(&self, _: &Abandonment<'_>, (): &()) {
+            self.hear("on_abandoned");
+        }
+
+        fn on_complete(&self, _: Option<Route<'_>>, _: &Completion, (): &()) {
+            self.hear("on_complete");
+        }
+
+        fn on_disconnect(&self, _: Option<Route<'_>>, _: Duration, (): &()) {
+            self.hear("on_disconnect");
+        }
+
+        fn on_panic(&self, _: &(dyn std::any::Any + Send), _: Option<Route<'_>>, (): &()) {
+            self.hear("on_panic");
+        }
+    }
+
+    /// Calls every hook on `observer` once, in [`HOOKS`]' order.
+    fn drive(observer: &impl Observer<()>) {
+        let request = Request::new(Body::empty());
+        let response = Response::new(Body::empty());
+        let route = Route::new("/", "op", kynos_openapi::Method::Get);
+
+        observer.on_request(&request, Some(route), &());
+        observer.on_response(
+            &Exchange::new(&Method::GET, &response, Some(route), Duration::ZERO),
+            &(),
+        );
+        observer.on_abandoned(
+            &Abandonment::new(&Method::GET, Some(route), Duration::ZERO),
+            &(),
+        );
+        observer.on_complete(Some(route), &Completion::new(Duration::ZERO, 0), &());
+        observer.on_disconnect(Some(route), Duration::ZERO, &());
+        observer.on_panic(&(), Some(route), &());
+    }
+
+    /// Each wrapper, sized and erased, reaches the inner observer through
+    /// every hook — the defaults would compile in a forgotten one's place.
+    #[test]
+    fn arc_and_box_forward_every_hook() {
+        type Erased = dyn Observer<()>;
+        /// Wraps a recorder one way and drives it.
+        type Wrapped = (&'static str, fn(Recorder));
+
+        let wrappers: [Wrapped; 4] = [
+            ("Arc<O>", |inner| drive(&Arc::new(inner))),
+            ("Arc<dyn Observer>", |inner| {
+                drive(&(Arc::new(inner) as Arc<Erased>));
+            }),
+            ("Box<O>", |inner| drive(&Box::new(inner))),
+            ("Box<dyn Observer>", |inner| {
+                drive(&(Box::new(inner) as Box<Erased>));
+            }),
+        ];
+
+        for (wrapper, run) in wrappers {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            run(Recorder(Arc::clone(&log)));
+
+            assert_eq!(
+                *log.lock().expect("an unpoisoned log"),
+                HOOKS,
+                "{wrapper} let a hook's default answer in place of the inner observer's"
+            );
+        }
+    }
+
+    /// [`HOOKS`], counted against the trait's own declaration, so a hook
+    /// added to `Observer` fails here until [`drive`] calls it — and with it
+    /// the case above, until both wrappers forward it.
+    #[test]
+    fn every_observer_hook_is_driven() {
+        const SOURCE: &str = include_str!("mod.rs");
+
+        let (_, trait_onwards) = SOURCE
+            .split_once("pub trait Observer<C>")
+            .expect("the trait's declaration");
+        let (body, _) = trait_onwards
+            .split_once("\n}\n")
+            .expect("the trait's closing brace");
+        let declared = body
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix("fn "))
+            .filter_map(|signature| signature.split_once('(').map(|(name, _)| name))
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            declared, HOOKS,
+            "`Observer` declares one set of hooks and the forwarding case drives another"
+        );
+    }
+}
