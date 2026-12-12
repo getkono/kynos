@@ -38,6 +38,16 @@ where
     }
 
     fn describe(&self, operation: &mut OperationCx<'_>) {
+        // Before the handler, whose body argument then leaves its 413 to the
+        // interceptor that set the limit it reads under.
+        if self
+            .interceptors
+            .iter()
+            .any(|interceptor| interceptor.sets_body_limit())
+        {
+            operation.replace_body_limit();
+        }
+
         // First, so the handler's responses win over an interceptor's.
         <H as Handler<C, A>>::describe(operation);
 

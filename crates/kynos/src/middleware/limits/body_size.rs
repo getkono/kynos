@@ -293,7 +293,8 @@ fn refused_body_responses<T: ProblemType, U: ProblemType>(
 /// replaces that one for every operation it covers, in either direction, so
 /// mounting it on a single endpoint is how one large upload is let through:
 /// `kynos::routes![upload.intercept(BodySize::new(..))]` for an attribute
-/// route.
+/// route. Its 413 replaces the extractor's in the description too: an
+/// operation it covers declares only the 413 this sends.
 ///
 /// # What it costs a streaming read
 ///
@@ -505,6 +506,8 @@ where
 
     const COVERS: Covers = Covers::BodyReading;
 
+    const __SETS_BODY_LIMIT: bool = true;
+
     async fn intercept(
         &self,
         mut request: http::Request,
@@ -549,6 +552,8 @@ where
     type Short = BodyRefused<T, U>;
 
     const COVERS: Covers = Covers::BodyReading;
+
+    const __SETS_BODY_LIMIT: bool = true;
 
     async fn intercept(
         &self,

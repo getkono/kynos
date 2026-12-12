@@ -604,12 +604,15 @@ it exactly as before. *It would buffer a length-less body, the streaming upload
 the limit exists to leave alone*: the codecs that buffer already did, and the
 one that streams, `Records`, is bounded in total and still streams.
 
-What the placement costs is precision under a named problem type. The 413
-`BodyRejection` declares is `about:blank`, and a `BodySize` naming its own type
-unions with it into a choice of the two, of which only the limit's is ever sent
-once that limit covers the operation. The document over-declares by one branch
-rather than omitting one; closing it would need an interceptor to retract what
-a rejection declared, which nothing in the description model does.
+What the placement costs is an ordering in the describe walk. The 413
+`BodyRejection` declares is `about:blank`, and once a `BodySize` or
+`Decompression` covers the operation it is never sent: the extractor is handed
+no body past the limit it then reads under. A union of the two would declare a
+branch the service cannot answer with, and nothing in the description model
+retracts what a rejection declared, so the router settles which interceptors
+cover an operation before its arguments are described, and the rejection of
+one beneath a limit declares no 413 of its own. A named problem type then
+stands alone.
 
 **The per-IP row has no method, and that is the requirement.** In the common
 deployment every connection arrives from the load balancer's address, so a cap

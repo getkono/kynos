@@ -210,7 +210,14 @@ fn a_body_limit_declares_its_statuses_on_every_operation_reading_a_body() {
                 "{scope}: {method} {path}"
             );
             // The router's stall 408 is declared where a body is read, too.
-            if !reads_a_body {
+            if reads_a_body {
+                // A limit with a deadline still replaces the extractor's 413.
+                assert_eq!(
+                    narrowed_type(&document, path, method, 413),
+                    "https://errors.example.com/payload-too-large",
+                    "{scope}: {method} {path}"
+                );
+            } else {
                 assert!(responses.get("408").is_none(), "{scope}: {method} {path}");
             }
         }

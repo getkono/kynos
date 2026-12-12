@@ -41,6 +41,10 @@ pub(crate) trait ErasedInterceptor<C>: Send + Sync + 'static {
     /// [`Interceptor::READS_BODY`].
     fn reads_body(&self) -> bool;
 
+    /// Whether this interceptor sets the limit a body extractor beneath it
+    /// reads under: its [`Interceptor::__SETS_BODY_LIMIT`].
+    fn sets_body_limit(&self) -> bool;
+
     /// Every guard whose admission this interceptor keys on: its
     /// [`Interceptor::__reads_admitted`].
     fn reads_admitted(&self) -> Vec<crate::__private::GuardType>;
@@ -183,6 +187,10 @@ where
 
     fn reads_body(&self) -> bool {
         I::READS_BODY
+    }
+
+    fn sets_body_limit(&self) -> bool {
+        I::__SETS_BODY_LIMIT
     }
 
     fn reads_admitted(&self) -> Vec<crate::__private::GuardType> {

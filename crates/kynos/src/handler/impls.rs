@@ -57,13 +57,20 @@ macro_rules! guard_ahead {
 }
 
 /// Merges one argument's description and the responses of the rejection it
-/// raises as `$extractor`.
+/// raises as `$extractor`, less the 413 a body extractor never sends where an
+/// interceptor setting the body limit covers the operation.
 macro_rules! describe_argument {
     ($ty:ident as $extractor:ident, $operation:expr) => {{
         <$ty as Describe>::describe($operation);
-        let rejected = <<$ty as $extractor<C>>::Rejection as Responses>::__served_responses(
-            $operation.registry(),
-        );
+        let rejected = if $operation.body_limit_replaced() {
+            <<$ty as $extractor<C>>::Rejection as Responses>::__served_responses_under_limit(
+                $operation.registry(),
+            )
+        } else {
+            <<$ty as $extractor<C>>::Rejection as Responses>::__served_responses(
+                $operation.registry(),
+            )
+        };
         $operation.add_responses(&rejected);
     }};
 }
