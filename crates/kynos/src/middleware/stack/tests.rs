@@ -191,7 +191,7 @@ fn declared(adds: &'static [&'static str], statuses: &'static [u16]) -> Declared
 /// refusing under `problem_type`.
 fn limiter(fields: &'static [&'static str], problem_type: Option<&'static str>) -> Declared {
     Declared {
-        shares: Some(SharedRefusal::new(fields, problem_type)),
+        shares: Some(SharedRefusal::new(fields, &[429], problem_type)),
         ..declared(fields, &[429])
     }
 }

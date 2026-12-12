@@ -77,27 +77,35 @@ impl Eq for GuardType {}
 
 /// The refusal a [`RateLimit`](crate::middleware::rate_limit::RateLimit)
 /// answers with, as its hidden `Interceptor` item names it: the fields its
-/// spelling writes, and the problem type its 429 carries.
+/// spelling writes, the statuses it refuses with, and the problem type its 429
+/// carries.
 ///
 /// Two limiters naming the same one answer the same 429 with the same fields,
 /// so no consumer could tell which of them replied, and the collision check
-/// lets both cover one operation. Only this crate makes one, so no other
-/// interceptor can claim to share a limiter's refusal.
+/// lets both cover one operation. Only this crate makes one, but the item is a
+/// `const` any interceptor can copy, so the check exempts a pair only where
+/// each side adds exactly these fields and refuses with exactly these
+/// statuses: a copy is let through only where it claims what a limiter
+/// claims, and is compared as any interceptor is otherwise.
 #[derive(Clone, Copy, Debug)]
 pub struct SharedRefusal {
     /// The response fields the spelling writes.
     fields: &'static [&'static str],
+    /// The statuses the refusal answers with.
+    statuses: &'static [u16],
     /// The problem type the 429 names, `None` for `about:blank`.
     problem_type: Option<&'static str>,
 }
 
 impl SharedRefusal {
-    /// A limiter writing `fields` and refusing under `problem_type`.
+    /// A limiter writing `fields`, refusing with `statuses`, under
+    /// `problem_type`.
     ///
     /// `about:blank` is no type, as RFC 9457 section 4.2.1 says, so it is the
     /// same refusal as naming none.
     pub(crate) const fn new(
         fields: &'static [&'static str],
+        statuses: &'static [u16],
         problem_type: Option<&'static str>,
     ) -> Self {
         let problem_type = match problem_type {
@@ -114,22 +122,26 @@ impl SharedRefusal {
 
         Self {
             fields,
+            statuses,
             problem_type,
         }
     }
 
+    /// What an interceptor adding `A` and short-circuiting with `S` refuses
+    /// with, under `problem_type`.
+    pub(crate) const fn of<A, S>(problem_type: Option<&'static str>) -> Self
+    where
+        A: crate::extract::params::header::HeaderParams,
+        S: crate::response::ShortCircuit,
+    {
+        Self::new(A::NAMES, S::STATUSES, problem_type)
+    }
+
     /// Whether `self` and `other` are the same refusal: the same fields, in
-    /// any case, and the same problem type.
+    /// any case, the same statuses, and the same problem type.
     pub(crate) const fn same(self, other: Self) -> bool {
-        if self.fields.len() != other.fields.len() {
+        if !self.claimed_by(other.fields, other.statuses) {
             return false;
-        }
-        let mut index = 0;
-        while index < self.fields.len() {
-            if !crate::http::header_name_eq(self.fields[index], other.fields[index]) {
-                return false;
-            }
-            index += 1;
         }
 
         match (self.problem_type, other.problem_type) {
@@ -137,6 +149,31 @@ impl SharedRefusal {
             (Some(left), Some(right)) => bytes_eq(left.as_bytes(), right.as_bytes()),
             _ => false,
         }
+    }
+
+    /// Whether an interceptor adding `adds` and short-circuiting with
+    /// `statuses` claims exactly this refusal's fields, in any case, and its
+    /// statuses, each in its order.
+    pub(crate) const fn claimed_by(self, adds: &[&str], statuses: &[u16]) -> bool {
+        if self.fields.len() != adds.len() || self.statuses.len() != statuses.len() {
+            return false;
+        }
+        let mut index = 0;
+        while index < adds.len() {
+            if !crate::http::header_name_eq(self.fields[index], adds[index]) {
+                return false;
+            }
+            index += 1;
+        }
+        let mut index = 0;
+        while index < statuses.len() {
+            if self.statuses[index] != statuses[index] {
+                return false;
+            }
+            index += 1;
+        }
+
+        true
     }
 }
 

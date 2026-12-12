@@ -748,9 +748,14 @@ wants both, and both may cover it.
 
 - **Only where nothing tells them apart.** Two `RateLimit`s of one spelling
   naming one problem type answer the same 429 with the same fields, so the
-  collision check exempts the pair, through a hidden `Interceptor` item only
-  `RateLimit` can fill. Two differing in either still collide: a consumer
-  meeting the 429 could not tell which limiter's type or fields it reads.
+  collision check exempts the pair, through a hidden `Interceptor` item
+  `RateLimit` fills. Any interceptor could copy that `const`, so the pair is
+  exempt only where each adds exactly the fields and answers with exactly the
+  statuses it names: a copy is let through only claiming what a limiter
+  claims, and is checked as any interceptor is otherwise. Two differing in
+  spelling or problem type still collide, since a consumer meeting the 429
+  could not tell which limiter's type or fields it reads; naming one of each
+  on both is the remedy.
 - **The response reports one limiter, whole.** A 429 carries the refusing
   limiter's fields, since that is the limit the client waits on. A success
   carries the allowance leaving the client least, by the fewest requests its

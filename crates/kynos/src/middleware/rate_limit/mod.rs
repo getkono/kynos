@@ -36,7 +36,7 @@ use crate::middleware::rate_limit::{
 use crate::{
     __private::SharedRefusal,
     error::problem::ProblemType,
-    extract::params::header::{EncodeHeaders, HeaderParams},
+    extract::params::header::EncodeHeaders,
     http,
     middleware::{Continued, Interceptor, Next},
     response::ShortCircuit,
@@ -358,10 +358,8 @@ where
 
     const READS_BODY: bool = false;
 
-    const __SHARES_REFUSAL: Option<SharedRefusal> = Some(SharedRefusal::new(
-        <D::Headers as HeaderParams>::NAMES,
-        T::TYPE_URI,
-    ));
+    const __SHARES_REFUSAL: Option<SharedRefusal> =
+        Some(SharedRefusal::of::<D::Headers, D::Denied>(T::TYPE_URI));
 
     fn __reads_admitted(&self) -> Vec<crate::__private::GuardType> {
         self.policy.reads_admitted().guards

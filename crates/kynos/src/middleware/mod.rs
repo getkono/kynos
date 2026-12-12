@@ -289,10 +289,12 @@ pub trait Interceptor<C: Sync + 'static>: Send + Sync + 'static {
     /// other naming the same one, which the collision check then lets cover
     /// an operation beside it.
     ///
-    /// Only a [`RateLimit`](rate_limit::RateLimit) names one, and only this
-    /// crate can make one: two limiters of one spelling and one problem type
-    /// answer the same 429 with the same fields, and the response sent
-    /// carries the refusing limiter's fields, or the tightest allowance.
+    /// Only a [`RateLimit`](rate_limit::RateLimit) names one: two limiters of
+    /// one spelling and one problem type answer the same 429 with the same
+    /// fields, and the response sent carries the refusing limiter's fields, or
+    /// the tightest allowance. Another interceptor copying a limiter's is
+    /// exempt only where its `Adds` and `Short` claim exactly what the limiter
+    /// does.
     #[doc(hidden)]
     const __SHARES_REFUSAL: Option<crate::__private::SharedRefusal> = None;
 

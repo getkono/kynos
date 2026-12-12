@@ -24,7 +24,10 @@
 //! Nor do two [`RateLimit`](crate::middleware::rate_limit::RateLimit)s of one
 //! spelling naming one problem type collide: they answer the same 429 with
 //! the same fields, so a consumer has nothing to tell apart, and the response
-//! sent reports the limiter that refused it, or the tightest allowance.
+//! sent reports the limiter that refused it, or the tightest allowance. The
+//! hidden item naming that refusal is a `const` any interceptor can copy, so
+//! the pair is exempt only where each adds exactly its fields and answers with
+//! exactly its statuses.
 //!
 //! Two interceptors are compared only where the methods they cover overlap. A
 //! [`When<M, N>`](When) covers the methods its [`MethodSet`] `M` names, and
@@ -374,7 +377,10 @@ impl Declared {
     /// before the status, as [`CompatibleWith`] asserts them; `None` where they
     /// compose, which they also do where both share one refusal.
     pub(crate) fn overlap(&self, other: &Self) -> Option<Overlap> {
-        if share_a_refusal(self.shares, other.shares) {
+        if share_a_refusal(
+            (self.shares, self.adds, self.statuses),
+            (other.shares, other.adds, other.statuses),
+        ) {
             return None;
         }
 
@@ -393,15 +399,29 @@ impl Declared {
     }
 }
 
-/// Whether two interceptors name the same shared refusal, which every
-/// response header and status they claim then is.
+/// What one interceptor claims, as [`share_a_refusal`] reads it: the refusal
+/// it names, the response headers it adds, and the statuses it answers with.
+type Claim = (
+    Option<SharedRefusal>,
+    &'static [&'static str],
+    &'static [u16],
+);
+
+/// Whether two interceptors name the same shared refusal, and each claims
+/// exactly that refusal's headers and statuses, which every one they claim
+/// then is.
+///
+/// The refusal is a `const` any interceptor can copy, so naming it is not
+/// enough: a copy adding another header or answering another status is
+/// compared as any interceptor is.
 #[must_use]
-pub(crate) const fn share_a_refusal(
-    left: Option<SharedRefusal>,
-    right: Option<SharedRefusal>,
-) -> bool {
+pub(crate) const fn share_a_refusal(left: Claim, right: Claim) -> bool {
     match (left, right) {
-        (Some(left), Some(right)) => left.same(right),
+        ((Some(left), left_adds, left_statuses), (Some(right), right_adds, right_statuses)) => {
+            left.same(right)
+                && left.claimed_by(left_adds, left_statuses)
+                && right.claimed_by(right_adds, right_statuses)
+        }
         _ => false,
     }
 }
@@ -447,7 +467,18 @@ where
         // Disjoint methods cover no operation in common, and two sharing a
         // refusal claim everything they claim together.
         if N::__METHODS.overlaps(H::__METHODS)
-            && !share_a_refusal(N::__SHARES_REFUSAL, H::__SHARES_REFUSAL)
+            && !share_a_refusal(
+                (
+                    N::__SHARES_REFUSAL,
+                    <N::Adds as HeaderParams>::NAMES,
+                    <N::Short as ShortCircuit>::STATUSES,
+                ),
+                (
+                    H::__SHARES_REFUSAL,
+                    <H::Adds as HeaderParams>::NAMES,
+                    <H::Short as ShortCircuit>::STATUSES,
+                ),
+            )
         {
             assert!(
                 header_names_disjoint(
