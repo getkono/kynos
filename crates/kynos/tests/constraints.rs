@@ -324,6 +324,36 @@ async fn each_item_and_value_is_held_to_the_bounds_listed_for_it() {
     .await;
 }
 
+/// A map key that gives no member name, so the default `MapKey::as_member`.
+#[derive(Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+struct Opaque(String);
+
+impl SchemaTrait for Opaque {
+    fn schema(registry: &mut kynos::schema::registry::Registry) -> kynos::openapi::Schema {
+        String::schema(registry)
+    }
+}
+
+impl kynos::schema::MapKey for Opaque {}
+
+#[derive(Debug, Schema, Deserialize)]
+struct Unnamed {
+    #[schema(values(max_length = 3))]
+    by_opaque: BTreeMap<Opaque, String>,
+}
+
+#[tokio::test]
+async fn a_value_whose_key_names_no_member_is_reported_at_the_map() {
+    admits::<Unnamed>(json!({ "by_opaque": { "a": "abc" } })).await;
+    // With no member name, a pointer cannot reach the value, so the map
+    // holding it is where it broke.
+    refuses::<Unnamed>(
+        json!({ "by_opaque": { "a": "abcd", "b": "abc" } }),
+        &["/by_opaque"],
+    )
+    .await;
+}
+
 /// A list bound item by item is described with the bounds under `items`,
 /// beside what the item type emits; a map with them under
 /// `additionalProperties`.
