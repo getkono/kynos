@@ -37,7 +37,20 @@
 //! carries operations the other does not.
 //!
 //! Where the contract must not move, run a second `Router` and `Server` on an
-//! internal port, and let the two documents differ because the two services do.
+//! internal port, and mount the reference there with [`Docs::serving`] the
+//! public service's document: the public contract carries neither route, and
+//! the internal one serves the public API's page and description.
+//!
+//! ```no_run
+//! use kynos::{Router, router::docs::Docs};
+//!
+//! let public = Router::<()>::new().build(()).expect("a describable router");
+//! let operator = Router::<()>::new()
+//!     .docs(Docs::scalar().serving(public.openapi().clone()))
+//!     .build(())
+//!     .expect("a describable router");
+//! # let _ = (public, operator);
+//! ```
 //!
 //! # A built service's own edits reach the served bytes
 //!
@@ -45,6 +58,10 @@
 //! service's document, and each edit renders the reference again, so the bytes
 //! served always equal what `Service::openapi` reports. A clone of the service
 //! serves the same reference, so either edit is refused while one lives.
+//!
+//! A reference [`serving`](Docs::serving) another document is the exception:
+//! it serves a snapshot, rendered once at build, which no edit of either
+//! service reaches.
 
 mod endpoint;
 mod page;
@@ -88,6 +105,8 @@ pub struct Docs<M = WithPage> {
     operation_id_prefix: Cow<'static, str>,
     description_operation: DocsOperation,
     tags: Vec<DeclaredTag>,
+    /// Set by [`Docs::serving`]; `None` serves the host router's own.
+    served: Option<render::Served>,
     violations: Vec<Violation<RouterError>>,
     mode: PhantomData<fn() -> M>,
 }
@@ -331,6 +350,7 @@ impl<M> Docs<M> {
             operation_id_prefix: Cow::Borrowed("docs"),
             description_operation: DocsOperation::default(),
             tags: Vec::new(),
+            served: None,
             violations,
             mode: PhantomData,
         }
@@ -471,7 +491,7 @@ impl<M> Docs<M> {
                 Arc::clone(&tags),
                 Arc::clone(&state),
             )),
-            Role::Description(Arc::clone(&state)),
+            Role::Description(Arc::clone(&state), self.served),
         )];
 
         if let Some((at, described)) = at {

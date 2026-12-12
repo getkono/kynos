@@ -9019,6 +9019,8 @@ pub fn kynos::router::docs::Docs<M>::describe_description(self, kynos::router::d
 pub fn kynos::router::docs::Docs<M>::description_at(self, &str) -> Self
 pub fn kynos::router::docs::Docs<M>::operation_id_prefix(self, impl core::convert::Into<alloc::borrow::Cow<'static, str>>) -> Self
 pub fn kynos::router::docs::Docs<M>::tag<T: kynos::router::operation::Tag>(self) -> Self
+impl<M> kynos::router::docs::Docs<M>
+pub fn kynos::router::docs::Docs<M>::serving(self, kynos_openapi::model::document::Document) -> Self
 impl<M: core::clone::Clone> core::clone::Clone for kynos::router::docs::Docs<M>
 pub fn kynos::router::docs::Docs<M>::clone(&self) -> kynos::router::docs::Docs<M>
 impl<M: core::fmt::Debug> core::fmt::Debug for kynos::router::docs::Docs<M>

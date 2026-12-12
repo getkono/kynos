@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use bytes::Bytes;
 
-use crate::router::docs::{PageTemplate, WITH_PAGE};
+use crate::router::docs::{PageTemplate, WITH_PAGE, render::Served};
 
 /// Which half of one reference a mounted entry is.
 #[derive(Clone, Debug)]
@@ -13,7 +13,8 @@ pub(crate) enum Role {
     /// Carries no state: the description's half names the reference, and the
     /// page reads the URL that half recorded.
     Page,
-    Description(Arc<State>),
+    /// The reference, and the document it serves in place of its host's.
+    Description(Arc<State>, Option<Served>),
 }
 
 /// What the halves share, filled once the document exists.

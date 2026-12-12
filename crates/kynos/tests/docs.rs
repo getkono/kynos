@@ -442,6 +442,66 @@ fn a_tower_conversion_of_a_clone_with_no_reference_edits_only_its_own_document()
     assert!(clone.openapi().is_authoritative());
 }
 
+/// The public API and an operator listener serving its reference: the public
+/// contract and the snapshot the operator serves of it.
+fn public_and_operator() -> (
+    kynos::router::service::Service<App>,
+    kynos::router::service::Service<App>,
+) {
+    let public = support::router()
+        .info(Info::new("Public API", "1.0.0"))
+        .build(App::new())
+        .expect("a describable router");
+    let operator = Router::<App>::new()
+        .info(Info::new("Operator", "1.0.0"))
+        .docs(Docs::scalar().serving(public.openapi().clone()))
+        .build(App::new())
+        .expect("a describable router");
+    (public, operator)
+}
+
+/// A reference serving another document serves that document's bytes and
+/// title, while its own two routes are described where they are mounted and
+/// the served document gains neither.
+#[tokio::test]
+async fn a_reference_serving_another_document_serves_it_and_describes_itself_at_home() {
+    let (public, operator) = public_and_operator();
+    let expected = public.openapi().to_json().expect("a serializable document");
+
+    let description = get(&operator, "/openapi.json").call().await;
+    let page = get(&operator, "/docs").call().await;
+
+    assert_eq!(description.status, StatusCode::OK);
+    assert_eq!(description.text(), expected);
+    let page = page.text();
+    assert!(
+        page.contains("Public API"),
+        "the page is not titled by the served document"
+    );
+    assert!(!page.contains("Operator"), "the page is titled by its host");
+    let hosted = &operator.openapi().paths.items;
+    assert!(hosted.contains_key("/docs") && hosted.contains_key("/openapi.json"));
+    let served = &public.openapi().paths.items;
+    assert!(!served.contains_key("/docs") && !served.contains_key("/openapi.json"));
+}
+
+/// A snapshot is rendered once: a host edit does not reach it, so the edit is
+/// not refused while a clone serves the same reference.
+#[cfg(feature = "unchecked")]
+#[tokio::test]
+async fn a_reference_serving_a_snapshot_neither_follows_nor_refuses_a_host_edit() {
+    let (public, operator) = public_and_operator();
+    let expected = public.openapi().to_json().expect("a serializable document");
+    let clone = operator.clone();
+
+    let unchecked = operator
+        .into_tower_unchecked()
+        .expect("a snapshot is never rendered again, so nothing is shared");
+
+    assert!(!unchecked.openapi().is_authoritative());
+    assert_eq!(get(&clone, "/openapi.json").call().await.text(), expected);
+}
+
 #[tokio::test]
 async fn the_configured_paths_move_the_routes_and_the_pointer_together() {
     let service = served(
