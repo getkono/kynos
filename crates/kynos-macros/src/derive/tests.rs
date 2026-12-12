@@ -1202,6 +1202,7 @@ mod schema {
                 include_str!("schema/refusals.rs"),
                 include_str!("schema/refusals/absence.rs"),
                 include_str!("schema/refusals/grammar.rs"),
+                include_str!("schema/refusals/grammar/content.rs"),
                 include_str!("schema/refusals/naming.rs"),
                 include_str!("schema/refusals/object_keys.rs"),
                 include_str!("schema/refusals/recursion.rs"),
@@ -1230,7 +1231,7 @@ mod schema {
     ///
     /// Beside the ledger rather than in it: its rows prove each site fires,
     /// and these prove where the set's edge is. `content_media_type`'s grammar
-    /// is swept in `schema/refusals/grammar.rs`.
+    /// is swept in `schema/refusals/grammar/content/tests.rs`.
     #[test]
     fn a_content_encoding_is_held_to_its_set() {
         let declare = |key: &str, value: &str| -> DeriveInput {
