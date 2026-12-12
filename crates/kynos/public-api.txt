@@ -5988,6 +5988,8 @@ impl core::panic::unwind_safe::UnwindSafe for kynos::middleware::Placement
 pub kynos::middleware::Abandonment::elapsed: core::time::Duration
 pub kynos::middleware::Abandonment::method: &'a http::method::Method
 pub kynos::middleware::Abandonment::route: core::option::Option<kynos::router::operation::Route<'a>>
+impl<'a> kynos::middleware::Abandonment<'a>
+pub fn kynos::middleware::Abandonment<'a>::new(&'a http::method::Method, core::option::Option<kynos::router::operation::Route<'a>>, core::time::Duration) -> Self
 impl<'a> core::clone::Clone for kynos::middleware::Abandonment<'a>
 pub fn kynos::middleware::Abandonment<'a>::clone(&self) -> kynos::middleware::Abandonment<'a>
 impl<'a> core::cmp::Eq for kynos::middleware::Abandonment<'a>
@@ -6007,6 +6009,8 @@ impl<'a> core::panic::unwind_safe::UnwindSafe for kynos::middleware::Abandonment
 #[non_exhaustive] pub struct kynos::middleware::Completion
 pub kynos::middleware::Completion::body_bytes: u64
 pub kynos::middleware::Completion::elapsed: core::time::Duration
+impl kynos::middleware::Completion
+pub fn kynos::middleware::Completion::new(core::time::Duration, u64) -> Self
 impl core::clone::Clone for kynos::middleware::Completion
 pub fn kynos::middleware::Completion::clone(&self) -> kynos::middleware::Completion
 impl core::cmp::Eq for kynos::middleware::Completion
@@ -6045,6 +6049,8 @@ pub kynos::middleware::Exchange::elapsed: core::time::Duration
 pub kynos::middleware::Exchange::method: &'a http::method::Method
 pub kynos::middleware::Exchange::response: &'a kynos::http::Response
 pub kynos::middleware::Exchange::route: core::option::Option<kynos::router::operation::Route<'a>>
+impl<'a> kynos::middleware::Exchange<'a>
+pub fn kynos::middleware::Exchange<'a>::new(&'a http::method::Method, &'a kynos::http::Response, core::option::Option<kynos::router::operation::Route<'a>>, core::time::Duration) -> Self
 impl<'a> core::clone::Clone for kynos::middleware::Exchange<'a>
 pub fn kynos::middleware::Exchange<'a>::clone(&self) -> kynos::middleware::Exchange<'a>
 impl<'a> core::fmt::Debug for kynos::middleware::Exchange<'a>
@@ -6253,6 +6259,20 @@ pub fn kynos::middleware::Observer::on_disconnect(&self, core::option::Option<ky
 pub fn kynos::middleware::Observer::on_panic(&self, &(dyn core::any::Any + core::marker::Send), core::option::Option<kynos::router::operation::Route<'_>>, &C)
 pub fn kynos::middleware::Observer::on_request(&self, &kynos::http::Request, core::option::Option<kynos::router::operation::Route<'_>>, &C)
 pub fn kynos::middleware::Observer::on_response(&self, &kynos::middleware::Exchange<'_>, &C)
+impl<C, O: kynos::middleware::Observer<C> + ?core::marker::Sized> kynos::middleware::Observer<C> for alloc::boxed::Box<O>
+pub fn alloc::boxed::Box<O>::on_abandoned(&self, &kynos::middleware::Abandonment<'_>, &C)
+pub fn alloc::boxed::Box<O>::on_complete(&self, core::option::Option<kynos::router::operation::Route<'_>>, &kynos::middleware::Completion, &C)
+pub fn alloc::boxed::Box<O>::on_disconnect(&self, core::option::Option<kynos::router::operation::Route<'_>>, core::time::Duration, &C)
+pub fn alloc::boxed::Box<O>::on_panic(&self, &(dyn core::any::Any + core::marker::Send), core::option::Option<kynos::router::operation::Route<'_>>, &C)
+pub fn alloc::boxed::Box<O>::on_request(&self, &kynos::http::Request, core::option::Option<kynos::router::operation::Route<'_>>, &C)
+pub fn alloc::boxed::Box<O>::on_response(&self, &kynos::middleware::Exchange<'_>, &C)
+impl<C, O: kynos::middleware::Observer<C> + ?core::marker::Sized> kynos::middleware::Observer<C> for alloc::sync::Arc<O>
+pub fn alloc::sync::Arc<O>::on_abandoned(&self, &kynos::middleware::Abandonment<'_>, &C)
+pub fn alloc::sync::Arc<O>::on_complete(&self, core::option::Option<kynos::router::operation::Route<'_>>, &kynos::middleware::Completion, &C)
+pub fn alloc::sync::Arc<O>::on_disconnect(&self, core::option::Option<kynos::router::operation::Route<'_>>, core::time::Duration, &C)
+pub fn alloc::sync::Arc<O>::on_panic(&self, &(dyn core::any::Any + core::marker::Send), core::option::Option<kynos::router::operation::Route<'_>>, &C)
+pub fn alloc::sync::Arc<O>::on_request(&self, &kynos::http::Request, core::option::Option<kynos::router::operation::Route<'_>>, &C)
+pub fn alloc::sync::Arc<O>::on_response(&self, &kynos::middleware::Exchange<'_>, &C)
 impl<C> kynos::middleware::Observer<C> for kynos::middleware::trace::Trace
 pub fn kynos::middleware::trace::Trace::on_abandoned(&self, &kynos::middleware::Abandonment<'_>, &C)
 pub fn kynos::middleware::trace::Trace::on_complete(&self, core::option::Option<kynos::router::operation::Route<'_>>, &kynos::middleware::Completion, &C)
@@ -9501,6 +9521,7 @@ impl<'a> !core::panic::unwind_safe::UnwindSafe for kynos::router::operation::Ope
 pub struct kynos::router::operation::Route<'a>
 impl<'a> kynos::router::operation::Route<'a>
 pub fn kynos::router::operation::Route<'a>::method(&self) -> kynos_openapi::model::paths::method::Method
+pub fn kynos::router::operation::Route<'a>::new(&'a str, &'a str, kynos_openapi::model::paths::method::Method) -> Self
 pub fn kynos::router::operation::Route<'a>::operation_id(&self) -> &'a str
 pub fn kynos::router::operation::Route<'a>::path(&self) -> &'a str
 impl<'a> core::clone::Clone for kynos::router::operation::Route<'a>

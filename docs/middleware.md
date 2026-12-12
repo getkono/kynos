@@ -1967,6 +1967,30 @@ This keeps the invariant intact while leaving the ecosystem's migration path
 open, which matters more than purity: an application that cannot adopt Kynos
 incrementally will not adopt it.
 
+## Sharing and testing an observer
+
+`Router::observe` takes its observer by value, and `Arc<O>` and `Box<O>` are
+observers wherever `O` is, `dyn Observer<C>` included. One `Arc` installed on a
+public and an operator router reports both to one registry. The forwarding is
+the framework's rather than left to a newtype because every hook but
+`on_response` has a default body: a forwarder written before a hook was added
+still compiles, and answers the new hook with the no-op instead of the inner
+observer. `middleware/tests.rs` counts the hooks it forwards against the trait.
+The cost is coherence: an application's own `impl Observer<C> for Arc<T>` or
+`for Box<T>` overlaps these wherever `T` is an observer, so it no longer
+compiles. That is a break on a `frozen` row, declared by its `!` commit. An
+impl that only forwarded is deleted; one that did more moves onto a newtype
+of its own.
+
+`Exchange`, `Abandonment` and `Completion` are `#[non_exhaustive]`, so a test
+builds one with `new`, and `Route::new` names the operation it reports. That
+unit-tests an observer's hooks without serving a request. They are public
+rather than behind `test-util`: the router calls the same constructors on every
+request, so a gate would mean declaring each twice, one per visibility, and an
+event carries no authority a forged one could abuse — unlike `Continued`, whose
+constructor stays crate-private. A field added to an event later starts from a
+default with a setter of its own, so `new`'s signature holds.
+
 ## Composition
 
 Interceptors are erased *for execution*, at every level. A router, a group and

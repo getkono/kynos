@@ -29,7 +29,12 @@ pub struct Route<'a> {
 
 impl<'a> Route<'a> {
     /// Names an operation.
-    pub(crate) fn new(path: &'a str, operation_id: &'a str, method: Method) -> Self {
+    ///
+    /// The router builds one for each request it routes; this is for a test
+    /// handing an interceptor or observer a route of its own choosing. Nothing
+    /// checks that a router mounts it.
+    #[must_use]
+    pub fn new(path: &'a str, operation_id: &'a str, method: Method) -> Self {
         Self {
             path,
             operation_id,

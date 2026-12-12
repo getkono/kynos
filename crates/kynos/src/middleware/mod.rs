@@ -865,6 +865,95 @@ pub trait Observer<C>: Send + Sync + 'static {
     }
 }
 
+/// Forwards every hook to the shared observer, so one observer can be
+/// installed on several routers.
+///
+/// This impl and the one for `Box<O>` cover every `Arc` and `Box` of an
+/// observer, so an application cannot implement `Observer` for one of its
+/// own: it installs the wrapper, and implements the trait on what it wraps.
+///
+/// ```
+/// use std::sync::Arc;
+///
+/// use kynos::{Router, middleware::{Exchange, Observer}};
+///
+/// struct Metrics;
+///
+/// impl<C> Observer<C> for Metrics {
+///     fn on_response(&self, exchange: &Exchange<'_>, _: &C) {
+///         let _ = exchange.response.status();
+///     }
+/// }
+///
+/// let metrics = Arc::new(Metrics);
+/// let public = Router::<()>::new().observe(Arc::clone(&metrics));
+/// let operator = Router::<()>::new().observe(metrics);
+/// # let _ = (public, operator);
+/// ```
+impl<C, O: Observer<C> + ?Sized> Observer<C> for Arc<O> {
+    fn on_request(&self, request: &Request, route: Option<Route<'_>>, context: &C) {
+        (**self).on_request(request, route, context);
+    }
+
+    fn on_response(&self, exchange: &Exchange<'_>, context: &C) {
+        (**self).on_response(exchange, context);
+    }
+
+    fn on_abandoned(&self, abandonment: &Abandonment<'_>, context: &C) {
+        (**self).on_abandoned(abandonment, context);
+    }
+
+    fn on_complete(&self, route: Option<Route<'_>>, completion: &Completion, context: &C) {
+        (**self).on_complete(route, completion, context);
+    }
+
+    fn on_disconnect(&self, route: Option<Route<'_>>, elapsed: std::time::Duration, context: &C) {
+        (**self).on_disconnect(route, elapsed, context);
+    }
+
+    fn on_panic(
+        &self,
+        payload: &(dyn std::any::Any + Send),
+        route: Option<Route<'_>>,
+        context: &C,
+    ) {
+        (**self).on_panic(payload, route, context);
+    }
+}
+
+/// Forwards every hook to the boxed observer, so a `Box<dyn Observer<C>>`
+/// chosen at runtime installs as one.
+impl<C, O: Observer<C> + ?Sized> Observer<C> for Box<O> {
+    fn on_request(&self, request: &Request, route: Option<Route<'_>>, context: &C) {
+        (**self).on_request(request, route, context);
+    }
+
+    fn on_response(&self, exchange: &Exchange<'_>, context: &C) {
+        (**self).on_response(exchange, context);
+    }
+
+    fn on_abandoned(&self, abandonment: &Abandonment<'_>, context: &C) {
+        (**self).on_abandoned(abandonment, context);
+    }
+
+    fn on_complete(&self, route: Option<Route<'_>>, completion: &Completion, context: &C) {
+        (**self).on_complete(route, completion, context);
+    }
+
+    fn on_disconnect(&self, route: Option<Route<'_>>, elapsed: std::time::Duration, context: &C) {
+        (**self).on_disconnect(route, elapsed, context);
+    }
+
+    fn on_panic(
+        &self,
+        payload: &(dyn std::any::Any + Send),
+        route: Option<Route<'_>>,
+        context: &C,
+    ) {
+        (**self).on_panic(payload, route, context);
+    }
+}
+
 /// A response head about to be written, as [`Observer::on_response`] reports
 /// it.
 #[derive(Clone, Copy, Debug)]
@@ -884,7 +973,50 @@ pub struct Exchange<'a> {
 }
 
 impl<'a> Exchange<'a> {
-    pub(crate) fn new(
+    /// Reports a response head.
+    ///
+    /// The router reports each one it writes; this is for a test that hands
+    /// an observer an exchange directly, without serving a request. A field
+    /// added later starts from a default and gets a setter of its own, so this
+    /// signature stays as it is.
+    ///
+    /// ```
+    /// use std::{sync::Mutex, time::Duration};
+    ///
+    /// use kynos::{
+    ///     http::{Method, Response, StatusCode, body::Body},
+    ///     middleware::{Exchange, Observer},
+    ///     openapi::Method as Operation,
+    ///     router::operation::Route,
+    /// };
+    ///
+    /// /// Counts responses by operation and status.
+    /// #[derive(Default)]
+    /// struct Metrics(Mutex<Vec<(String, StatusCode)>>);
+    ///
+    /// impl<C> Observer<C> for Metrics {
+    ///     fn on_response(&self, exchange: &Exchange<'_>, _: &C) {
+    ///         let operation = exchange.route.map_or("unmatched", |route| route.operation_id());
+    ///         let mut seen = self.0.lock().unwrap();
+    ///         seen.push((operation.to_owned(), exchange.response.status()));
+    ///     }
+    /// }
+    ///
+    /// let metrics = Metrics::default();
+    /// let mut response = Response::new(Body::empty());
+    /// *response.status_mut() = StatusCode::NOT_FOUND;
+    /// let route = Route::new("/pets/{id}", "getPet", Operation::Get);
+    ///
+    /// let exchange = Exchange::new(&Method::GET, &response, Some(route), Duration::ZERO);
+    /// Observer::<()>::on_response(&metrics, &exchange, &());
+    ///
+    /// assert_eq!(
+    ///     *metrics.0.lock().unwrap(),
+    ///     [("getPet".to_owned(), StatusCode::NOT_FOUND)]
+    /// );
+    /// ```
+    #[must_use]
+    pub fn new(
         method: &'a crate::http::Method,
         response: &'a Response,
         route: Option<Route<'a>>,
@@ -913,7 +1045,12 @@ pub struct Abandonment<'a> {
 }
 
 impl<'a> Abandonment<'a> {
-    pub(crate) fn new(
+    /// Reports a request dropped before its response head.
+    ///
+    /// For a test handing an observer an abandonment directly, as
+    /// [`Exchange::new`] is for a response; it stays as stable as that one.
+    #[must_use]
+    pub fn new(
         method: &'a crate::http::Method,
         route: Option<Route<'a>>,
         elapsed: std::time::Duration,
@@ -938,7 +1075,12 @@ pub struct Completion {
 }
 
 impl Completion {
-    pub(crate) fn new(elapsed: std::time::Duration, body_bytes: u64) -> Self {
+    /// Reports a response body read to its end.
+    ///
+    /// For a test handing an observer a completion directly, as
+    /// [`Exchange::new`] is for a response; it stays as stable as that one.
+    #[must_use]
+    pub fn new(elapsed: std::time::Duration, body_bytes: u64) -> Self {
         Self {
             elapsed,
             body_bytes,
