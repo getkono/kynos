@@ -717,8 +717,10 @@ mod multipart {
     use kynos::{
         Router, Schema,
         error::rejection::BodyRejection,
-        extract::body::multipart::{
-            Admission, FilePart, FromMultipart, MultipartForm, TEXT_PART_LIMIT,
+        extract::body::{
+            OneOf,
+            json::Json,
+            multipart::{Admission, FilePart, FromMultipart, MultipartForm, TEXT_PART_LIMIT},
         },
         middleware::limits::body_size::BodySize,
         response::status::NoContent,
@@ -897,21 +899,73 @@ mod multipart {
         assert_eq!(reply.json()["type"], "about:blank");
 
         let declared = serde_json::to_value(service.openapi()).expect("a serializable document");
-        let choice = &declared["paths"]["/captions"]["post"]["responses"]["413"]["content"]["application/problem+json"]
-            ["schema"]["oneOf"];
-        let types: Vec<_> = choice
-            .as_array()
-            .unwrap_or_else(|| panic!("the declared 413 is not a choice: {choice}"))
-            .iter()
-            .map(|branch| branch["allOf"][1]["properties"]["type"]["const"].as_str())
-            .collect();
-        assert_eq!(
-            types,
-            [
-                Some("about:blank"),
-                Some("https://errors.example.com/payload-too-large")
-            ]
-        );
+        assert_eq!(declared_413_types(&declared, "/captions"), BOTH);
+    }
+
+    /// The extractor's 413 and a named limit's, as a choice declares them.
+    const BOTH: [&str; 2] = [
+        "about:blank",
+        "https://errors.example.com/payload-too-large",
+    ];
+
+    #[kynos::post("/either")]
+    async fn either(body: OneOf<Json<String>, MultipartForm<Captioned>>) -> NoContent {
+        drop(body);
+        NoContent
+    }
+
+    #[kynos::post("/maybe")]
+    async fn maybe(captioned: Option<MultipartForm<Captioned>>) -> NoContent {
+        drop(captioned);
+        NoContent
+    }
+
+    #[kynos::post("/plain")]
+    async fn plain(body: Option<Json<String>>) -> NoContent {
+        drop(body);
+        NoContent
+    }
+
+    /// `OneOf` keeps the extractor's 413 where either side bounds part of the
+    /// body itself, and `Option` where what it wraps does; an `Option` over a
+    /// codec bounded by the limit alone declares the limit's 413 alone.
+    #[test]
+    fn a_wrapped_multipart_form_keeps_its_413_declared_under_a_named_limit() {
+        let declared = serde_json::to_value(
+            Router::<()>::new()
+                .mount(kynos::routes![either, maybe, plain])
+                .intercept(BodySize::new(DEFAULT_LIMIT).problem_type::<super::TooLarge>())
+                .openapi()
+                .expect("a describable router"),
+        )
+        .expect("a serializable document");
+
+        assert_eq!(declared_413_types(&declared, "/either"), BOTH);
+        assert_eq!(declared_413_types(&declared, "/maybe"), BOTH);
+        assert_eq!(declared_413_types(&declared, "/plain"), BOTH[1..]);
+    }
+
+    /// The `type` of each 413 the `POST` at `path` declares, in order,
+    /// through the shared response a 413 declared alike on several
+    /// operations is hoisted into.
+    fn declared_413_types<'a>(document: &'a serde_json::Value, path: &str) -> Vec<&'a str> {
+        let mut response = &document["paths"][path]["post"]["responses"]["413"];
+        if let Some(name) = response["$ref"]
+            .as_str()
+            .and_then(|reference| reference.strip_prefix("#/components/responses/"))
+        {
+            response = &document["components"]["responses"][name];
+        }
+        let schema = &response["content"]["application/problem+json"]["schema"];
+        let type_of = |branch: &'a serde_json::Value| {
+            branch["allOf"][1]["properties"]["type"]["const"]
+                .as_str()
+                .unwrap_or_else(|| panic!("a 413 that does not narrow `type`: {schema}"))
+        };
+        match schema["oneOf"].as_array() {
+            Some(choice) => choice.iter().map(type_of).collect(),
+            None => vec![type_of(schema)],
+        }
     }
 
     /// A part no field of a closed form declares is refused from its head:
