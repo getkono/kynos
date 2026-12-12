@@ -1,0 +1,21 @@
+error[E0277]: `Vec<std::string::String>` is not a map, so a property bound cannot apply to it
+ --> tests/ui/macros/schema_property_bound_on_an_array.rs:8:14
+  |
+8 |     headers: Vec<String>,
+  |              ^^^^^^^^^^^ not a map
+  |
+  = help: the trait `Properties` is not implemented for `Vec<std::string::String>`
+  = note: `min_properties` and `max_properties` apply to a `BTreeMap` or `HashMap`, and to an `Option`, `Nullable`, `Box` or `Arc` of one
+  = note: or, on a `Schema` field whose serde form is a map, describe it as one with `#[schema(as = BTreeMap<K, V>)]`, converting through `From<&Vec<std::string::String>>` or `via = path`
+  = help: the following other types implement trait `Properties`:
+            Arc<T>
+            BTreeMap<K, V>
+            Box<T>
+            HashMap<K, V, S>
+            Nullable<T>
+            Option<T>
+note: required by a bound in `kynos::__private::constraints::max_properties`
+ --> src/__private/constraints.rs
+  |
+  | pub fn max_properties<T: Properties + ?Sized>(
+  |                          ^^^^^^^^^^ required by this bound in `max_properties`

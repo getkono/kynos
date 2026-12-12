@@ -346,9 +346,9 @@ pub fn assets(item: TokenStream) -> TokenStream {
 /// [`Constraints`](https://docs.rs/kynos/latest/kynos/schema/constraints/struct.Constraints.html):
 /// `minimum`, `maximum`, `exclusive_minimum`, `exclusive_maximum`,
 /// `multiple_of`, `min_length`, `max_length`, `pattern`, `min_items`,
-/// `max_items`, the `unique_items` flag, `content_encoding` and
-/// `content_media_type`. Bar the last two, they become JSON Schema assertions
-/// *and* the parser's checks: the derive generates
+/// `max_items`, the `unique_items` flag, `min_properties`, `max_properties`,
+/// `content_encoding` and `content_media_type`. Bar the last two, they become
+/// JSON Schema assertions *and* the parser's checks: the derive generates
 /// `Schema::check_constraints`, which every input decoding a `Schema` type
 /// runs on the value it decoded, refusing a broken bound by naming the member
 /// by JSON Pointer — `docs/schema.md` lists the inputs and their statuses. A
@@ -358,6 +358,15 @@ pub fn assets(item: TokenStream) -> TokenStream {
 /// A bound on a type of another kind — `max_length` on a number — is a compile
 /// error, and a derived newtype takes its member's kinds, so
 /// `#[schema(max_length = 8)] label: Label` bounds the string `Label` wraps.
+///
+/// `items(...)` and `values(...)` list the same constraints for each item of
+/// an array or each value of a map, so
+/// `#[schema(max_items = 32, items(max_length = 128))] labels: Vec<String>`
+/// bounds the list and every label in it without a newtype. They are emitted
+/// under `items` and `additionalProperties`, and checked on each item at its
+/// index and on each value under its key; they nest, and a flattened field
+/// takes neither `values(...)` nor a property count, since the object it is
+/// written into is its parent's.
 ///
 /// A numeric bound or a count takes a literal or a `const` expression of a
 /// primitive number, such as `max_items = MAX_BATCH` or `maximum = i32::MAX`,

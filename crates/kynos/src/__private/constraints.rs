@@ -9,7 +9,9 @@ pub mod pattern;
 
 use std::marker::PhantomData;
 
-use crate::schema::constraints::{Items, Numeric, Pointer, Textual, UniqueItems, Violations};
+use crate::schema::constraints::{
+    EachItem, EachValue, Items, Numeric, Pointer, Properties, Textual, UniqueItems, Violations,
+};
 
 #[doc(hidden)]
 pub fn minimum<T: Numeric + ?Sized>(
@@ -180,6 +182,56 @@ pub fn max_items<T: Items + ?Sized>(
     }
 }
 
+#[doc(hidden)]
+pub fn min_properties<T: Properties + ?Sized>(
+    value: &T,
+    bound: u64,
+    at: Pointer<'_>,
+    violations: &mut Violations,
+) {
+    if value
+        .property_count()
+        .is_some_and(|count| count_of(count) < bound)
+    {
+        violations.report(at, format!("must hold at least {bound} properties"));
+    }
+}
+
+#[doc(hidden)]
+pub fn max_properties<T: Properties + ?Sized>(
+    value: &T,
+    bound: u64,
+    at: Pointer<'_>,
+    violations: &mut Violations,
+) {
+    if value
+        .property_count()
+        .is_some_and(|count| count_of(count) > bound)
+    {
+        violations.report(at, format!("must hold at most {bound} properties"));
+    }
+}
+
+/// `items(...)`: runs `check`, the bounds the list names, on each item.
+#[doc(hidden)]
+pub fn items<T, F>(value: &T, at: Pointer<'_>, violations: &mut Violations, check: F)
+where
+    T: EachItem + ?Sized,
+    F: FnMut(&T::Item, Pointer<'_>, &mut Violations),
+{
+    value.each_item(at, violations, check);
+}
+
+/// `values(...)`: runs `check`, the bounds the list names, on each value.
+#[doc(hidden)]
+pub fn values<T, F>(value: &T, at: Pointer<'_>, violations: &mut Violations, check: F)
+where
+    T: EachValue + ?Sized,
+    F: FnMut(&T::Value, Pointer<'_>, &mut Violations),
+{
+    value.each_value(at, violations, check);
+}
+
 fn count_of(count: usize) -> u64 {
     u64::try_from(count).unwrap_or(u64::MAX)
 }
@@ -238,8 +290,9 @@ pub trait NumberBound: Copy {}
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a whole number, which a `#[schema(...)]` count takes",
     label = "not a primitive integer",
-    note = "`min_length`, `max_length`, `min_items` and `max_items` take a literal or a `const` \
-            expression of a primitive integer type, from 0 to `u64::MAX`"
+    note = "`min_length`, `max_length`, `min_items`, `max_items`, `min_properties` and \
+            `max_properties` take a literal or a `const` expression of a primitive integer type, \
+            from 0 to `u64::MAX`"
 )]
 pub trait CountBound: Copy {}
 

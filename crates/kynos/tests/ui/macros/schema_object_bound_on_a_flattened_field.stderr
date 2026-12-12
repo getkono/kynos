@@ -1,0 +1,5 @@
+error: a flattened field is no one object: serde writes its members into the object carrying it, which the parent's schema describes, so a bound on the field's own members would describe nothing. Bound a named field holding the map, or drop `#[serde(flatten)]`
+  --> tests/ui/macros/schema_object_bound_on_a_flattened_field.rs:14:20
+   |
+14 |     #[schema(open, max_properties = 8)]
+   |                    ^^^^^^^^^^^^^^

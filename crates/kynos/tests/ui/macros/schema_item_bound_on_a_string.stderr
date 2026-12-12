@@ -1,24 +1,73 @@
 error[E0277]: `std::string::String` is not an array, so an item bound cannot apply to it
- --> tests/ui/macros/schema_item_bound_on_a_string.rs:8:11
-  |
-8 |     name: String,
-  |           ^^^^^^ not an array
-  |
-  = help: the trait `Items` is not implemented for `std::string::String`
-  = note: `min_items` and `max_items` apply to sequences and sets, and to an `Option`, `Nullable`, `Box` or `Arc` of one
-  = note: or, on a `Schema` field whose serde form is an array, describe it as one with `#[schema(as = Vec<T>)]`, converting through `From<&std::string::String>` or `via = path`
-  = help: the following other types implement trait `Items`:
-            Arc<T>
-            BTreeSet<T>
-            Box<T>
-            HashSet<T, S>
-            Nullable<T>
-            Option<T>
-            Vec<T>
-            VecDeque<T>
-          and $N others
+  --> tests/ui/macros/schema_item_bound_on_a_string.rs:10:11
+   |
+10 |     name: String,
+   |           ^^^^^^ not an array
+   |
+   = help: the trait `Items` is not implemented for `std::string::String`
+   = note: `min_items` and `max_items` apply to sequences and sets, and to an `Option`, `Nullable`, `Box` or `Arc` of one
+   = note: or, on a `Schema` field whose serde form is an array, describe it as one with `#[schema(as = Vec<T>)]`, converting through `From<&std::string::String>` or `via = path`
+   = help: the following other types implement trait `Items`:
+             Arc<T>
+             BTreeSet<T>
+             Box<T>
+             HashSet<T, S>
+             Nullable<T>
+             Option<T>
+             Vec<T>
+             VecDeque<T>
+           and $N others
 note: required by a bound in `kynos::__private::constraints::min_items`
- --> src/__private/constraints.rs
-  |
-  | pub fn min_items<T: Items + ?Sized>(
-  |                     ^^^^^ required by this bound in `min_items`
+  --> src/__private/constraints.rs
+   |
+   | pub fn min_items<T: Items + ?Sized>(
+   |                     ^^^^^ required by this bound in `min_items`
+
+error[E0277]: `std::string::String` is not an array, so `items(...)` cannot apply to it
+  --> tests/ui/macros/schema_item_bound_on_a_string.rs:16:12
+   |
+16 |     label: String,
+   |            ^^^^^^ not an array
+   |
+   = help: the trait `EachItem` is not implemented for `std::string::String`
+   = note: `items(...)` bounds each item of a sequence or set, and of an `Option`, `Nullable`, `Box` or `Arc` of one; a map's values take `values(...)`
+   = help: the following other types implement trait `EachItem`:
+             Arc<T>
+             BTreeSet<T>
+             Box<T>
+             HashSet<T, S>
+             Nullable<T>
+             Option<T>
+             Vec<T>
+             VecDeque<T>
+           and $N others
+note: required by a bound in `kynos::__private::constraints::items`
+  --> src/__private/constraints.rs
+   |
+   | pub fn items<T, F>(value: &T, at: Pointer<'_>, violations: &mut Violations, check: F)
+   | where
+   |     T: EachItem + ?Sized,
+   |        ^^^^^^^^ required by this bound in `items`
+
+error[E0277]: `Vec<std::string::String>` is not a map, so `values(...)` cannot apply to it
+  --> tests/ui/macros/schema_item_bound_on_a_string.rs:22:14
+   |
+22 |     headers: Vec<String>,
+   |              ^^^^^^^^^^^ not a map
+   |
+   = help: the trait `EachValue` is not implemented for `Vec<std::string::String>`
+   = note: `values(...)` bounds each value of a `BTreeMap` or `HashMap`, and of an `Option`, `Nullable`, `Box` or `Arc` of one; an array's items take `items(...)`
+   = help: the following other types implement trait `EachValue`:
+             Arc<T>
+             BTreeMap<K, V>
+             Box<T>
+             HashMap<K, V, S>
+             Nullable<T>
+             Option<T>
+note: required by a bound in `kynos::__private::constraints::values`
+  --> src/__private/constraints.rs
+   |
+   | pub fn values<T, F>(value: &T, at: Pointer<'_>, violations: &mut Violations, check: F)
+   | where
+   |     T: EachValue + ?Sized,
+   |        ^^^^^^^^^ required by this bound in `values`
