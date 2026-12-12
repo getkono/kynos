@@ -868,6 +868,10 @@ pub trait Observer<C>: Send + Sync + 'static {
 /// Forwards every hook to the shared observer, so one observer can be
 /// installed on several routers.
 ///
+/// This impl and the one for `Box<O>` cover every `Arc` and `Box` of an
+/// observer, so an application cannot implement `Observer` for one of its
+/// own: it installs the wrapper, and implements the trait on what it wraps.
+///
 /// ```
 /// use std::sync::Arc;
 ///

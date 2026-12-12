@@ -1976,6 +1976,11 @@ the framework's rather than left to a newtype because every hook but
 `on_response` has a default body: a forwarder written before a hook was added
 still compiles, and answers the new hook with the no-op instead of the inner
 observer. `middleware/tests.rs` counts the hooks it forwards against the trait.
+The cost is coherence: an application's own `impl Observer<C> for Arc<T>` or
+`for Box<T>` overlaps these wherever `T` is an observer, so it no longer
+compiles. That is a break on a `frozen` row, declared by its `!` commit. An
+impl that only forwarded is deleted; one that did more moves onto a newtype
+of its own.
 
 `Exchange`, `Abandonment` and `Completion` are `#[non_exhaustive]`, so a test
 builds one with `new`, and `Route::new` names the operation it reports. That
