@@ -129,6 +129,27 @@ impl<C: 'static> Mounted<C> {
         covered(chain, self.endpoint.reads_body())
     }
 
+    /// Describes the endpoint itself on `operation`, first recording whether
+    /// an interceptor of `router`'s or the enclosing scopes' that covers it
+    /// sets the limit its body extractor reads under, since each argument's
+    /// description reads that.
+    fn describe_endpoint(
+        &self,
+        router: &[Arc<dyn ErasedInterceptor<C>>],
+        router_guard: Option<usize>,
+        operation: &mut OperationCx<'_>,
+    ) {
+        let guard = Arc::clone(&self.endpoint).guard_ahead();
+        if self
+            .covered_by(router, router_guard, guard)
+            .iter()
+            .any(|interceptor| interceptor.sets_body_limit())
+        {
+            operation.replace_body_limit();
+        }
+        self.endpoint.describe(operation);
+    }
+
     /// Describes on `operation` every interceptor [`covered_by`] runs,
     /// outermost first, marking where the endpoint's guard runs among them,
     /// since a panic the endpoint's recovery catches there is answered at that

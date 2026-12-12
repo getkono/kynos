@@ -736,6 +736,16 @@ impl BodyRejection {
         StatusCode::UNPROCESSABLE_ENTITY,
     ];
 
+    /// [`DECLARED`](Self::DECLARED) but the 413, where an interceptor setting
+    /// the body limit answers it instead for an extractor whose every 413 is
+    /// that limit's: it reads under the limit, and the interceptor hands on no
+    /// body past it.
+    const DECLARED_UNDER_LIMIT: &[StatusCode] = &[
+        StatusCode::BAD_REQUEST,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        StatusCode::UNPROCESSABLE_ENTITY,
+    ];
+
     /// The 408 a stalled body is answered with, as the router declares it on
     /// an operation a body extractor reads.
     #[cfg(feature = "server")]
@@ -769,6 +779,16 @@ impl Responses for BodyRejection {
             registry,
             ProblemOrigin::Content,
             Self::DECLARED,
+            Some((StatusCode::UNPROCESSABLE_ENTITY, true)),
+            true,
+        )
+    }
+
+    fn __served_responses_under_limit(registry: &mut Registry) -> kynos_openapi::Responses {
+        problem_responses(
+            registry,
+            ProblemOrigin::Content,
+            Self::DECLARED_UNDER_LIMIT,
             Some((StatusCode::UNPROCESSABLE_ENTITY, true)),
             true,
         )

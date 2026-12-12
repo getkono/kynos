@@ -567,6 +567,8 @@ where
 
     const COVERS: Covers = Covers::BodyReading;
 
+    const __SETS_BODY_LIMIT: bool = true;
+
     async fn intercept(
         &self,
         request: http::Request,

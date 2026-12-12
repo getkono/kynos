@@ -324,6 +324,8 @@ where
 {
     type Rejection = BodyRejection;
 
+    const __ONLY_LIMIT_413: bool = true;
+
     async fn from_request(
         parts: &mut Parts,
         body: Body,

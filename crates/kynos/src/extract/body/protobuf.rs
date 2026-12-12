@@ -124,6 +124,8 @@ pub(crate) const MEDIA_TYPE: &str = "application/protobuf";
 impl<C: Sync, T: Message + Schema + Send> FromRequest<C> for Protobuf<T> {
     type Rejection = BodyRejection;
 
+    const __ONLY_LIMIT_413: bool = true;
+
     async fn from_request(
         parts: &mut Parts,
         body: Body,

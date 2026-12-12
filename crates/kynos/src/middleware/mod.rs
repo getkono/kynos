@@ -273,6 +273,18 @@ pub trait Interceptor<C: Sync + 'static>: Send + Sync + 'static {
     #[doc(hidden)]
     const __METHODS: Methods = Methods::EVERY;
 
+    /// Not part of the API: whether this interceptor sets the limit a body
+    /// extractor beneath it reads under, refusing past it with its own 413.
+    ///
+    /// An extractor whose every 413 is that limit's can then never send its
+    /// own, so an operation this covers declares this interceptor's 413 in
+    /// its place. Only
+    /// [`BodySize`](limits::body_size::BodySize) and the `compression`
+    /// feature's `Decompression` set it: the limit is crate-private, so no
+    /// other interceptor moves it.
+    #[doc(hidden)]
+    const __SETS_BODY_LIMIT: bool = false;
+
     /// Not part of the API: every guard whose admission this interceptor
     /// keys on, each of which the router refuses to build unless a scope's
     /// `guard_first` runs that guard ahead of it.

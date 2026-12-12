@@ -250,7 +250,7 @@ impl<C, P: PanicPolicy, I, S> Router<C, P, I, S> {
             let method = mounted.endpoint.method();
 
             let mut cx = OperationCx::at(&mut registry, mounted.endpoint.path(), self.id_case());
-            mounted.endpoint.describe(&mut cx);
+            mounted.describe_endpoint(&self.interceptors, self.guard_first, &mut cx);
 
             links.record(cx.operation_id(), method, &mounted.path, cx.links());
 

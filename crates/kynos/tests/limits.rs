@@ -210,7 +210,14 @@ fn a_body_limit_declares_its_statuses_on_every_operation_reading_a_body() {
                 "{scope}: {method} {path}"
             );
             // The router's stall 408 is declared where a body is read, too.
-            if !reads_a_body {
+            if reads_a_body {
+                // A limit with a deadline still replaces the extractor's 413.
+                assert_eq!(
+                    narrowed_type(&document, path, method, 413),
+                    "https://errors.example.com/payload-too-large",
+                    "{scope}: {method} {path}"
+                );
+            } else {
                 assert!(responses.get("408").is_none(), "{scope}: {method} {path}");
             }
         }
@@ -517,7 +524,15 @@ mod decompression {
                         "{scope}: {method} {path} names {uri}: {responses}"
                     );
                 }
-                if !reads_a_body {
+                if reads_a_body {
+                    // Its limit replaces the body extractor's, so its 413
+                    // stands alone.
+                    assert_eq!(
+                        super::narrowed_type(&document, path, method, 413),
+                        "https://errors.example.com/bomb",
+                        "{scope}: {method} {path}"
+                    );
+                } else {
                     for status in ["413", "415"] {
                         assert!(
                             responses.get(status).is_none(),
@@ -655,6 +670,13 @@ fn the_default_limit_declares_413_only_where_a_body_is_read() {
             );
         }
     }
+
+    // With no limit replacing it, the extractor's own 413 is the one declared.
+    let document = serde_json::to_value(document).expect("a serializable document");
+    assert_eq!(
+        narrowed_type(&document, "/users", "post", 413),
+        "about:blank"
+    );
 }
 
 /// A `BodySize` on one operation replaces the default for that operation
@@ -695,8 +717,10 @@ mod multipart {
     use kynos::{
         Router, Schema,
         error::rejection::BodyRejection,
-        extract::body::multipart::{
-            Admission, FilePart, FromMultipart, MultipartForm, TEXT_PART_LIMIT,
+        extract::body::{
+            OneOf,
+            json::Json,
+            multipart::{Admission, FilePart, FromMultipart, MultipartForm, TEXT_PART_LIMIT},
         },
         middleware::limits::body_size::BodySize,
         response::status::NoContent,
@@ -845,6 +869,103 @@ mod multipart {
             .call()
             .await;
         assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    }
+
+    /// A text part's bound is the extractor's own, so a covering limit naming
+    /// its type leaves the extractor's `about:blank` 413 declared beside its
+    /// own: that is the type a part past the bound is refused with.
+    #[tokio::test]
+    async fn a_text_part_bound_keeps_its_413_declared_under_a_named_limit() {
+        let service = Router::<()>::new()
+            .mount(
+                kynos::routes![caption]
+                    .0
+                    .intercept(BodySize::new(DEFAULT_LIMIT * 2).problem_type::<super::TooLarge>()),
+            )
+            .build(())
+            .expect("a describable router");
+
+        let reply = support::post(&service, "/captions")
+            .header("content-type", "multipart/form-data; boundary=x")
+            .body(one_part("caption", TEXT_PART_LIMIT + 1))
+            .call()
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "{}",
+            reply.text()
+        );
+        assert_eq!(reply.json()["type"], "about:blank");
+
+        let declared = serde_json::to_value(service.openapi()).expect("a serializable document");
+        assert_eq!(declared_413_types(&declared, "/captions"), BOTH);
+    }
+
+    /// The extractor's 413 and a named limit's, as a choice declares them.
+    const BOTH: [&str; 2] = [
+        "about:blank",
+        "https://errors.example.com/payload-too-large",
+    ];
+
+    #[kynos::post("/either")]
+    async fn either(body: OneOf<Json<String>, MultipartForm<Captioned>>) -> NoContent {
+        drop(body);
+        NoContent
+    }
+
+    #[kynos::post("/maybe")]
+    async fn maybe(captioned: Option<MultipartForm<Captioned>>) -> NoContent {
+        drop(captioned);
+        NoContent
+    }
+
+    #[kynos::post("/plain")]
+    async fn plain(body: Option<Json<String>>) -> NoContent {
+        drop(body);
+        NoContent
+    }
+
+    /// `OneOf` keeps the extractor's 413 where either side bounds part of the
+    /// body itself, and `Option` where what it wraps does; an `Option` over a
+    /// codec bounded by the limit alone declares the limit's 413 alone.
+    #[test]
+    fn a_wrapped_multipart_form_keeps_its_413_declared_under_a_named_limit() {
+        let declared = serde_json::to_value(
+            Router::<()>::new()
+                .mount(kynos::routes![either, maybe, plain])
+                .intercept(BodySize::new(DEFAULT_LIMIT).problem_type::<super::TooLarge>())
+                .openapi()
+                .expect("a describable router"),
+        )
+        .expect("a serializable document");
+
+        assert_eq!(declared_413_types(&declared, "/either"), BOTH);
+        assert_eq!(declared_413_types(&declared, "/maybe"), BOTH);
+        assert_eq!(declared_413_types(&declared, "/plain"), BOTH[1..]);
+    }
+
+    /// The `type` of each 413 the `POST` at `path` declares, in order,
+    /// through the shared response a 413 declared alike on several
+    /// operations is hoisted into.
+    fn declared_413_types<'a>(document: &'a serde_json::Value, path: &str) -> Vec<&'a str> {
+        let mut response = &document["paths"][path]["post"]["responses"]["413"];
+        if let Some(name) = response["$ref"]
+            .as_str()
+            .and_then(|reference| reference.strip_prefix("#/components/responses/"))
+        {
+            response = &document["components"]["responses"][name];
+        }
+        let schema = &response["content"]["application/problem+json"]["schema"];
+        let type_of = |branch: &'a serde_json::Value| {
+            branch["allOf"][1]["properties"]["type"]["const"]
+                .as_str()
+                .unwrap_or_else(|| panic!("a 413 that does not narrow `type`: {schema}"))
+        };
+        match schema["oneOf"].as_array() {
+            Some(choice) => choice.iter().map(type_of).collect(),
+            None => vec![type_of(schema)],
+        }
     }
 
     /// A part no field of a closed form declares is refused from its head:
@@ -2328,19 +2449,47 @@ async fn a_named_body_limit_publishes_one_type_on_both_halves() {
         "{declared}"
     );
 
-    // One reading a body declares the limit's 413 beside the default cap's
-    // `about:blank`, which `BodyRejection` states for every operation it
-    // covers: a choice that still
-    // admits what the wire sent, and over-declares rather than omits.
-    let choice = &declared["paths"]["/users"]["post"]["responses"]["413"]["content"]["application/problem+json"]
-        ["schema"]["oneOf"];
-    let types: Vec<_> = choice
-        .as_array()
-        .unwrap_or_else(|| panic!("the declared 413 is not a choice: {choice}"))
-        .iter()
-        .map(|branch| branch["allOf"][1]["properties"]["type"]["const"].as_str())
-        .collect();
-    assert_eq!(types, [Some("about:blank"), Some(URI)]);
+    // One reading a body declares the limit's 413 alone: the limit replaces
+    // the cap its body extractor refuses past, so that extractor's
+    // `about:blank` 413 is never sent beneath it.
+    assert_eq!(narrowed_type(&declared, "/users", "post", 413), URI);
+}
+
+/// A named limit's 413 replaces the body extractor's at every scope it is
+/// mounted at, an endpoint's own included, since each one replaces the cap
+/// that extractor reads under.
+#[test]
+fn a_named_body_limit_replaces_the_default_413_at_every_scope() {
+    let limit = || BodySize::new(4096).problem_type::<TooLarge>();
+
+    for (scope, document) in [
+        ("router", support::router().intercept(limit()).openapi()),
+        (
+            "group",
+            Router::<App>::new()
+                .group(
+                    kynos::router::group::Group::new("/")
+                        .intercept(limit())
+                        .mount(kynos::routes![create_user]),
+                )
+                .openapi(),
+        ),
+        (
+            "endpoint",
+            Router::<App>::new()
+                .mount(kynos::routes![create_user.intercept(limit())])
+                .openapi(),
+        ),
+    ] {
+        let document = serde_json::to_value(document.expect("a describable router"))
+            .expect("a serializable document");
+
+        assert_eq!(
+            narrowed_type(&document, "/users", "post", 413),
+            "https://errors.example.com/payload-too-large",
+            "{scope}"
+        );
+    }
 }
 
 /// Naming nothing declares and sends `about:blank`, which is what every

@@ -83,6 +83,10 @@ pub struct OperationCx<'a> {
     /// body, so a stall can answer it with `BodyRejection::Stalled`'s 408.
     #[cfg(feature = "server")]
     reads_body: bool,
+    /// Whether an interceptor covering the operation sets the limit its body
+    /// extractor reads under, as
+    /// [`replace_body_limit`](Self::replace_body_limit) records.
+    body_limit_replaced: bool,
     /// How [`set_derived_operation_id`](Self::set_derived_operation_id)
     /// spells what it is given: the describing router's.
     operation_id_case: OperationIdCase,
@@ -104,6 +108,7 @@ impl<'a> OperationCx<'a> {
             recovered: Recovered::default(),
             #[cfg(feature = "server")]
             reads_body: false,
+            body_limit_replaced: false,
             operation_id_case: OperationIdCase::AsWritten,
             path_variables: &[],
         }
@@ -335,6 +340,21 @@ impl OperationCx<'_> {
         {
             self.reads_body = true;
         }
+    }
+
+    /// Records that an interceptor covering the operation sets the limit its
+    /// body extractor reads under, and answers the 413 past it itself.
+    ///
+    /// Called before the handler's arguments are described, since a body
+    /// argument whose every 413 is the body limit's then declares no 413 of
+    /// its own: it is handed no body past the limit it reads under.
+    pub(crate) fn replace_body_limit(&mut self) {
+        self.body_limit_replaced = true;
+    }
+
+    /// What [`replace_body_limit`](Self::replace_body_limit) recorded.
+    pub(crate) fn body_limit_replaced(&self) -> bool {
+        self.body_limit_replaced
     }
 
     /// Declares the 408 a stalled body is answered with, where a Kynos body

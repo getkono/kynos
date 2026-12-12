@@ -114,6 +114,20 @@ pub trait Responses {
     fn __served_responses(registry: &mut Registry) -> kynos_openapi::Responses {
         Self::responses(registry)
     }
+
+    /// [`__served_responses`](Responses::__served_responses), for the
+    /// rejection of a body argument whose every 413 is the body limit's,
+    /// where an interceptor setting that limit covers the operation, such as
+    /// [`BodySize`](crate::middleware::limits::body_size::BodySize): that
+    /// interceptor answers the 413 past the limit, so the extractor's own is
+    /// left out.
+    ///
+    /// Not part of the stable API, as that method: `__served_responses`
+    /// unless the type overrides it.
+    #[doc(hidden)]
+    fn __served_responses_under_limit(registry: &mut Registry) -> kynos_openapi::Responses {
+        Self::__served_responses(registry)
+    }
 }
 
 /// A response an interceptor can produce without reaching the handler.
