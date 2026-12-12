@@ -424,7 +424,7 @@ where
                     <H::Adds as HeaderParams>::NAMES,
                 ),
                 "two interceptors covering this route add the same response header; \
-                 mount them at different scopes, or have one of them stop adding it"
+                 a consumer could not tell which one set it, so have one of them stop adding it"
             );
 
             assert!(

@@ -1,4 +1,4 @@
-error[E0080]: evaluation panicked: two interceptors covering this route add the same response header; mount them at different scopes, or have one of them stop adding it
+error[E0080]: evaluation panicked: two interceptors covering this route add the same response header; a consumer could not tell which one set it, so have one of them stop adding it
  --> $RUST/core/src/panic.rs
   |
   |           $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
@@ -11,7 +11,7 @@ error[E0080]: evaluation panicked: two interceptors covering this route add the 
   | |                     <N::Adds as HeaderParams>::NAMES,
   | |                     <H::Adds as HeaderParams>::NAMES,
 ... |
-  | |                  mount them at different scopes, or have one of them stop adding it"
+  | |                  a consumer could not tell which one set it, so have one of them stop adding it"
   | |             );
   | |_____________- in this macro invocation
 
