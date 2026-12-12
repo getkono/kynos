@@ -517,7 +517,15 @@ mod decompression {
                         "{scope}: {method} {path} names {uri}: {responses}"
                     );
                 }
-                if !reads_a_body {
+                if reads_a_body {
+                    // Its limit replaces the body extractor's, so its 413
+                    // stands alone.
+                    assert_eq!(
+                        super::narrowed_type(&document, path, method, 413),
+                        "https://errors.example.com/bomb",
+                        "{scope}: {method} {path}"
+                    );
+                } else {
                     for status in ["413", "415"] {
                         assert!(
                             responses.get(status).is_none(),
@@ -655,6 +663,13 @@ fn the_default_limit_declares_413_only_where_a_body_is_read() {
             );
         }
     }
+
+    // With no limit replacing it, the extractor's own 413 is the one declared.
+    let document = serde_json::to_value(document).expect("a serializable document");
+    assert_eq!(
+        narrowed_type(&document, "/users", "post", 413),
+        "about:blank"
+    );
 }
 
 /// A `BodySize` on one operation replaces the default for that operation
@@ -2328,19 +2343,47 @@ async fn a_named_body_limit_publishes_one_type_on_both_halves() {
         "{declared}"
     );
 
-    // One reading a body declares the limit's 413 beside the default cap's
-    // `about:blank`, which `BodyRejection` states for every operation it
-    // covers: a choice that still
-    // admits what the wire sent, and over-declares rather than omits.
-    let choice = &declared["paths"]["/users"]["post"]["responses"]["413"]["content"]["application/problem+json"]
-        ["schema"]["oneOf"];
-    let types: Vec<_> = choice
-        .as_array()
-        .unwrap_or_else(|| panic!("the declared 413 is not a choice: {choice}"))
-        .iter()
-        .map(|branch| branch["allOf"][1]["properties"]["type"]["const"].as_str())
-        .collect();
-    assert_eq!(types, [Some("about:blank"), Some(URI)]);
+    // One reading a body declares the limit's 413 alone: the limit replaces
+    // the cap its body extractor refuses past, so that extractor's
+    // `about:blank` 413 is never sent beneath it.
+    assert_eq!(narrowed_type(&declared, "/users", "post", 413), URI);
+}
+
+/// A named limit's 413 replaces the body extractor's at every scope it is
+/// mounted at, an endpoint's own included, since each one replaces the cap
+/// that extractor reads under.
+#[test]
+fn a_named_body_limit_replaces_the_default_413_at_every_scope() {
+    let limit = || BodySize::new(4096).problem_type::<TooLarge>();
+
+    for (scope, document) in [
+        ("router", support::router().intercept(limit()).openapi()),
+        (
+            "group",
+            Router::<App>::new()
+                .group(
+                    kynos::router::group::Group::new("/")
+                        .intercept(limit())
+                        .mount(kynos::routes![create_user]),
+                )
+                .openapi(),
+        ),
+        (
+            "endpoint",
+            Router::<App>::new()
+                .mount(kynos::routes![create_user.intercept(limit())])
+                .openapi(),
+        ),
+    ] {
+        let document = serde_json::to_value(document.expect("a describable router"))
+            .expect("a serializable document");
+
+        assert_eq!(
+            narrowed_type(&document, "/users", "post", 413),
+            "https://errors.example.com/payload-too-large",
+            "{scope}"
+        );
+    }
 }
 
 /// Naming nothing declares and sends `about:blank`, which is what every
