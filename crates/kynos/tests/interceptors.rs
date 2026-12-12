@@ -1621,6 +1621,7 @@ const SHORT_CIRCUITS: &[&str] = &[
     "Infallible",
     "NotAcceptable",
     "NotModified",
+    "PreconditionFailed",
     "RateLimited",
     "RateLimitedFields",
     "TimedOut",
@@ -1951,6 +1952,13 @@ async fn every_case() -> Vec<Case> {
     );
     cases.push(refusal(registry, CrossSite::<()>::new()).await);
     cases.push(refusal(registry, UntrustedHost::<()>::new()).await);
+    cases.push(
+        refusal(
+            registry,
+            kynos::error::precondition::PreconditionFailed::<()>::new(),
+        )
+        .await,
+    );
     cases.push(refusal(registry, RateLimited::<()>::new(Duration::from_secs(1), 10)).await);
     cases.push(
         refusal(
