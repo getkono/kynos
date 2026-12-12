@@ -142,7 +142,8 @@ async fn the_wildcard_refuses_a_resource_with_no_representation() {
 }
 
 /// The field and the 412 are declared on the operations that read and refuse
-/// with them, and not on the one beside them that does neither.
+/// with them, and not on the one beside them that does neither. Reading the
+/// field never refuses, so the argument declares no 400 beside them.
 #[tokio::test]
 async fn the_field_and_the_412_are_declared_where_they_are_used() {
     let (_, document) = serving();
@@ -151,6 +152,7 @@ async fn the_field_and_the_412_are_declared_where_they_are_used() {
     assert_eq!(replace["parameters"][0]["name"], "If-Match", "{replace}");
     assert_eq!(replace["parameters"][0]["in"], "header", "{replace}");
     assert!(replace["responses"]["412"].is_object(), "{replace}");
+    assert!(replace["responses"]["400"].is_null(), "{replace}");
 
     let read = &document["paths"]["/document"]["get"];
     assert!(read["parameters"].is_null(), "{read}");
