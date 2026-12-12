@@ -869,6 +869,51 @@ mod multipart {
         assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
     }
 
+    /// A text part's bound is the extractor's own, so a covering limit naming
+    /// its type leaves the extractor's `about:blank` 413 declared beside its
+    /// own: that is the type a part past the bound is refused with.
+    #[tokio::test]
+    async fn a_text_part_bound_keeps_its_413_declared_under_a_named_limit() {
+        let service = Router::<()>::new()
+            .mount(
+                kynos::routes![caption]
+                    .0
+                    .intercept(BodySize::new(DEFAULT_LIMIT * 2).problem_type::<super::TooLarge>()),
+            )
+            .build(())
+            .expect("a describable router");
+
+        let reply = support::post(&service, "/captions")
+            .header("content-type", "multipart/form-data; boundary=x")
+            .body(one_part("caption", TEXT_PART_LIMIT + 1))
+            .call()
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "{}",
+            reply.text()
+        );
+        assert_eq!(reply.json()["type"], "about:blank");
+
+        let declared = serde_json::to_value(service.openapi()).expect("a serializable document");
+        let choice = &declared["paths"]["/captions"]["post"]["responses"]["413"]["content"]["application/problem+json"]
+            ["schema"]["oneOf"];
+        let types: Vec<_> = choice
+            .as_array()
+            .unwrap_or_else(|| panic!("the declared 413 is not a choice: {choice}"))
+            .iter()
+            .map(|branch| branch["allOf"][1]["properties"]["type"]["const"].as_str())
+            .collect();
+        assert_eq!(
+            types,
+            [
+                Some("about:blank"),
+                Some("https://errors.example.com/payload-too-large")
+            ]
+        );
+    }
+
     /// A part no field of a closed form declares is refused from its head:
     /// its octets never end, which reading them would answer with a 400.
     #[tokio::test]
