@@ -6368,6 +6368,8 @@ impl<T: kynos::schema::constraints::Items> kynos::schema::constraints::Items for
 pub fn kynos::schema::Nullable<T>::item_count(&self) -> core::option::Option<usize>
 impl<T: kynos::schema::constraints::Numeric> kynos::schema::constraints::Numeric for kynos::schema::Nullable<T>
 pub fn kynos::schema::Nullable<T>::number(&self) -> core::option::Option<f64>
+impl<T: kynos::schema::constraints::Properties> kynos::schema::constraints::Properties for kynos::schema::Nullable<T>
+pub fn kynos::schema::Nullable<T>::property_count(&self) -> core::option::Option<usize>
 impl<T: kynos::schema::constraints::Textual> kynos::schema::constraints::Textual for kynos::schema::Nullable<T>
 pub fn kynos::schema::Nullable<T>::text(&self) -> core::option::Option<&str>
 impl<T: kynos::schema::constraints::UniqueItems> kynos::schema::constraints::UniqueItems for kynos::schema::Nullable<T>
@@ -9714,9 +9716,11 @@ pub kynos::schema::constraints::Constraints::exclusive_minimum: core::option::Op
 pub kynos::schema::constraints::Constraints::format: core::option::Option<alloc::string::String>
 pub kynos::schema::constraints::Constraints::max_items: core::option::Option<u64>
 pub kynos::schema::constraints::Constraints::max_length: core::option::Option<u64>
+pub kynos::schema::constraints::Constraints::max_properties: core::option::Option<u64>
 pub kynos::schema::constraints::Constraints::maximum: core::option::Option<f64>
 pub kynos::schema::constraints::Constraints::min_items: core::option::Option<u64>
 pub kynos::schema::constraints::Constraints::min_length: core::option::Option<u64>
+pub kynos::schema::constraints::Constraints::min_properties: core::option::Option<u64>
 pub kynos::schema::constraints::Constraints::minimum: core::option::Option<f64>
 pub kynos::schema::constraints::Constraints::multiple_of: core::option::Option<f64>
 pub kynos::schema::constraints::Constraints::pattern: core::option::Option<alloc::string::String>
@@ -9731,9 +9735,11 @@ pub fn kynos::schema::constraints::Constraints::format(self, impl core::convert:
 pub fn kynos::schema::constraints::Constraints::is_empty(&self) -> bool
 pub const fn kynos::schema::constraints::Constraints::max_items(self, u64) -> Self
 pub const fn kynos::schema::constraints::Constraints::max_length(self, u64) -> Self
+pub const fn kynos::schema::constraints::Constraints::max_properties(self, u64) -> Self
 pub const fn kynos::schema::constraints::Constraints::maximum(self, f64) -> Self
 pub const fn kynos::schema::constraints::Constraints::min_items(self, u64) -> Self
 pub const fn kynos::schema::constraints::Constraints::min_length(self, u64) -> Self
+pub const fn kynos::schema::constraints::Constraints::min_properties(self, u64) -> Self
 pub const fn kynos::schema::constraints::Constraints::minimum(self, f64) -> Self
 pub const fn kynos::schema::constraints::Constraints::multiple_of(self, f64) -> Self
 pub const fn kynos::schema::constraints::Constraints::new() -> Self
@@ -9866,6 +9872,20 @@ impl<T: kynos::schema::constraints::Numeric> kynos::schema::constraints::Numeric
 pub fn core::option::Option<T>::number(&self) -> core::option::Option<f64>
 impl<T: kynos::schema::constraints::Numeric> kynos::schema::constraints::Numeric for kynos::schema::Nullable<T>
 pub fn kynos::schema::Nullable<T>::number(&self) -> core::option::Option<f64>
+pub trait kynos::schema::constraints::Properties
+pub fn kynos::schema::constraints::Properties::property_count(&self) -> core::option::Option<usize>
+impl<K, V, S> kynos::schema::constraints::Properties for std::collections::hash::map::HashMap<K, V, S>
+pub fn std::collections::hash::map::HashMap<K, V, S>::property_count(&self) -> core::option::Option<usize>
+impl<K, V> kynos::schema::constraints::Properties for alloc::collections::btree::map::BTreeMap<K, V>
+pub fn alloc::collections::btree::map::BTreeMap<K, V>::property_count(&self) -> core::option::Option<usize>
+impl<T: kynos::schema::constraints::Properties + ?core::marker::Sized> kynos::schema::constraints::Properties for alloc::boxed::Box<T>
+pub fn alloc::boxed::Box<T>::property_count(&self) -> core::option::Option<usize>
+impl<T: kynos::schema::constraints::Properties + ?core::marker::Sized> kynos::schema::constraints::Properties for alloc::sync::Arc<T>
+pub fn alloc::sync::Arc<T>::property_count(&self) -> core::option::Option<usize>
+impl<T: kynos::schema::constraints::Properties> kynos::schema::constraints::Properties for core::option::Option<T>
+pub fn core::option::Option<T>::property_count(&self) -> core::option::Option<usize>
+impl<T: kynos::schema::constraints::Properties> kynos::schema::constraints::Properties for kynos::schema::Nullable<T>
+pub fn kynos::schema::Nullable<T>::property_count(&self) -> core::option::Option<usize>
 pub trait kynos::schema::constraints::Textual
 pub fn kynos::schema::constraints::Textual::text(&self) -> core::option::Option<&str>
 impl kynos::schema::constraints::Textual for alloc::string::String
@@ -10084,6 +10104,8 @@ impl<T: kynos::schema::constraints::Items> kynos::schema::constraints::Items for
 pub fn kynos::schema::Nullable<T>::item_count(&self) -> core::option::Option<usize>
 impl<T: kynos::schema::constraints::Numeric> kynos::schema::constraints::Numeric for kynos::schema::Nullable<T>
 pub fn kynos::schema::Nullable<T>::number(&self) -> core::option::Option<f64>
+impl<T: kynos::schema::constraints::Properties> kynos::schema::constraints::Properties for kynos::schema::Nullable<T>
+pub fn kynos::schema::Nullable<T>::property_count(&self) -> core::option::Option<usize>
 impl<T: kynos::schema::constraints::Textual> kynos::schema::constraints::Textual for kynos::schema::Nullable<T>
 pub fn kynos::schema::Nullable<T>::text(&self) -> core::option::Option<&str>
 impl<T: kynos::schema::constraints::UniqueItems> kynos::schema::constraints::UniqueItems for kynos::schema::Nullable<T>

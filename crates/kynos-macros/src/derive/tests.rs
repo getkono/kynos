@@ -172,6 +172,22 @@ mod schema {
         ]
     }
 
+    /// Where a bound on a field's members cannot go; a function of its own
+    /// for the reason `serde_ledger` gives.
+    fn member_bound_ledger() -> Vec<Case> {
+        vec![case(
+            "a property bound on a flattened field, whose members the parent holds",
+            quote::quote!(
+                struct Thing {
+                    #[serde(flatten)]
+                    #[schema(open, max_properties = 8)]
+                    extra: BTreeMap<String, String>,
+                }
+            ),
+            "a flattened field is no one object",
+        )]
+    }
+
     /// The numbers a numeric bound refuses; a function of its own for the
     /// reason `serde_ledger` gives.
     fn number_ledger() -> Vec<Case> {
@@ -999,6 +1015,7 @@ mod schema {
         each_case_is_refused(number_ledger(), expand_inner);
         each_case_is_refused(content_ledger(), expand_inner);
         each_case_is_refused(described_as_ledger(), expand_inner);
+        each_case_is_refused(member_bound_ledger(), expand_inner);
         each_case_is_refused(serde_ledger(), expand_inner);
         each_case_is_refused(variant_ledger(), expand_inner);
         each_case_is_refused(field_ledger(), expand_inner);
@@ -1217,6 +1234,7 @@ mod schema {
                 + number_ledger().len()
                 + content_ledger().len()
                 + described_as_ledger().len()
+                + member_bound_ledger().len()
                 + serde_ledger().len()
                 + variant_ledger().len()
                 + field_ledger().len()

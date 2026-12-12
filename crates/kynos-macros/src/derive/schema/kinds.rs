@@ -42,6 +42,7 @@ pub(super) fn newtype(
         (quote!(Textual), quote!(text), quote!(&str)),
         (quote!(Items), quote!(item_count), quote!(usize)),
         (quote!(UniqueItems), quote!(has_unique_items), quote!(bool)),
+        (quote!(Properties), quote!(property_count), quote!(usize)),
     ];
 
     kinds

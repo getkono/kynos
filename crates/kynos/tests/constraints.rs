@@ -12,7 +12,7 @@
 // check against an oracle rather than an assertion written from the derive.
 #![cfg(all(feature = "macros", feature = "json", feature = "test-util"))]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use kynos::{
     Schema,
@@ -221,6 +221,45 @@ async fn every_broken_bound_is_reported() {
     document["seats"] = json!(0);
     document["lines"] = json!([{ "quantity": 0 }]);
     refuses::<Order>(document, &["/lines/0/quantity", "/name", "/seats"]).await;
+}
+
+/// A map a webhook sends as headers, which lends its kind to a newtype.
+#[derive(Debug, Schema, Deserialize)]
+struct Headers(BTreeMap<String, String>);
+
+/// Maps bounded by how many properties they hold: plainly, as an `Option`,
+/// and through a newtype.
+#[derive(Debug, Schema, Deserialize)]
+struct Webhook {
+    #[schema(min_properties = 1, max_properties = 2)]
+    headers: BTreeMap<String, String>,
+    #[schema(max_properties = 1)]
+    #[serde(default)]
+    labels: Option<HashMap<String, u32>>,
+    #[schema(max_properties = 1)]
+    extra: Headers,
+}
+
+#[tokio::test]
+async fn a_map_is_held_to_how_many_properties_it_holds() {
+    let webhook = json!({ "headers": { "a": "1" }, "labels": null, "extra": {} });
+    admits::<Webhook>(webhook.clone()).await;
+
+    let with = |member: &str, value: Value| {
+        let mut document = webhook.clone();
+        document[member] = value;
+        document
+    };
+    admits::<Webhook>(with("headers", json!({ "a": "1", "b": "2" }))).await;
+    admits::<Webhook>(with("labels", json!({ "a": 1 }))).await;
+    refuses::<Webhook>(with("headers", json!({})), &["/headers"]).await;
+    refuses::<Webhook>(
+        with("headers", json!({ "a": "1", "b": "2", "c": "3" })),
+        &["/headers"],
+    )
+    .await;
+    refuses::<Webhook>(with("labels", json!({ "a": 1, "b": 2 })), &["/labels"]).await;
+    refuses::<Webhook>(with("extra", json!({ "a": "1", "b": "2" })), &["/extra"]).await;
 }
 
 /// A newtype, which is its member's value on the wire.

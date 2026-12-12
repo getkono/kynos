@@ -346,9 +346,9 @@ pub fn assets(item: TokenStream) -> TokenStream {
 /// [`Constraints`](https://docs.rs/kynos/latest/kynos/schema/constraints/struct.Constraints.html):
 /// `minimum`, `maximum`, `exclusive_minimum`, `exclusive_maximum`,
 /// `multiple_of`, `min_length`, `max_length`, `pattern`, `min_items`,
-/// `max_items`, the `unique_items` flag, `content_encoding` and
-/// `content_media_type`. Bar the last two, they become JSON Schema assertions
-/// *and* the parser's checks: the derive generates
+/// `max_items`, the `unique_items` flag, `min_properties`, `max_properties`,
+/// `content_encoding` and `content_media_type`. Bar the last two, they become
+/// JSON Schema assertions *and* the parser's checks: the derive generates
 /// `Schema::check_constraints`, which every input decoding a `Schema` type
 /// runs on the value it decoded, refusing a broken bound by naming the member
 /// by JSON Pointer — `docs/schema.md` lists the inputs and their statuses. A

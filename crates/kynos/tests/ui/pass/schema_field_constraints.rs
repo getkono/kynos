@@ -1,4 +1,5 @@
-//! The control for `macros/schema_format_on_a_field.rs`.
+//! The control for `macros/schema_format_on_a_field.rs`, and for
+//! `macros/schema_object_bound_on_a_flattened_field.rs` by `headers`.
 //!
 //! Every key of `schema::constraints::Constraints`, on the field it applies to.
 //! These are business rules about one field rather than claims about what a
@@ -23,6 +24,9 @@ struct Product {
 
     #[schema(min_items = 1, max_items = 10, unique_items)]
     tags: Vec<String>,
+
+    #[schema(min_properties = 1, max_properties = 8)]
+    headers: std::collections::BTreeMap<String, String>,
 
     #[schema(
         content_encoding = "base64",

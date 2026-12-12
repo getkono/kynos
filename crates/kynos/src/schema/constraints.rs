@@ -12,10 +12,11 @@
 //! once each `pattern` it meets has compiled and warmed its engine's cache.
 //!
 //! A keyword reaches a field's value through the trait for its kind —
-//! [`Numeric`], [`Textual`], [`Items`] or [`UniqueItems`] — so a bound on a type
-//! that cannot hold it is a compile error. Like the keyword, each one applies
-//! only to a value of its kind: an absent `Option` is `null` and satisfies
-//! every bound, as does a [`Nullable`] left out or sent as `null`.
+//! [`Numeric`], [`Textual`], [`Items`], [`UniqueItems`] or [`Properties`] —
+//! so a bound on a type that cannot hold it is a compile error. Like the
+//! keyword, each one applies only to a value of its kind: an absent `Option`
+//! is `null` and satisfies every bound, as does a [`Nullable`] left out or
+//! sent as `null`.
 //!
 //! `content_encoding` and `content_media_type` are the two keys that are not
 //! bounds: JSON Schema makes `contentEncoding` and `contentMediaType`
@@ -35,7 +36,7 @@
 //! does not translate, and compiled once per process too.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fmt,
     sync::Arc,
 };
@@ -73,6 +74,10 @@ pub struct Constraints {
     pub max_items: Option<u64>,
     /// `uniqueItems`, for array fields.
     pub unique_items: Option<bool>,
+    /// `minProperties`, for map fields.
+    pub min_properties: Option<u64>,
+    /// `maxProperties`, for map fields.
+    pub max_properties: Option<u64>,
     /// `format`, a semantic annotation such as `uuid` or `date-time`.
     pub format: Option<String>,
     /// `contentEncoding`, an annotation naming how a string field encodes
@@ -149,6 +154,8 @@ impl Constraints {
             min_items: None,
             max_items: None,
             unique_items: None,
+            min_properties: None,
+            max_properties: None,
             format: None,
             content_encoding: None,
             content_media_type: None,
@@ -166,6 +173,8 @@ impl Constraints {
         min_items: u64 => "minItems",
         max_items: u64 => "maxItems",
         unique_items: bool => "uniqueItems",
+        min_properties: u64 => "minProperties",
+        max_properties: u64 => "maxProperties",
     );
 
     text_builders!(
@@ -227,6 +236,8 @@ impl Constraints {
             min_items,
             max_items,
             unique_items,
+            min_properties,
+            max_properties,
             format,
             content_encoding,
             content_media_type,
@@ -653,6 +664,25 @@ pub trait UniqueItems {
     fn has_unique_items(&self) -> Option<bool>;
 }
 
+/// A value `min_properties` and `max_properties` apply to.
+///
+/// A field of a type serde writes as an object but which is no map itself is
+/// described as one with `#[schema(as = BTreeMap<K, V>)]`: its check converts
+/// the value through `From<&F>`, or the function a `via = path` beside it
+/// names, and holds the map to the bound.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a map, so a property bound cannot apply to it",
+    label = "not a map",
+    note = "`min_properties` and `max_properties` apply to a `BTreeMap` or `HashMap`, and to an \
+            `Option`, `Nullable`, `Box` or `Arc` of one",
+    note = "or, on a `Schema` field whose serde form is a map, describe it as one with \
+            `#[schema(as = BTreeMap<K, V>)]`, converting through `From<&{Self}>` or `via = path`"
+)]
+pub trait Properties {
+    /// How many properties this object holds, or `None` where it is `null`.
+    fn property_count(&self) -> Option<usize>;
+}
+
 /// Emits [`Numeric`] for each primitive number.
 macro_rules! numeric {
     ($($ty:ty),+ $(,)?) => {
@@ -774,6 +804,18 @@ impl<T> UniqueItems for BTreeSet<T> {
     }
 }
 
+impl<K, V, S> Properties for HashMap<K, V, S> {
+    fn property_count(&self) -> Option<usize> {
+        Some(self.len())
+    }
+}
+
+impl<K, V> Properties for BTreeMap<K, V> {
+    fn property_count(&self) -> Option<usize> {
+        Some(self.len())
+    }
+}
+
 /// Emits each keyword trait for `Option` and `Nullable`, which hold no value
 /// when absent or `null`, and for the wrappers with no wire form of their own.
 macro_rules! through {
@@ -810,6 +852,7 @@ through!(
     Numeric::number -> f64,
     Items::item_count -> usize,
     UniqueItems::has_unique_items -> bool,
+    Properties::property_count -> usize,
 );
 
 impl<T: Textual> Textual for Option<T> {

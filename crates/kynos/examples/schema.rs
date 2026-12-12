@@ -148,6 +148,9 @@ struct Tier {
 /// emits none, because a vacuous constraint is noise.
 #[derive(Schema, Serialize, Deserialize)]
 struct Catalogue {
+    /// `max_properties` bounds how many entries a map holds, as `max_items`
+    /// bounds a list.
+    #[schema(max_properties = 10_000)]
     products: HashMap<Sku, Product>,
     pricing: HashMap<Sku, Pricing>,
 }

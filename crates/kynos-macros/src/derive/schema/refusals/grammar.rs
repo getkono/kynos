@@ -21,6 +21,9 @@ use crate::derive::schema::{
 /// Keys written alone, with no value.
 const FLAGS: &[&str] = &["unique_items", "open"];
 
+/// Keys bounding an object's members, which a flattened field does not own.
+const OBJECT_BOUNDS: &[&str] = &["min_properties", "max_properties"];
+
 /// Validates every `#[schema(...)]` in the input, before any code is emitted,
 /// so [`constraints`](crate::derive::schema::attributes::constraints) need not.
 pub(super) fn check_constraints(input: &DeriveInput, container: &Container) -> syn::Result<()> {
@@ -41,10 +44,21 @@ pub(super) fn check_constraints(input: &DeriveInput, container: &Container) -> s
             let mut keys =
                 Keys::new("is already set, and a field's `#[schema(...)]` takes each key once")
                     .except(|key| key == "as" || key == "via");
+            let flattened = is_flattened(field);
             for attr in &field.attrs {
                 if attr.path().is_ident("schema") {
                     attr.parse_nested_meta(|meta| {
                         keys.read(&meta.path)?;
+                        if flattened && OBJECT_BOUNDS.contains(&key_name(&meta.path).as_str()) {
+                            return Err(syn::Error::new(
+                                meta.path.span(),
+                                "a flattened field is no one object: serde writes its members \
+                                 into the object carrying it, which the parent's schema \
+                                 describes, so a bound on the field's own members would \
+                                 describe nothing. Bound a named field holding the map, or \
+                                 drop `#[serde(flatten)]`",
+                            ));
+                        }
                         check_constraint(&meta)
                     })?;
                 }
@@ -207,19 +221,7 @@ pub(super) fn check_constraint(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Re
 
     if COUNTS.contains(&name.as_str()) {
         let value: Expr = meta.value()?.parse()?;
-        let Some(literal) = as_literal(&value) else {
-            return Ok(());
-        };
-        return match &literal {
-            Lit::Int(value) => value.base10_parse::<u64>().map(|_| ()),
-            other => Err(syn::Error::new(
-                other.span(),
-                format!(
-                    "`{name}` takes a non-negative whole number: a literal, or a `const` \
-                     expression of a primitive integer type"
-                ),
-            )),
-        };
+        return as_literal(&value).map_or(Ok(()), |literal| check_count(&name, &literal));
     }
 
     if name == "pattern" {
@@ -252,11 +254,26 @@ pub(super) fn check_constraint(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Re
              `kynos::schema::constraints::Constraints`: `minimum`, `maximum`, \
              `exclusive_minimum`, `exclusive_maximum`, `multiple_of`, `min_length`, \
              `max_length`, `pattern`, `min_items`, `max_items`, `unique_items`, \
-             `content_encoding` and `content_media_type`; plus `open`, which says a flattened \
+             `min_properties`, `max_properties`, `content_encoding` and \
+             `content_media_type`; plus `open`, which says a flattened \
              field's members are not named, `as = T`, which describes a field as the type \
              `T`, and `via = path`, which names the function converting it into that `T`"
         ),
     ))
+}
+
+/// A count `name`'s literal value: a whole number within `u64`.
+fn check_count(name: &str, literal: &Lit) -> syn::Result<()> {
+    match literal {
+        Lit::Int(value) => value.base10_parse::<u64>().map(|_| ()),
+        other => Err(syn::Error::new(
+            other.span(),
+            format!(
+                "`{name}` takes a non-negative whole number: a literal, or a `const` expression \
+                 of a primitive integer type"
+            ),
+        )),
+    }
 }
 
 /// A numeric bound `name`'s literal value: a number, written in plain decimal, since

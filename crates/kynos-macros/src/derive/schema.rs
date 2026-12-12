@@ -15,6 +15,7 @@
 //!             | pattern = "<ECMA-262 regex>"      with the `pattern` feature
 //!             | min_items = <integer> | max_items = <integer>
 //!             | unique_items
+//!             | min_properties = <integer> | max_properties = <integer>
 //!             | content_encoding = "<RFC 4648 or RFC 2045 encoding>"
 //!             | content_media_type = "<RFC 9110 media type>"
 //! ```
@@ -81,7 +82,14 @@ const NUMERIC: &[&str] = &[
 ];
 
 /// Keys taking a non-negative count.
-const COUNTS: &[&str] = &["min_length", "max_length", "min_items", "max_items"];
+const COUNTS: &[&str] = &[
+    "min_length",
+    "max_length",
+    "min_items",
+    "max_items",
+    "min_properties",
+    "max_properties",
+];
 
 /// Keys taking a string JSON Schema reads as an annotation: described on a
 /// string field and asserted by nothing.

@@ -169,6 +169,10 @@ fn every_guided_diagnostic_has_a_snapshot() {
         ("ParamValue", "macros/query_params_object_field.stderr"),
         ("PathInput", "traits/path_input.stderr"),
         ("ProblemType", "traits/problem_type.stderr"),
+        (
+            "Properties",
+            "macros/schema_property_bound_on_an_array.stderr",
+        ),
         ("Provides", "antipattern/inject_without_provider.stderr"),
         ("Rangeable", "traits/rangeable.stderr"),
         ("RequestContent", "traits/request_content.stderr"),
