@@ -1167,9 +1167,11 @@ async fn refused_code<S: ShortCircuit + Send + 'static>(refuses: fn() -> S) -> V
 }
 
 /// Every refusal an interceptor Kynos ships answers with is rendered under
-/// the policy, which no source scan could tell from one that is not.
+/// the policy, which no source scan could tell from one that is not; so is
+/// the 412 an application's own interceptor may answer with.
 #[tokio::test]
 async fn every_refusal_kynos_ships_carries_the_members() {
+    use kynos::error::precondition::PreconditionFailed;
     use kynos::middleware::{
         csrf::CrossSite,
         limits::{
@@ -1194,6 +1196,7 @@ async fn every_refusal_kynos_ships_carries_the_members() {
         .await,
         refused_code(CrossSite::<()>::new).await,
         refused_code(UntrustedHost::<()>::new).await,
+        refused_code(PreconditionFailed::<()>::new).await,
     ];
     let mut expected = vec![
         "Refusal-413",
@@ -1204,6 +1207,7 @@ async fn every_refusal_kynos_ships_carries_the_members() {
         "Refusal-429",
         "Refusal-403",
         "Refusal-421",
+        "Refusal-412",
     ];
 
     #[cfg(feature = "compression")]

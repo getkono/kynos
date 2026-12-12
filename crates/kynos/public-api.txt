@@ -146,6 +146,39 @@ pub trait kynos::error::members::ProblemPolicy: 'static
 pub type kynos::error::members::ProblemPolicy::Members: kynos::schema::Schema + serde_core::ser::Serialize + 'static
 pub fn kynos::error::members::ProblemPolicy::identity(kynos::error::members::ProblemOrigin, http::status::StatusCode) -> core::option::Option<kynos::error::members::ProblemIdentity>
 pub fn kynos::error::members::ProblemPolicy::members(&kynos::error::members::ProblemCx<'_>) -> Self::Members
+pub mod kynos::error::precondition
+pub struct kynos::error::precondition::PreconditionFailed<T>
+impl<T> kynos::error::precondition::PreconditionFailed<T>
+pub const fn kynos::error::precondition::PreconditionFailed<T>::new() -> Self
+impl<T: kynos::error::problem::ProblemType> kynos::error::problem::IntoProblem for kynos::error::precondition::PreconditionFailed<T>
+pub fn kynos::error::precondition::PreconditionFailed<T>::into_problem(self) -> kynos::error::problem::Problem
+pub fn kynos::error::precondition::PreconditionFailed<T>::statuses() -> &'static [http::status::StatusCode]
+impl<T: kynos::error::problem::ProblemType> kynos::response::IntoResponse for kynos::error::precondition::PreconditionFailed<T>
+pub fn kynos::error::precondition::PreconditionFailed<T>::into_response(self) -> kynos::http::Response
+impl<T: kynos::error::problem::ProblemType> kynos::response::Responses for kynos::error::precondition::PreconditionFailed<T>
+pub fn kynos::error::precondition::PreconditionFailed<T>::responses(&mut kynos::schema::registry::Registry) -> kynos_openapi::model::response::Responses
+impl<T: kynos::error::problem::ProblemType> kynos::response::ShortCircuit for kynos::error::precondition::PreconditionFailed<T>
+pub const kynos::error::precondition::PreconditionFailed<T>::STATUSES: &'static [u16]
+impl<T> core::clone::Clone for kynos::error::precondition::PreconditionFailed<T>
+pub fn kynos::error::precondition::PreconditionFailed<T>::clone(&self) -> Self
+impl<T> core::cmp::Eq for kynos::error::precondition::PreconditionFailed<T>
+impl<T> core::cmp::PartialEq for kynos::error::precondition::PreconditionFailed<T>
+pub fn kynos::error::precondition::PreconditionFailed<T>::eq(&self, &Self) -> bool
+impl<T> core::default::Default for kynos::error::precondition::PreconditionFailed<T>
+pub fn kynos::error::precondition::PreconditionFailed<T>::default() -> Self
+impl<T> core::error::Error for kynos::error::precondition::PreconditionFailed<T>
+impl<T> core::fmt::Debug for kynos::error::precondition::PreconditionFailed<T>
+pub fn kynos::error::precondition::PreconditionFailed<T>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl<T> core::fmt::Display for kynos::error::precondition::PreconditionFailed<T>
+pub fn kynos::error::precondition::PreconditionFailed<T>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl<T> core::marker::Copy for kynos::error::precondition::PreconditionFailed<T>
+impl<T> core::marker::Freeze for kynos::error::precondition::PreconditionFailed<T>
+impl<T> core::marker::Send for kynos::error::precondition::PreconditionFailed<T>
+impl<T> core::marker::Sync for kynos::error::precondition::PreconditionFailed<T>
+impl<T> core::marker::Unpin for kynos::error::precondition::PreconditionFailed<T>
+impl<T> core::marker::UnsafeUnpin for kynos::error::precondition::PreconditionFailed<T>
+impl<T> core::panic::unwind_safe::RefUnwindSafe for kynos::error::precondition::PreconditionFailed<T>
+impl<T> core::panic::unwind_safe::UnwindSafe for kynos::error::precondition::PreconditionFailed<T>
 pub mod kynos::error::problem
 #[non_exhaustive] pub struct kynos::error::problem::PointerError
 pub kynos::error::problem::PointerError::detail: alloc::string::String
@@ -253,6 +286,9 @@ pub fn kynos::error::rejection::RangeRejection::statuses() -> &'static [http::st
 impl<T: kynos::error::problem::ProblemType, U: kynos::error::problem::ProblemType> kynos::error::problem::IntoProblem for kynos::middleware::limits::body_size::BodyRefused<T, U>
 pub fn kynos::middleware::limits::body_size::BodyRefused<T, U>::into_problem(self) -> kynos::error::problem::Problem
 pub fn kynos::middleware::limits::body_size::BodyRefused<T, U>::statuses() -> &'static [http::status::StatusCode]
+impl<T: kynos::error::problem::ProblemType> kynos::error::problem::IntoProblem for kynos::error::precondition::PreconditionFailed<T>
+pub fn kynos::error::precondition::PreconditionFailed<T>::into_problem(self) -> kynos::error::problem::Problem
+pub fn kynos::error::precondition::PreconditionFailed<T>::statuses() -> &'static [http::status::StatusCode]
 impl<T: kynos::error::problem::ProblemType> kynos::error::problem::IntoProblem for kynos::middleware::compression::NotAcceptable<T>
 pub fn kynos::middleware::compression::NotAcceptable<T>::into_problem(self) -> kynos::error::problem::Problem
 pub fn kynos::middleware::compression::NotAcceptable<T>::statuses() -> &'static [http::status::StatusCode]
@@ -8703,6 +8739,8 @@ impl<T, H> kynos::response::IntoResponse for kynos::response::headers::WithHeade
 pub fn kynos::response::headers::WithHeaders<T, H>::into_response(self) -> kynos::http::Response
 impl<T: kynos::error::problem::ProblemType, U: kynos::error::problem::ProblemType> kynos::response::IntoResponse for kynos::middleware::limits::body_size::BodyRefused<T, U>
 pub fn kynos::middleware::limits::body_size::BodyRefused<T, U>::into_response(self) -> kynos::http::Response
+impl<T: kynos::error::problem::ProblemType> kynos::response::IntoResponse for kynos::error::precondition::PreconditionFailed<T>
+pub fn kynos::error::precondition::PreconditionFailed<T>::into_response(self) -> kynos::http::Response
 impl<T: kynos::error::problem::ProblemType> kynos::response::IntoResponse for kynos::middleware::compression::NotAcceptable<T>
 pub fn kynos::middleware::compression::NotAcceptable<T>::into_response(self) -> kynos::http::Response
 impl<T: kynos::error::problem::ProblemType> kynos::response::IntoResponse for kynos::middleware::csrf::CrossSite<T>
@@ -8803,6 +8841,8 @@ impl<T, H> kynos::response::Responses for kynos::response::headers::WithHeaders<
 pub fn kynos::response::headers::WithHeaders<T, H>::responses(&mut kynos::schema::registry::Registry) -> kynos_openapi::model::response::Responses
 impl<T: kynos::error::problem::ProblemType, U: kynos::error::problem::ProblemType> kynos::response::Responses for kynos::middleware::limits::body_size::BodyRefused<T, U>
 pub fn kynos::middleware::limits::body_size::BodyRefused<T, U>::responses(&mut kynos::schema::registry::Registry) -> kynos_openapi::model::response::Responses
+impl<T: kynos::error::problem::ProblemType> kynos::response::Responses for kynos::error::precondition::PreconditionFailed<T>
+pub fn kynos::error::precondition::PreconditionFailed<T>::responses(&mut kynos::schema::registry::Registry) -> kynos_openapi::model::response::Responses
 impl<T: kynos::error::problem::ProblemType> kynos::response::Responses for kynos::middleware::compression::NotAcceptable<T>
 pub fn kynos::middleware::compression::NotAcceptable<T>::responses(&mut kynos::schema::registry::Registry) -> kynos_openapi::model::response::Responses
 impl<T: kynos::error::problem::ProblemType> kynos::response::Responses for kynos::middleware::csrf::CrossSite<T>
@@ -8853,6 +8893,8 @@ impl kynos::response::ShortCircuit for kynos::middleware::conditional::NotModifi
 pub const kynos::middleware::conditional::NotModified::STATUSES: &'static [u16]
 impl<T: kynos::error::problem::ProblemType, U: kynos::error::problem::ProblemType> kynos::response::ShortCircuit for kynos::middleware::limits::body_size::BodyRefused<T, U>
 pub const kynos::middleware::limits::body_size::BodyRefused<T, U>::STATUSES: &'static [u16]
+impl<T: kynos::error::problem::ProblemType> kynos::response::ShortCircuit for kynos::error::precondition::PreconditionFailed<T>
+pub const kynos::error::precondition::PreconditionFailed<T>::STATUSES: &'static [u16]
 impl<T: kynos::error::problem::ProblemType> kynos::response::ShortCircuit for kynos::middleware::compression::NotAcceptable<T>
 pub const kynos::middleware::compression::NotAcceptable<T>::STATUSES: &'static [u16]
 impl<T: kynos::error::problem::ProblemType> kynos::response::ShortCircuit for kynos::middleware::csrf::CrossSite<T>
