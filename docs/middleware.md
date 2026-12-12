@@ -102,6 +102,9 @@ against
   [`Endpoints`](../crates/kynos/src/router/endpoint/set.rs) rather than kept by
   `from_routes`.
 
+Two rate limits sending the same 429 with the same fields are the one pair
+neither refuses, under [Two limits on one route](#two-limits-on-one-route).
+
 [What the compile-time check cannot see](#what-the-compile-time-check-cannot-see)
 says why, and what a hand-written `Endpoint` leaves unchecked. Below, two
 interceptors being *refused* on one operation means whichever of the two
@@ -735,6 +738,29 @@ another's `partition` or `check` and returns `AdmittedReads::none()` rather
 than what that one reads, as a closure key calling one does, and an
 application interceptor wrapping a `RateLimit`, whose hidden item it cannot
 forward.
+
+### Two limits on one route
+
+A per-account limit runs after `guard_first`, so a request whose credential
+the guard refuses never reaches it, and a client guessing tokens is never
+counted. A per-client limit mounted before `guard_first` counts it, so a route
+wants both, and both may cover it.
+
+- **Only where nothing tells them apart.** Two `RateLimit`s of one spelling
+  naming one problem type answer the same 429 with the same fields, so the
+  collision check exempts the pair, through a hidden `Interceptor` item only
+  `RateLimit` can fill. Two differing in either still collide: a consumer
+  meeting the 429 could not tell which limiter's type or fields it reads.
+- **The response reports one limiter, whole.** A 429 carries the refusing
+  limiter's fields, since that is the limit the client waits on. A success
+  carries the allowance leaving the client least, by the fewest requests its
+  fields report, and the inner limiter's of two that tie. Fields from two
+  limiters are never mixed: the `X-` triple has room for one limit, and a
+  structured field merged from both could name one quota twice. A handler's
+  `spend` refusal, below, is a refusal like any other, so a mounted limiter
+  carries its fields on too.
+- **Declared once.** Both declare the same 429 and the same fields, so the
+  operation's description is the one a single limiter gives it.
 
 ### Spending from a handler
 

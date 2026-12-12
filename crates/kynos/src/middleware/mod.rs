@@ -285,6 +285,17 @@ pub trait Interceptor<C: Sync + 'static>: Send + Sync + 'static {
     #[doc(hidden)]
     const __SETS_BODY_LIMIT: bool = false;
 
+    /// Not part of the API: the refusal this interceptor shares with any
+    /// other naming the same one, which the collision check then lets cover
+    /// an operation beside it.
+    ///
+    /// Only a [`RateLimit`](rate_limit::RateLimit) names one, and only this
+    /// crate can make one: two limiters of one spelling and one problem type
+    /// answer the same 429 with the same fields, and the response sent
+    /// carries the refusing limiter's fields, or the tightest allowance.
+    #[doc(hidden)]
+    const __SHARES_REFUSAL: Option<crate::__private::SharedRefusal> = None;
+
     /// Not part of the API: every guard whose admission this interceptor
     /// keys on, each of which the router refuses to build unless a scope's
     /// `guard_first` runs that guard ahead of it.
@@ -612,6 +623,15 @@ impl<H> Continued<H> {
     /// Unwraps into the response, for the machinery that writes it.
     pub(crate) fn into_response(self) -> Response {
         self.response
+    }
+
+    /// Hands a response on under group `G`, which it already carries.
+    ///
+    /// Only for fields an interceptor beneath wrote, of the group this one
+    /// adds, which the collision check lets two interceptors share only
+    /// where their [`Interceptor::__SHARES_REFUSAL`] agree.
+    pub(crate) fn keeping<G: EncodeHeaders>(self) -> Continued<G> {
+        self.retag()
     }
 
     /// Hands a response on under group `G` without writing it.

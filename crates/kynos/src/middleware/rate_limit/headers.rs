@@ -3,14 +3,17 @@
 //! The header groups themselves. What a *refusal* answers with is
 //! [`refusal`](super::refusal), which reads these groups to build its 429.
 
-use std::time::Duration;
+use std::{marker::PhantomData, time::Duration};
 
 use kynos_openapi::model::schema::types::SchemaType;
 
 use crate::{
     extract::params::header::{EncodeHeaders, HeaderParams, UnencodableHeader},
     http::{self, whole_seconds},
-    middleware::rate_limit::decision::{QuotaPolicy, ServiceLimit},
+    middleware::{
+        Continued,
+        rate_limit::decision::{QuotaPolicy, ServiceLimit},
+    },
     schema::registry::Registry,
 };
 
@@ -235,6 +238,78 @@ fn render_policies(policies: &[QuotaPolicy]) -> Option<http::HeaderValue> {
         .collect();
 
     http::join_names(rendered.iter().map(String::as_str))
+}
+
+impl super::sealed::Reports for RateLimitHeaders {
+    fn remaining(&self) -> Option<u64> {
+        Some(self.remaining)
+    }
+}
+
+impl super::sealed::Reports for RateLimitFields {
+    fn remaining(&self) -> Option<u64> {
+        self.limits.iter().map(|limit| limit.remaining).min()
+    }
+}
+
+/// The response extension beside group `G`'s fields: what the limiter that
+/// wrote them reported, which a refusal reports as nothing left.
+///
+/// A limiter outside the one that wrote them, or outside a handler's `spend`
+/// refusal, reads it to decide whose fields it carries on.
+pub(super) struct Reported<G> {
+    /// What [`Reports::remaining`](super::sealed::Reports::remaining) said.
+    remaining: Option<u64>,
+    /// Keys the extension by group, so one spelling never reads another's.
+    _group: PhantomData<fn() -> G>,
+}
+
+impl<G> Reported<G> {
+    /// What a limiter reporting `remaining` wrote.
+    pub(super) fn new(remaining: Option<u64>) -> Self {
+        Self {
+            remaining,
+            _group: PhantomData,
+        }
+    }
+}
+
+// Written out because `#[derive]` would bound the phantom `G`.
+impl<G> Clone for Reported<G> {
+    fn clone(&self) -> Self {
+        Self::new(self.remaining)
+    }
+}
+
+/// Attaches `fields` to what came back, unless a limiter beneath already
+/// wrote fields of the same group reporting as little or less left: its
+/// refusal, which reports nothing left, or a tighter allowance.
+///
+/// The fields carried on are the refusing limiter's on a 429, and the tightest
+/// allowance on a success. Of two reporting the same, the one beneath is kept.
+pub(super) fn attach<G>(mut continued: Continued, fields: G) -> Continued<G>
+where
+    G: EncodeHeaders + super::sealed::Reports + 'static,
+{
+    let ours = fields.remaining();
+    let Some(beneath) = continued.extensions().get::<Reported<G>>().cloned() else {
+        continued.insert_extension(Reported::<G>::new(ours));
+        return continued.with_headers(fields);
+    };
+
+    if beneath
+        .remaining
+        .is_some_and(|theirs| ours.is_none_or(|ours| theirs <= ours))
+    {
+        return continued.keeping();
+    }
+
+    // A field the group leaves out here must not survive from the one beneath.
+    for &name in G::NAMES {
+        continued.remove_declared::<G>(&http::HeaderName::from_static(name));
+    }
+    continued.insert_extension(Reported::<G>::new(ours));
+    continued.with_headers(fields)
 }
 
 /// RFC 9651 section 3.3.1's largest `sf-integer`; a parser rejects the whole

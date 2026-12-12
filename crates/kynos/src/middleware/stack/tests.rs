@@ -5,6 +5,7 @@ use super::{
     unscoped,
 };
 use crate::{
+    __private::SharedRefusal,
     http::Request,
     middleware::{Continued, Interceptor, Next, catch_panic::Propagate},
     router::{
@@ -182,7 +183,71 @@ fn declared(adds: &'static [&'static str], statuses: &'static [u16]) -> Declared
         name: "test",
         adds,
         statuses,
+        shares: None,
     }
+}
+
+/// What `declared` would read off a rate limiter writing `fields` and
+/// refusing under `problem_type`.
+fn limiter(fields: &'static [&'static str], problem_type: Option<&'static str>) -> Declared {
+    Declared {
+        shares: Some(SharedRefusal::new(fields, problem_type)),
+        ..declared(fields, &[429])
+    }
+}
+
+/// Two limiters sharing a refusal claim nothing apart: the same fields, in
+/// any case, and the same problem type, `about:blank` being none. Differing in
+/// either, they overlap as any two interceptors would.
+#[test]
+fn two_limiters_overlap_only_where_their_refusals_differ() {
+    const LEGACY: &[&str] = &["x-ratelimit-limit", "x-ratelimit-remaining"];
+    const SHOUTED: &[&str] = &["X-RateLimit-Limit", "X-RateLimit-Remaining"];
+    const STRUCTURED: &[&str] = &["ratelimit", "ratelimit-policy"];
+    const THROTTLED: Option<&str> = Some("https://errors.example.com/throttled");
+
+    for (left, right) in [
+        (limiter(LEGACY, None), limiter(LEGACY, None)),
+        (limiter(LEGACY, None), limiter(SHOUTED, None)),
+        (limiter(LEGACY, None), limiter(LEGACY, Some("about:blank"))),
+        (limiter(LEGACY, THROTTLED), limiter(LEGACY, THROTTLED)),
+    ] {
+        assert_eq!(left.overlap(&right), None, "{left:?} and {right:?}");
+    }
+
+    assert_eq!(
+        limiter(LEGACY, THROTTLED).overlap(&limiter(LEGACY, None)),
+        Some(Overlap::Header("x-ratelimit-limit".to_owned()))
+    );
+    assert_eq!(
+        limiter(LEGACY, None).overlap(&limiter(LEGACY, THROTTLED)),
+        Some(Overlap::Header("x-ratelimit-limit".to_owned()))
+    );
+    // As long as the other, so only the bytes tell them apart.
+    assert_eq!(
+        limiter(LEGACY, THROTTLED).overlap(&limiter(
+            LEGACY,
+            Some("https://errors.example.com/throttlex")
+        )),
+        Some(Overlap::Header("x-ratelimit-limit".to_owned()))
+    );
+    assert_eq!(
+        limiter(LEGACY, None).overlap(&limiter(LEGACY, Some("about:blanc"))),
+        Some(Overlap::Header("x-ratelimit-limit".to_owned()))
+    );
+    assert_eq!(
+        limiter(LEGACY, None).overlap(&limiter(STRUCTURED, None)),
+        Some(Overlap::Status(429))
+    );
+    assert_eq!(
+        limiter(LEGACY, None).overlap(&limiter(&LEGACY[..1], None)),
+        Some(Overlap::Header("x-ratelimit-limit".to_owned()))
+    );
+    // A limiter's refusal is shared with limiters alone.
+    assert_eq!(
+        limiter(LEGACY, None).overlap(&declared(LEGACY, &[])),
+        Some(Overlap::Header("x-ratelimit-limit".to_owned()))
+    );
 }
 
 /// The run-time half of the rule `CompatibleWith` asserts: a shared response

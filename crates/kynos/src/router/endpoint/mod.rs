@@ -62,16 +62,21 @@ pub trait Endpoint<C>: Send + Sync + 'static {
     }
 
     /// Hands each interceptor this operation holds itself to `each`, outermost
-    /// first: its type name, the response headers it adds and the statuses it
-    /// short-circuits with, which the router compares against the scopes
-    /// enclosing it.
+    /// first: its type name, the response headers it adds, the statuses it
+    /// short-circuits with and the refusal it shares, which the router
+    /// compares against the scopes enclosing it.
     ///
     /// Not part of the stable API, as
     /// [`__unhonourable_interceptor`](Endpoint::__unhonourable_interceptor).
     #[doc(hidden)]
     fn __declare_interceptors(
         &self,
-        _each: &mut dyn FnMut(&'static str, &'static [&'static str], &'static [u16]),
+        _each: &mut dyn FnMut(
+            &'static str,
+            &'static [&'static str],
+            &'static [u16],
+            Option<crate::__private::SharedRefusal>,
+        ),
     ) {
     }
 
@@ -292,11 +297,12 @@ impl<C: Send + Sync + 'static, E: Endpoint<C>> DynEndpoint<C> for E {
 
     fn declared_interceptors(&self) -> Vec<Declared> {
         let mut declared = Vec::new();
-        Endpoint::__declare_interceptors(self, &mut |name, adds, statuses| {
+        Endpoint::__declare_interceptors(self, &mut |name, adds, statuses, shares| {
             declared.push(Declared {
                 name,
                 adds,
                 statuses,
+                shares,
             });
         });
         declared

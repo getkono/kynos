@@ -21,6 +21,11 @@
 //! [`Interceptor::Reads`] answers when its headers fail to decode: that status
 //! is never compared, since it is the one a handler's own extractors share.
 //!
+//! Nor do two [`RateLimit`](crate::middleware::rate_limit::RateLimit)s of one
+//! spelling naming one problem type collide: they answer the same 429 with
+//! the same fields, so a consumer has nothing to tell apart, and the response
+//! sent reports the limiter that refused it, or the tightest allowance.
+//!
 //! Two interceptors are compared only where the methods they cover overlap. A
 //! [`When<M, N>`](When) covers the methods its [`MethodSet`] `M` names, and
 //! every other interceptor covers all of them, so two scoped to disjoint sets
@@ -31,6 +36,7 @@
 use std::{future::Future, marker::PhantomData};
 
 use crate::{
+    __private::SharedRefusal,
     extract::params::header::HeaderParams,
     http::{Request, header_name_eq},
     middleware::{Continued, Covers, Interceptor, Next, Placement, catch_panic::PanicPolicy},
@@ -101,6 +107,8 @@ where
     const READS_BODY: bool = N::READS_BODY;
 
     const __METHODS: Methods = M::METHODS;
+
+    const __SHARES_REFUSAL: Option<SharedRefusal> = N::__SHARES_REFUSAL;
 
     fn intercept(
         &self,
@@ -343,6 +351,8 @@ pub(crate) struct Declared {
     pub(crate) adds: &'static [&'static str],
     /// The statuses it short-circuits with.
     pub(crate) statuses: &'static [u16],
+    /// The refusal it shares with any other naming the same one.
+    pub(crate) shares: Option<SharedRefusal>,
 }
 
 impl Declared {
@@ -356,13 +366,18 @@ impl Declared {
             name: std::any::type_name::<N>(),
             adds: <N::Adds as HeaderParams>::NAMES,
             statuses: <N::Short as ShortCircuit>::STATUSES,
+            shares: N::__SHARES_REFUSAL,
         }
     }
 
     /// The first thing this and `other` both claim, the response header
     /// before the status, as [`CompatibleWith`] asserts them; `None` where they
-    /// compose.
+    /// compose, which they also do where both share one refusal.
     pub(crate) fn overlap(&self, other: &Self) -> Option<Overlap> {
+        if share_a_refusal(self.shares, other.shares) {
+            return None;
+        }
+
         if let Some(header) = self
             .adds
             .iter()
@@ -375,6 +390,19 @@ impl Declared {
             .iter()
             .find(|status| !statuses_disjoint(&[**status], other.statuses))
             .map(|status| Overlap::Status(*status))
+    }
+}
+
+/// Whether two interceptors name the same shared refusal, which every
+/// response header and status they claim then is.
+#[must_use]
+pub(crate) const fn share_a_refusal(
+    left: Option<SharedRefusal>,
+    right: Option<SharedRefusal>,
+) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.same(right),
+        _ => false,
     }
 }
 
@@ -416,8 +444,11 @@ where
     T: CompatibleWith<N, C>,
 {
     const CHECK: () = {
-        // Disjoint methods cover no operation in common.
-        if N::__METHODS.overlaps(H::__METHODS) {
+        // Disjoint methods cover no operation in common, and two sharing a
+        // refusal claim everything they claim together.
+        if N::__METHODS.overlaps(H::__METHODS)
+            && !share_a_refusal(N::__SHARES_REFUSAL, H::__SHARES_REFUSAL)
+        {
             assert!(
                 header_names_disjoint(
                     <N::Adds as HeaderParams>::NAMES,

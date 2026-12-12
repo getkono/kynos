@@ -21,7 +21,7 @@ use kynos::{
     middleware::catch_panic::PanicPolicy,
     middleware::rate_limit::{
         RateLimit,
-        decision::{Decision, QuotaPolicy, RateLimitPolicy},
+        decision::{Decision, QuotaPolicy, QuotaUnit, RateLimitPolicy},
         key::{
             AdmittedReads, And, ByClientAddress, ByHandler, ByHeader, ByPeerAddress, ByPrincipal,
             ByRoute, RateLimitKey, Shared,
@@ -1452,5 +1452,298 @@ async fn a_policy_kynos_does_not_ship_reaches_the_wire() {
     assert_eq!(
         refused.field("ratelimit").as_deref(),
         Some("\"burst\";r=0;t=2")
+    );
+}
+
+// --- Two limiters on one route ----------------------------------------------
+//
+// Two limiters of one spelling naming one problem type answer the same 429 with
+// the same fields, so the collision check lets both cover an operation. What a
+// response then carries is decided here: the refusing limiter's fields on a
+// 429, and the tightest allowance on a success.
+
+/// A limiter answering from `answers`, advertising `advertised`.
+fn scripted(
+    answers: Vec<kynos::middleware::rate_limit::decision::Decision>,
+    advertised: Vec<QuotaPolicy>,
+) -> RateLimit<Scripted> {
+    RateLimit::new(Scripted {
+        answers: Mutex::new(answers.into_iter()),
+        advertised,
+    })
+}
+
+/// One limit, named `name`, of ten with `remaining` left.
+fn of_ten(
+    name: &'static str,
+    remaining: u64,
+) -> kynos::middleware::rate_limit::decision::ServiceLimit {
+    kynos::middleware::rate_limit::decision::ServiceLimit::new(
+        name,
+        10,
+        remaining,
+        Duration::from_secs(2),
+    )
+}
+
+/// The triple a response carries: limit, remaining, and `Retry-After`.
+fn triple(reply: &support::Reply) -> [Option<String>; 3] {
+    [
+        reply.field("x-ratelimit-limit"),
+        reply.field("x-ratelimit-remaining"),
+        reply.field("retry-after"),
+    ]
+}
+
+/// The outer limiter's allowance replaces the inner one's only where it leaves
+/// less; either one's refusal is the 429 sent, carrying its own fields; and a
+/// request the outer one refuses never reaches the inner one, whose script
+/// would run out.
+#[tokio::test]
+async fn two_limiters_report_the_refusal_or_the_tightest_allowance() {
+    let quota = |limit: u64, remaining| {
+        kynos::middleware::rate_limit::decision::ServiceLimit::new(
+            "fixed",
+            limit,
+            remaining,
+            Duration::from_secs(2),
+        )
+    };
+    let outer = scripted(
+        vec![
+            Decision::allow(quota(10, 7)),
+            Decision::allow(quota(10, 3)),
+            Decision::allow(quota(10, 2)),
+            Decision::deny(Duration::from_secs(9), quota(10, 0)),
+        ],
+        Vec::new(),
+    );
+    let inner = scripted(
+        vec![
+            Decision::allow(quota(5, 4)),
+            Decision::allow(quota(5, 4)),
+            Decision::deny(Duration::from_secs(7), quota(5, 0)),
+        ],
+        Vec::new(),
+    );
+    let service = Router::<()>::new()
+        .intercept(outer)
+        .group(
+            Group::new("/")
+                .intercept(inner)
+                .mount(kynos::routes![counted]),
+        )
+        .build(())
+        .expect("a describable router");
+
+    let mut replies = Vec::new();
+    for _ in 0..4 {
+        replies.push(get(&service, "/counted").call().await);
+    }
+    let some = |value: &str| Some(value.to_owned());
+
+    assert_eq!(replies[0].status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        triple(&replies[0]),
+        [some("5"), some("4"), None],
+        "the inner limit is tighter"
+    );
+    assert_eq!(replies[1].status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        triple(&replies[1]),
+        [some("10"), some("3"), None],
+        "the outer limit is tighter"
+    );
+    assert_eq!(replies[2].status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        triple(&replies[2]),
+        [some("5"), some("0"), some("7")],
+        "the inner limit refused"
+    );
+    assert_eq!(replies[3].status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        triple(&replies[3]),
+        [some("10"), some("0"), some("9")],
+        "the outer limit refused"
+    );
+}
+
+/// In the draft's spelling the fields name their limit, so a tie is seen to
+/// keep the inner limiter's, and an outer allowance advertising no policy is
+/// seen to leave no `RateLimit-Policy` of the inner one's behind it.
+#[tokio::test]
+async fn two_structured_limiters_carry_one_limiters_fields_whole() {
+    let policy =
+        |name| QuotaPolicy::new(name, 10, Some(Duration::from_secs(2)), QuotaUnit::Requests);
+    let outer = scripted(
+        vec![
+            Decision::allow(of_ten("outer", 4)),
+            Decision::allow(of_ten("outer", 1)),
+        ],
+        Vec::new(),
+    )
+    .standard_fields();
+    let inner = scripted(
+        vec![
+            Decision::allow(of_ten("inner", 4)),
+            Decision::allow(of_ten("inner", 4)),
+        ],
+        vec![policy("inner")],
+    )
+    .standard_fields();
+    let service = Router::<()>::new()
+        .mount(kynos::routes![counted])
+        .intercept(outer)
+        .intercept(inner)
+        .build(())
+        .expect("a describable router");
+
+    let tied = get(&service, "/counted").call().await;
+    assert_eq!(
+        tied.field("ratelimit").as_deref(),
+        Some("\"inner\";r=4;t=2")
+    );
+    assert_eq!(
+        tied.field("ratelimit-policy").as_deref(),
+        Some("\"inner\";q=10;w=2")
+    );
+
+    let tighter = get(&service, "/counted").call().await;
+    assert_eq!(
+        tighter.field("ratelimit").as_deref(),
+        Some("\"outer\";r=1;t=2")
+    );
+    assert_eq!(tighter.field("ratelimit-policy"), None);
+}
+
+/// A route under two limiters declares exactly what it declares under one:
+/// one 429, and one set of fields on its success.
+#[test]
+fn two_limiters_sharing_a_refusal_declare_it_once() {
+    /// A named type, which narrows the 429's schema to it.
+    struct Throttled;
+
+    impl kynos::error::problem::ProblemType for Throttled {
+        const TYPE_URI: Option<&'static str> = Some("https://errors.example.com/throttled");
+    }
+
+    let limit = || {
+        RateLimit::new(Quotas::new(shared(), Counters::default()).quota(Quota::new(
+            "fixed",
+            3,
+            Duration::from_secs(600),
+        )))
+        .standard_fields()
+        .problem_type::<Throttled>()
+    };
+    let responses = |document: kynos::Result<kynos::openapi::Document>| {
+        serde_json::to_value(document.expect("a describable router"))
+            .expect("a serializable document")["paths"]["/counted"]["get"]["responses"]
+            .clone()
+    };
+
+    let once = responses(
+        Router::<()>::new()
+            .mount(kynos::routes![counted])
+            .intercept(limit())
+            .openapi(),
+    );
+    let twice = responses(
+        Router::<()>::new()
+            .intercept(limit())
+            .group(
+                Group::new("/")
+                    .intercept(limit())
+                    .mount(kynos::routes![counted]),
+            )
+            .openapi(),
+    );
+
+    assert!(once["429"].to_string().contains("throttled"), "{once}");
+    assert_eq!(twice, once);
+}
+
+/// A handler's own refusal is a refusal like a limiter's, so a mounted limiter
+/// allowing the request carries the handler's fields on rather than its own.
+#[tokio::test]
+async fn a_mounted_limiter_carries_a_handler_refusal_on() {
+    let limit = Arc::new(ChallengeLimit::new(
+        Quotas::new(ByHandler, Counters::default()).quota(Quota::new(
+            "challenge",
+            1,
+            Duration::from_secs(600),
+        )),
+    ));
+    let service = Router::<Arc<ChallengeLimit>>::new()
+        .mount(kynos::routes![challenge])
+        .intercept(scripted(
+            vec![
+                Decision::allow(of_ten("mounted", 9)),
+                Decision::allow(of_ten("mounted", 8)),
+            ],
+            Vec::new(),
+        ))
+        .build(limit)
+        .expect("a describable router");
+    let call = || {
+        post(&service, "/auth/challenge")
+            .header("content-type", "application/json")
+            .body(r#"{"username":"alice"}"#)
+            .call()
+    };
+
+    let allowed = call().await;
+    assert_eq!(allowed.status, StatusCode::NO_CONTENT);
+    assert_eq!(allowed.field("x-ratelimit-limit").as_deref(), Some("10"));
+
+    let refused = call().await;
+    assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(refused.field("x-ratelimit-limit").as_deref(), Some("1"));
+    assert_eq!(refused.field("x-ratelimit-remaining").as_deref(), Some("0"));
+}
+
+/// The setup two limiters are for: one keyed on the client ahead of the guard,
+/// so a credential the guard refuses still spends it, and one keyed on the
+/// account the guard admitted.
+#[tokio::test]
+async fn a_client_limit_ahead_of_the_guard_counts_what_the_guard_refuses() {
+    let service = Router::<Accounts>::new()
+        .intercept(RateLimit::new(
+            Quotas::new(ByPeerAddress, Counters::default()).quota(Quota::new(
+                "client",
+                3,
+                Duration::from_secs(600),
+            )),
+        ))
+        .guard_first()
+        .intercept(per_account())
+        .mount(kynos::routes![publish])
+        .build(Accounts::default())
+        .expect("a describable router");
+
+    let call = |token: Option<&'static str>| {
+        let request = post(&service, "/bundles");
+        async move {
+            match token {
+                Some(token) => request.header("authorization", &format!("Bearer {token}")),
+                None => request,
+            }
+            .call()
+            .await
+            .status
+        }
+    };
+
+    assert_eq!(call(Some("alice")).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        call(Some("alice")).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the account limit refused"
+    );
+    assert_eq!(call(None).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        call(Some("bob")).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the refused credential spent the client's last request"
     );
 }

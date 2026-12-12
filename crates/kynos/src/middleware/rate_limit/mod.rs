@@ -34,8 +34,9 @@ use crate::middleware::rate_limit::{
     store::RateLimitStore,
 };
 use crate::{
+    __private::SharedRefusal,
     error::problem::ProblemType,
-    extract::params::header::EncodeHeaders,
+    extract::params::header::{EncodeHeaders, HeaderParams},
     http,
     middleware::{Continued, Interceptor, Next},
     response::ShortCircuit,
@@ -43,6 +44,12 @@ use crate::{
 
 mod sealed {
     pub trait Sealed {}
+
+    /// What a spelling's fields report, for a limiter outside them to compare.
+    pub trait Reports {
+        /// The fewest requests the fields leave, `None` where they name none.
+        fn remaining(&self) -> Option<u64>;
+    }
 }
 
 /// Which spelling of the rate-limit fields a limiter emits.
@@ -51,7 +58,7 @@ mod sealed {
 /// `T` is the problem type a refusal carries, independent of the spelling.
 pub trait RateLimitSpelling<T: ProblemType>: sealed::Sealed + Send + Sync + 'static {
     /// The group a forwarded response carries.
-    type Headers: EncodeHeaders;
+    type Headers: EncodeHeaders + sealed::Reports;
     /// What a refusal answers with.
     type Denied: ShortCircuit;
 
@@ -351,6 +358,11 @@ where
 
     const READS_BODY: bool = false;
 
+    const __SHARES_REFUSAL: Option<SharedRefusal> = Some(SharedRefusal::new(
+        <D::Headers as HeaderParams>::NAMES,
+        T::TYPE_URI,
+    ));
+
     fn __reads_admitted(&self) -> Vec<crate::__private::GuardType> {
         self.policy.reads_admitted().guards
     }
@@ -372,10 +384,10 @@ where
 
         let policies = self.policy.advertised();
         match self.policy.check(&request, route, context).await {
-            Decision::Allow(allowance) => Ok(next
-                .run(request)
-                .await
-                .with_headers(D::allow(&allowance.limits, policies))),
+            Decision::Allow(allowance) => Ok(headers::attach(
+                next.run(request).await,
+                D::allow(&allowance.limits, policies),
+            )),
             Decision::Deny(denial) => Err(D::deny(denial.retry_after, &denial.limits, policies)),
         }
     }

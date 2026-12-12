@@ -46,6 +46,10 @@
 //!   and refuses with the same 429 the mounted one does, through a transparent
 //!   variant that declares it. A limit keyed on the signed-in account would be
 //!   `key::ByPrincipal` instead, mounted after `guard_first`.
+//! * **Two limiters can cover one route.** The render also has a ceiling
+//!   across every client, from a group. It names the per-client limiter's
+//!   spelling and problem type, so both answer one 429 and the route declares
+//!   it once.
 
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
@@ -140,7 +144,7 @@ async fn reports() -> NoContent {
     NoContent
 }
 
-/// An expensive write, under a tighter limit of its own.
+/// An expensive write, under a service-wide limit as well as the per-client one.
 #[kynos::post("/reports/render")]
 async fn render() -> NoContent {
     NoContent
@@ -225,7 +229,23 @@ async fn main() -> kynos::Result<()> {
             // branch on `type` rather than on the status code alone.
             .problem_type::<Throttled>(),
         )
-        .mount(kynos::routes![reports, render, challenge]);
+        .mount(kynos::routes![reports, challenge])
+        // A second limit on the expensive write, across every client. It
+        // shares the per-client limiter's spelling and problem type, so the
+        // two answer one 429, and a response reports the one that refused it
+        // or the one leaving the client least.
+        .group(
+            Group::new("/")
+                .intercept(
+                    RateLimit::new(
+                        Quotas::new(ByRoute, MokaCounters::new())
+                            .quota(Quota::per_second("render", 50)),
+                    )
+                    .standard_fields()
+                    .problem_type::<Throttled>(),
+                )
+                .mount(kynos::routes![render]),
+        );
 
     println!("{}", router.openapi()?.to_json()?);
 

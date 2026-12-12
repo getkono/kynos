@@ -10,9 +10,9 @@
 //!
 //! `fuzz` is the one module no expansion names: the `fuzz/` crate's way into
 //! parsers that have no public path, present only in a `cargo fuzz` build.
-//! [`Refusing`], [`GuardType`] and [`AdmittedReader`] are the items no
-//! expansion names: the argument or the answer of a hidden trait method, which
-//! a public trait's signature must name.
+//! [`Refusing`], [`GuardType`], [`SharedRefusal`] and [`AdmittedReader`] are
+//! the items no expansion names: the argument or the answer of a hidden trait
+//! item, which a public trait's signature must name.
 
 pub mod constraints;
 pub mod endpoint;
@@ -74,6 +74,87 @@ impl PartialEq for GuardType {
 }
 
 impl Eq for GuardType {}
+
+/// The refusal a [`RateLimit`](crate::middleware::rate_limit::RateLimit)
+/// answers with, as its hidden `Interceptor` item names it: the fields its
+/// spelling writes, and the problem type its 429 carries.
+///
+/// Two limiters naming the same one answer the same 429 with the same fields,
+/// so no consumer could tell which of them replied, and the collision check
+/// lets both cover one operation. Only this crate makes one, so no other
+/// interceptor can claim to share a limiter's refusal.
+#[derive(Clone, Copy, Debug)]
+pub struct SharedRefusal {
+    /// The response fields the spelling writes.
+    fields: &'static [&'static str],
+    /// The problem type the 429 names, `None` for `about:blank`.
+    problem_type: Option<&'static str>,
+}
+
+impl SharedRefusal {
+    /// A limiter writing `fields` and refusing under `problem_type`.
+    ///
+    /// `about:blank` is no type, as RFC 9457 section 4.2.1 says, so it is the
+    /// same refusal as naming none.
+    pub(crate) const fn new(
+        fields: &'static [&'static str],
+        problem_type: Option<&'static str>,
+    ) -> Self {
+        let problem_type = match problem_type {
+            Some(uri)
+                if bytes_eq(
+                    uri.as_bytes(),
+                    crate::error::problem::ABOUT_BLANK.as_bytes(),
+                ) =>
+            {
+                None
+            }
+            other => other,
+        };
+
+        Self {
+            fields,
+            problem_type,
+        }
+    }
+
+    /// Whether `self` and `other` are the same refusal: the same fields, in
+    /// any case, and the same problem type.
+    pub(crate) const fn same(self, other: Self) -> bool {
+        if self.fields.len() != other.fields.len() {
+            return false;
+        }
+        let mut index = 0;
+        while index < self.fields.len() {
+            if !crate::http::header_name_eq(self.fields[index], other.fields[index]) {
+                return false;
+            }
+            index += 1;
+        }
+
+        match (self.problem_type, other.problem_type) {
+            (None, None) => true,
+            (Some(left), Some(right)) => bytes_eq(left.as_bytes(), right.as_bytes()),
+            _ => false,
+        }
+    }
+}
+
+/// Byte equality, in a `const`.
+const fn bytes_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+
+    true
+}
 
 /// An interceptor an endpoint holds itself that keys on what guard `guard`
 /// admitted, one of those [`Endpoint`](crate::router::endpoint::Endpoint)'s

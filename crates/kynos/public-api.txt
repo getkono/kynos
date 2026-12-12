@@ -5326,7 +5326,7 @@ impl core::panic::unwind_safe::RefUnwindSafe for kynos::middleware::rate_limit::
 impl core::panic::unwind_safe::UnwindSafe for kynos::middleware::rate_limit::Structured
 pub trait kynos::middleware::rate_limit::RateLimitSpelling<T: kynos::error::problem::ProblemType>: kynos::middleware::rate_limit::sealed::Sealed + core::marker::Send + core::marker::Sync + 'static
 pub type kynos::middleware::rate_limit::RateLimitSpelling::Denied: kynos::response::ShortCircuit
-pub type kynos::middleware::rate_limit::RateLimitSpelling::Headers: kynos::extract::params::header::EncodeHeaders
+pub type kynos::middleware::rate_limit::RateLimitSpelling::Headers: kynos::extract::params::header::EncodeHeaders + kynos::middleware::rate_limit::sealed::Reports
 pub fn kynos::middleware::rate_limit::RateLimitSpelling::allow(&[kynos::middleware::rate_limit::decision::ServiceLimit], &[kynos::middleware::rate_limit::decision::QuotaPolicy]) -> Self::Headers
 pub fn kynos::middleware::rate_limit::RateLimitSpelling::deny(core::time::Duration, &[kynos::middleware::rate_limit::decision::ServiceLimit], &[kynos::middleware::rate_limit::decision::QuotaPolicy]) -> Self::Denied
 impl<T: kynos::error::problem::ProblemType> kynos::middleware::rate_limit::RateLimitSpelling<T> for kynos::middleware::rate_limit::Legacy

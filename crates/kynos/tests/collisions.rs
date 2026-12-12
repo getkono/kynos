@@ -15,8 +15,14 @@ use std::time::Duration;
 
 use kynos::{
     Error, Router,
+    error::problem::ProblemType,
     middleware::{
         limits::{body_size::BodySize, timeout::Timeout},
+        rate_limit::{
+            RateLimit,
+            decision::{Decision, RateLimitPolicy, ServiceLimit},
+            key::AdmittedReads,
+        },
         request_id::RequestId,
     },
     openapi::Violation,
@@ -24,6 +30,7 @@ use kynos::{
         endpoint::set::Endpoints,
         error::{Overlap, RouterError},
         group::{Group, SafeMethods},
+        operation::Route,
     },
 };
 
@@ -255,4 +262,67 @@ fn a_router_interceptor_is_compared_against_what_a_group_holds() {
             .build(())
             .is_ok()
     );
+}
+
+/// A rate limit allowing everything, in the default spelling.
+struct Unlimited;
+
+impl RateLimitPolicy<()> for Unlimited {
+    fn reads_admitted(&self) -> AdmittedReads {
+        AdmittedReads::none()
+    }
+
+    fn check(
+        &self,
+        _: &kynos::http::Request,
+        _: Route<'_>,
+        &(): &(),
+    ) -> impl Future<Output = Decision> + Send {
+        std::future::ready(Decision::allow(ServiceLimit::new(
+            "unlimited",
+            10,
+            9,
+            Duration::from_secs(1),
+        )))
+    }
+}
+
+/// A problem type a refusal can name.
+struct Throttled;
+
+impl ProblemType for Throttled {
+    const TYPE_URI: Option<&'static str> = Some("https://errors.example.com/throttled");
+}
+
+/// Two rate limits sharing one spelling and one problem type send the same
+/// 429 with the same fields, so the router builds them on one operation; two
+/// naming different problem types are refused, on the fields they share
+/// first.
+#[test]
+fn rate_limits_collide_only_where_their_refusals_differ() {
+    assert!(
+        Router::<()>::new()
+            .intercept(RateLimit::new(Unlimited).problem_type::<Throttled>())
+            .mount(collected(
+                RateLimit::new(Unlimited).problem_type::<Throttled>()
+            ))
+            .build(())
+            .is_ok()
+    );
+
+    let violations = refusal(
+        Router::<()>::new()
+            .intercept(RateLimit::new(Unlimited).problem_type::<Throttled>())
+            .mount(collected(RateLimit::new(Unlimited))),
+    );
+    let [violation] = violations.as_slice() else {
+        panic!("one violation: {violations:#?}");
+    };
+    assert!(matches!(
+        &violation.error,
+        RouterError::InterceptorsCollide {
+            overlap: Overlap::Header(name),
+            ..
+        } if name == "x-ratelimit-limit"
+    ));
 }

@@ -114,12 +114,22 @@ where
 
     fn __declare_interceptors(
         &self,
-        each: &mut dyn FnMut(&'static str, &'static [&'static str], &'static [u16]),
+        each: &mut dyn FnMut(
+            &'static str,
+            &'static [&'static str],
+            &'static [u16],
+            Option<crate::__private::SharedRefusal>,
+        ),
     ) {
         // What was written, as the type holds it, rather than what covers.
         for interceptor in &self.written {
             let declared = interceptor.declared();
-            each(declared.name, declared.adds, declared.statuses);
+            each(
+                declared.name,
+                declared.adds,
+                declared.statuses,
+                declared.shares,
+            );
         }
     }
 
