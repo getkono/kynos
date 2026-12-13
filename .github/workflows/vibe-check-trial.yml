@@ -1,4 +1,4 @@
-# A non-required, side-by-side trial of vibe-check v0.2.0-rc.1, running beside
+# A non-required, side-by-side trial of vibe-check v0.2.0-rc.3, running beside
 # `ci.yml` rather than replacing it. Parity with the existing CI, and the
 # decision to replace it, are tracked by the issue "Replace existing CI with
 # vibe-check". Nothing depends on this check: it is safe to remove.
@@ -40,4 +40,4 @@ jobs:
           install: true
           cache: false
       - name: Run vibe-check
-        uses: getkono/vibe-check@decf322ee2615905e007f62b74ebf421f0c61968 # v0.2.0-rc.1
+        uses: getkono/vibe-check@40403e38b4d810c90c491ac21a7865d6d673ecba # v0.2.0-rc.3
