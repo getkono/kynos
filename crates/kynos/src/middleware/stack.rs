@@ -486,7 +486,8 @@ where
                     <H::Adds as HeaderParams>::NAMES,
                 ),
                 "two interceptors covering this route add the same response header; \
-                 a consumer could not tell which one set it, so have one of them stop adding it"
+                 a consumer could not tell which one set it, so have one of them stop adding it, \
+                 or, for two `RateLimit`s, have both name one spelling and one problem type"
             );
 
             assert!(
