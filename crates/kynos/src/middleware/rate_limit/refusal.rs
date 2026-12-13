@@ -16,7 +16,7 @@ use crate::{
     http::{self, retry_after_header, set_retry_after},
     middleware::rate_limit::{
         decision::{QuotaPolicy, ServiceLimit},
-        headers::{RateLimitFields, RateLimitHeaders},
+        headers::{RateLimitFields, RateLimitHeaders, Reported},
     },
     response::{IntoResponse, Responses, ShortCircuit},
     schema::registry::Registry,
@@ -206,7 +206,10 @@ fn problem<T: ProblemType>() -> Problem {
 /// The 429 in either spelling, under the problem policy `problems` holds: the
 /// problem, `Retry-After`, and `group` written through the same writer a
 /// forwarded response uses.
-fn refusal<T: ProblemType, G: EncodeHeaders>(
+///
+/// It reports nothing left, so a limiter outside the one refusing carries the
+/// refusal's fields on rather than its own allowance.
+fn refusal<T: ProblemType, G: EncodeHeaders + 'static>(
     retry_after: Duration,
     group: &G,
     problems: Refusing,
@@ -214,6 +217,9 @@ fn refusal<T: ProblemType, G: EncodeHeaders>(
     refused(problem::<T>(), problems.0, |response| {
         set_retry_after(response, retry_after);
         crate::response::headers::write_or_refuse(response, group);
+        response
+            .extensions_mut()
+            .insert(Reported::<G>::new(Some(0)));
     })
 }
 

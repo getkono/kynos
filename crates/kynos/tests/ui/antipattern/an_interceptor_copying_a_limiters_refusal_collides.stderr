@@ -1,0 +1,31 @@
+error[E0080]: evaluation panicked: two interceptors covering this route add the same response header; a consumer could not tell which one set it, so have one of them stop adding it, or, for two `RateLimit`s, have both name one spelling and one problem type
+ --> $RUST/core/src/panic.rs
+  |
+  |           $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
+  |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `<kynos::middleware::stack::Cons<kynos::middleware::rate_limit::RateLimit<Fixed>, ()> as kynos::middleware::stack::CompatibleWith<Copycat, ()>>::CHECK` failed here
+  |
+ ::: src/middleware/stack.rs
+  |
+  | /             assert!(
+  | |                 header_names_disjoint(
+  | |                     <N::Adds as HeaderParams>::NAMES,
+  | |                     <H::Adds as HeaderParams>::NAMES,
+... |
+  | |                  or, for two `RateLimit`s, have both name one spelling and one problem type"
+  | |             );
+  | |_____________- in this macro invocation
+
+note: erroneous constant encountered
+ --> src/router/mod.rs
+  |
+  |         let () = <I as CompatibleWith<N, C>>::CHECK;
+  |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+note: the above error was encountered while instantiating `fn kynos::Router::<(), Propagate, Cons<RateLimit<Fixed>, ()>>::intercept::<Copycat>`
+  --> tests/ui/antipattern/an_interceptor_copying_a_limiters_refusal_collides.rs:79:13
+   |
+79 |       let _ = Router::<()>::new()
+   |  _____________^
+80 | |         .intercept(RateLimit::new(Fixed))
+81 | |         .intercept(Copycat);
+   | |___________________________^

@@ -5,6 +5,7 @@ use super::{
     unscoped,
 };
 use crate::{
+    __private::SharedRefusal,
     http::Request,
     middleware::{Continued, Interceptor, Next, catch_panic::Propagate},
     router::{
@@ -182,7 +183,107 @@ fn declared(adds: &'static [&'static str], statuses: &'static [u16]) -> Declared
         name: "test",
         adds,
         statuses,
+        shares: None,
     }
+}
+
+/// What `declared` would read off a rate limiter writing `fields` and
+/// refusing under `problem_type`.
+fn limiter(fields: &'static [&'static str], problem_type: Option<&'static str>) -> Declared {
+    Declared {
+        shares: Some(SharedRefusal::new(fields, &[429], problem_type)),
+        ..declared(fields, &[429])
+    }
+}
+
+/// Two limiters sharing a refusal claim nothing apart: the same fields, in
+/// any case, and the same problem type, `about:blank` being none. Differing in
+/// either, they overlap as any two interceptors would.
+#[test]
+fn two_limiters_overlap_only_where_their_refusals_differ() {
+    const LEGACY: &[&str] = &["x-ratelimit-limit", "x-ratelimit-remaining"];
+    const SHOUTED: &[&str] = &["X-RateLimit-Limit", "X-RateLimit-Remaining"];
+    const STRUCTURED: &[&str] = &["ratelimit", "ratelimit-policy"];
+    const THROTTLED: Option<&str> = Some("https://errors.example.com/throttled");
+
+    for (left, right) in [
+        (limiter(LEGACY, None), limiter(LEGACY, None)),
+        (limiter(LEGACY, None), limiter(SHOUTED, None)),
+        (limiter(LEGACY, None), limiter(LEGACY, Some("about:blank"))),
+        (limiter(LEGACY, THROTTLED), limiter(LEGACY, THROTTLED)),
+    ] {
+        assert_eq!(left.overlap(&right), None, "{left:?} and {right:?}");
+    }
+
+    assert_eq!(
+        limiter(LEGACY, THROTTLED).overlap(&limiter(LEGACY, None)),
+        Some(Overlap::Header("x-ratelimit-limit".to_owned()))
+    );
+    assert_eq!(
+        limiter(LEGACY, None).overlap(&limiter(LEGACY, THROTTLED)),
+        Some(Overlap::Header("x-ratelimit-limit".to_owned()))
+    );
+    // As long as the other, so only the bytes tell them apart.
+    assert_eq!(
+        limiter(LEGACY, THROTTLED).overlap(&limiter(
+            LEGACY,
+            Some("https://errors.example.com/throttlex")
+        )),
+        Some(Overlap::Header("x-ratelimit-limit".to_owned()))
+    );
+    assert_eq!(
+        limiter(LEGACY, None).overlap(&limiter(LEGACY, Some("about:blanc"))),
+        Some(Overlap::Header("x-ratelimit-limit".to_owned()))
+    );
+    assert_eq!(
+        limiter(LEGACY, None).overlap(&limiter(STRUCTURED, None)),
+        Some(Overlap::Status(429))
+    );
+    assert_eq!(
+        limiter(LEGACY, None).overlap(&limiter(&LEGACY[..1], None)),
+        Some(Overlap::Header("x-ratelimit-limit".to_owned()))
+    );
+    // A limiter's refusal is shared with limiters alone.
+    assert_eq!(
+        limiter(LEGACY, None).overlap(&declared(LEGACY, &[])),
+        Some(Overlap::Header("x-ratelimit-limit".to_owned()))
+    );
+}
+
+/// An interceptor naming a limiter's shared refusal, which any interceptor can
+/// copy, is exempt only where it claims exactly that refusal: each of its
+/// fields, and its statuses. Claiming less or more, it overlaps as any other.
+#[test]
+fn a_copied_refusal_exempts_only_the_refusal_it_names() {
+    const LEGACY: &[&str] = &["x-ratelimit-limit", "x-ratelimit-remaining"];
+    let copy = |adds, statuses| Declared {
+        shares: limiter(LEGACY, None).shares,
+        ..declared(adds, statuses)
+    };
+
+    for other in [
+        copy(&LEGACY[..1], &[429]),
+        copy(
+            &["x-ratelimit-limit", "x-ratelimit-remaining", "x-other"],
+            &[429],
+        ),
+        copy(LEGACY, &[]),
+        copy(LEGACY, &[429, 503]),
+    ] {
+        assert_eq!(
+            limiter(LEGACY, None).overlap(&other),
+            Some(Overlap::Header("x-ratelimit-limit".to_owned())),
+            "{other:?}"
+        );
+    }
+    assert_eq!(
+        copy(&[], &[429]).overlap(&limiter(LEGACY, None)),
+        Some(Overlap::Status(429))
+    );
+    assert_eq!(
+        copy(&["x-other"], &[503]).overlap(&copy(&["x-other"], &[503])),
+        Some(Overlap::Header("x-other".to_owned()))
+    );
 }
 
 /// The run-time half of the rule `CompatibleWith` asserts: a shared response

@@ -10,9 +10,9 @@
 //!
 //! `fuzz` is the one module no expansion names: the `fuzz/` crate's way into
 //! parsers that have no public path, present only in a `cargo fuzz` build.
-//! [`Refusing`], [`GuardType`] and [`AdmittedReader`] are the items no
-//! expansion names: the argument or the answer of a hidden trait method, which
-//! a public trait's signature must name.
+//! [`Refusing`], [`GuardType`], [`SharedRefusal`] and [`AdmittedReader`] are
+//! the items no expansion names: the argument or the answer of a hidden trait
+//! item, which a public trait's signature must name.
 
 pub mod constraints;
 pub mod endpoint;
@@ -74,6 +74,124 @@ impl PartialEq for GuardType {
 }
 
 impl Eq for GuardType {}
+
+/// The refusal a [`RateLimit`](crate::middleware::rate_limit::RateLimit)
+/// answers with, as its hidden `Interceptor` item names it: the fields its
+/// spelling writes, the statuses it refuses with, and the problem type its 429
+/// carries.
+///
+/// Two limiters naming the same one answer the same 429 with the same fields,
+/// so no consumer could tell which of them replied, and the collision check
+/// lets both cover one operation. Only this crate makes one, but the item is a
+/// `const` any interceptor can copy, so the check exempts a pair only where
+/// each side adds exactly these fields and refuses with exactly these
+/// statuses: a copy is let through only where it claims what a limiter
+/// claims, and is compared as any interceptor is otherwise.
+#[derive(Clone, Copy, Debug)]
+pub struct SharedRefusal {
+    /// The response fields the spelling writes.
+    fields: &'static [&'static str],
+    /// The statuses the refusal answers with.
+    statuses: &'static [u16],
+    /// The problem type the 429 names, `None` for `about:blank`.
+    problem_type: Option<&'static str>,
+}
+
+impl SharedRefusal {
+    /// A limiter writing `fields`, refusing with `statuses`, under
+    /// `problem_type`.
+    ///
+    /// `about:blank` is no type, as RFC 9457 section 4.2.1 says, so it is the
+    /// same refusal as naming none.
+    pub(crate) const fn new(
+        fields: &'static [&'static str],
+        statuses: &'static [u16],
+        problem_type: Option<&'static str>,
+    ) -> Self {
+        let problem_type = match problem_type {
+            Some(uri)
+                if bytes_eq(
+                    uri.as_bytes(),
+                    crate::error::problem::ABOUT_BLANK.as_bytes(),
+                ) =>
+            {
+                None
+            }
+            other => other,
+        };
+
+        Self {
+            fields,
+            statuses,
+            problem_type,
+        }
+    }
+
+    /// What an interceptor adding `A` and short-circuiting with `S` refuses
+    /// with, under `problem_type`.
+    pub(crate) const fn of<A, S>(problem_type: Option<&'static str>) -> Self
+    where
+        A: crate::extract::params::header::HeaderParams,
+        S: crate::response::ShortCircuit,
+    {
+        Self::new(A::NAMES, S::STATUSES, problem_type)
+    }
+
+    /// Whether `self` and `other` are the same refusal: the same fields, in
+    /// any case, the same statuses, and the same problem type.
+    pub(crate) const fn same(self, other: Self) -> bool {
+        if !self.claimed_by(other.fields, other.statuses) {
+            return false;
+        }
+
+        match (self.problem_type, other.problem_type) {
+            (None, None) => true,
+            (Some(left), Some(right)) => bytes_eq(left.as_bytes(), right.as_bytes()),
+            _ => false,
+        }
+    }
+
+    /// Whether an interceptor adding `adds` and short-circuiting with
+    /// `statuses` claims exactly this refusal's fields, in any case, and its
+    /// statuses, each in its order.
+    pub(crate) const fn claimed_by(self, adds: &[&str], statuses: &[u16]) -> bool {
+        if self.fields.len() != adds.len() || self.statuses.len() != statuses.len() {
+            return false;
+        }
+        let mut index = 0;
+        while index < adds.len() {
+            if !crate::http::header_name_eq(self.fields[index], adds[index]) {
+                return false;
+            }
+            index += 1;
+        }
+        let mut index = 0;
+        while index < statuses.len() {
+            if self.statuses[index] != statuses[index] {
+                return false;
+            }
+            index += 1;
+        }
+
+        true
+    }
+}
+
+/// Byte equality, in a `const`.
+const fn bytes_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+
+    true
+}
 
 /// An interceptor an endpoint holds itself that keys on what guard `guard`
 /// admitted, one of those [`Endpoint`](crate::router::endpoint::Endpoint)'s
