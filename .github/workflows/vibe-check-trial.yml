@@ -1,0 +1,31 @@
+# A non-required, side-by-side trial of vibe-check v0.2.0-rc.1, running beside
+# `ci.yml` rather than replacing it. Parity with the existing CI, and the
+# decision to replace it, are tracked by the issue "Replace existing CI with
+# vibe-check". Nothing depends on this check: it is safe to remove.
+name: vibe-check trial
+
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  vibe-check:
+    name: vibe-check (trial)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Run vibe-check
+        uses: getkono/vibe-check@decf322ee2615905e007f62b74ebf421f0c61968 # v0.2.0-rc.1
