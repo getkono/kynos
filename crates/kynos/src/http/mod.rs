@@ -5,15 +5,16 @@
 //! [`Request`]: a handler that reads an arbitrary part of the request cannot
 //! describe what it read.
 //!
-//! [`body`] holds the one type Kynos defines; [`cookie`] and [`etag`] read
-//! their fields' grammar; [`forwarded`] resolves the client behind trusted
-//! proxies; [`media`] names media types in the type system; [`retry_after`]
-//! sends a delay as Kynos's own refusals do.
+//! [`body`] holds the one type Kynos defines; [`cookie`], [`etag`] and
+//! [`if_match`] read their fields' grammar; [`forwarded`] resolves the client
+//! behind trusted proxies; [`media`] names media types in the type system;
+//! [`retry_after`] sends a delay as Kynos's own refusals do.
 
 pub mod body;
 pub mod cookie;
 pub mod etag;
 pub mod forwarded;
+pub mod if_match;
 pub mod media;
 pub mod retry_after;
 

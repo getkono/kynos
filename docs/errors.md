@@ -811,6 +811,15 @@ the rejection carries that length and writes the field itself, as
 there is no per-operation string for a `Describe` to supply — which is what lets
 the header travel with the status wherever the status is declared from.
 
+[`PreconditionFailed`](../crates/kynos/src/error/precondition.rs) is the 412
+a handler refuses a failed `If-Match` with, and is declared the same way, for
+the same reason: `IfMatch` is an infallible header group, and the condition
+fails only against the representation the handler reads, so only the
+operations whose return type names the 412 declare it. It is not a rejection
+but a refusal, built as the ones Kynos's interceptors answer with: an
+`ApiError` holds it in a transparent variant, `T: ProblemType` names its type,
+and an application's own interceptor may answer with it under the policy.
+
 `AuthRejection`'s 503, an unreachable credential store, is declared by the
 guard rather than the type: only the guard knows its scheme, and only a scheme
 setting `MAY_BE_UNAVAILABLE` can produce one, so the type declaring it would put

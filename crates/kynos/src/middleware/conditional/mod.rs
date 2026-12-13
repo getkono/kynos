@@ -54,7 +54,8 @@ impl IfNoneMatch {
 /// The preconditions [`Conditional`] evaluates.
 ///
 /// `If-Match` and `If-Unmodified-Since` are absent: they must be evaluated
-/// before the change, which only the handler can do.
+/// before the change, which only the handler can do. It takes
+/// [`IfMatch`](crate::http::if_match::IfMatch) for the first.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Preconditions {
     /// What the client already holds, if it said.

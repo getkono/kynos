@@ -141,6 +141,12 @@ reportable! {
         kynos::error::rejection::GuardRejection;
     }
 
+    /// A failed precondition is a handler's to return or wrap, as a rejection
+    /// is.
+    fn a_failed_precondition_is_reportable {
+        kynos::error::precondition::PreconditionFailed;
+    }
+
     /// A stalled body's read fails with this, and a handler reading its body
     /// itself may hand it on.
     #[cfg(feature = "server")]

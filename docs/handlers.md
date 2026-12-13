@@ -263,6 +263,20 @@ private supertrait against outside implementations, and open to outside codecs
 through `Encoded`; the bound is still nameable by a program generic over what it
 offers.
 
+## A precondition on a change is the handler's
+
+RFC 9110 §13.1.1 decides `If-Match` before the method is performed, against
+the current representation, so no interceptor can evaluate it for a write the
+way `Conditional` answers `If-None-Match` after a read. A handler takes
+[`Headers<IfMatch>`](../crates/kynos/src/http/if_match.rs), reads the current
+tag, and returns
+[`PreconditionFailed`](../crates/kynos/src/error/precondition.rs) where
+`IfMatch::holds` says no; the argument declares the field and the return type
+the 412. `holds` takes `None` for a resource with no current representation,
+which `*` does not hold for, and an absent field holds for anything, so a
+handler requiring the condition checks `is_present` and answers its absence
+itself.
+
 ## Rules
 
 The normative home for four of the [anti-patterns](../README.md#anti-patterns).

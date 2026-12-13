@@ -156,7 +156,8 @@ pub trait DecodeHeaders: HeaderParams {
     /// Whether [`decode`](DecodeHeaders::decode) can return `Err`.
     ///
     /// `true` — the default — declares [`HeaderRejection`]'s 400 on every
-    /// operation an interceptor reading this group covers. A group that treats
+    /// operation an interceptor reading this group covers, and on every one
+    /// whose handler takes it as [`Headers`]. A group that treats
     /// what it cannot read as absent, rather than refusing the request, sets
     /// `false`, so the description promises no 400 the decode never sends.
     const FALLIBLE: bool = true;
@@ -235,6 +236,10 @@ impl EncodeHeaders for () {
 
 impl<C: Sync, T: DecodeHeaders + Send> FromRequestParts<C> for Headers<T> {
     type Rejection = HeaderRejection;
+
+    // A group that never refuses declares no 400, as an interceptor's `Reads`
+    // does not.
+    const __REFUSES: bool = T::FALLIBLE;
 
     #[expect(
         clippy::unused_async_trait_impl,
