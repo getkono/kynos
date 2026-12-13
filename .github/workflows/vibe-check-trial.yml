@@ -29,3 +29,8 @@ jobs:
           persist-credentials: false
       - name: Run vibe-check
         uses: getkono/vibe-check@decf322ee2615905e007f62b74ebf421f0c61968 # v0.2.0-rc.1
+        # `mise exec` installs this repository's own `[tools]` first, most of
+        # them from the `github:` backend, which needs an authenticated API
+        # call from a shared runner. Read-only, as `permissions` above says.
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
