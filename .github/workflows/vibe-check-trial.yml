@@ -27,10 +27,18 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # vibe-check 0.2.0-rc.1 hands `mise exec` an environment allowlist with
+      # no `MISE_*` variable, so the `MISE_TRUSTED_CONFIG_PATHS` the action's
+      # own mise setup exports never reaches it, and this repository's
+      # `mise.toml` is untrusted there. Trusting it on disk is a trial-only
+      # workaround, reported upstream; the same mise the action installs.
+      - name: Install mise
+        uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          version: 2026.11.14
+          install: false
+          cache: false
+      - name: Trust this repository's mise configuration
+        run: mise trust
       - name: Run vibe-check
         uses: getkono/vibe-check@decf322ee2615905e007f62b74ebf421f0c61968 # v0.2.0-rc.1
-        # `mise exec` installs this repository's own `[tools]` first, most of
-        # them from the `github:` backend, which needs an authenticated API
-        # call from a shared runner. Read-only, as `permissions` above says.
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
