@@ -60,7 +60,7 @@ runs:
 
     - name: Install mise, and restore its tools
       id: mise
-      uses: jdx/mise-action@v4
+      uses: jdx/mise-action@v5
       with:
         version: 2026.7.18
         install: false
@@ -118,7 +118,7 @@ runs:
     # step above has already exported the paths.
     - name: Save the installed tools
       if: steps.mise.outputs.cache-hit != 'true'
-      uses: jdx/mise-action@v4
+      uses: jdx/mise-action@v5
       with:
         version: 2026.7.18
         install: true
