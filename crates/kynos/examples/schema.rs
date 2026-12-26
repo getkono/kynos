@@ -103,7 +103,10 @@ struct Product {
     /// warning and the description's keyword cannot disagree -- and the
     /// disagreement that matters is a field marked for consumers but not for
     /// the people writing the Rust that fills it.
-    #[deprecated(note = "use `tags`; the note stays in Rust and never reaches the description")]
+    #[deprecated(
+        since = "1.0.0",
+        note = "use `tags`; the note stays in Rust and never reaches the description"
+    )]
     #[schema(max_length = 120)]
     keywords: Option<String>,
 
@@ -135,7 +138,7 @@ enum Pricing {
     /// A price that depends on how many are bought.
     Tiered { tiers: Vec<Tier> },
     /// Retired. A deprecated variant marks its own `oneOf` branch and no other.
-    #[deprecated(note = "priced per contract instead")]
+    #[deprecated(since = "1.0.0", note = "priced per contract instead")]
     Negotiated,
 }
 

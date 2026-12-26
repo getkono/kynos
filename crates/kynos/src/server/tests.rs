@@ -2395,7 +2395,7 @@ fn a_wait_is_woken_by_the_waker_it_was_last_polled_with() {
     let shutdown = crate::server::shutdown::Shutdown::on(async move {
         let _ = fired.await;
     });
-    let mut wait = Box::pin(shutdown.begun());
+    let mut wait = std::pin::pin!(shutdown.begun());
     let [first, second] = [(); 2].map(|()| Arc::new(Woken::default()));
     for woken in [&first, &second] {
         let waker = Waker::from(Arc::clone(woken));

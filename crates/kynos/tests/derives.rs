@@ -1182,7 +1182,10 @@ mod three_two_schemes {
 /// on a deprecated type must not warn at the type's own definition, and this is
 /// where that is checked. It fails to compile under `-D warnings` if the
 /// derive stops emitting the allow inside its impl.
-#[deprecated(note = "the note addresses a Rust caller and never reaches the description")]
+#[deprecated(
+    since = "1.0.0",
+    note = "the note addresses a Rust caller and never reaches the description"
+)]
 #[derive(Schema, serde::Serialize)]
 struct RetiredShape {
     id: u64,
@@ -1191,7 +1194,7 @@ struct RetiredShape {
 /// A parameter value retired whole, checked as `RetiredShape` is: it carries
 /// no `#[allow(deprecated)]` of its own, so the `ParamValue` derive's impls
 /// must allow naming it.
-#[deprecated(note = "a retired parameter value")]
+#[deprecated(since = "1.0.0", note = "a retired parameter value")]
 #[derive(Schema, ParamValue)]
 enum RetiredSort {
     Oldest,
@@ -1201,7 +1204,7 @@ enum RetiredSort {
 #[derive(Schema, serde::Serialize)]
 struct PartlyRetired {
     id: u64,
-    #[deprecated]
+    #[deprecated(since = "1.0.0")]
     legacy_name: String,
 }
 
@@ -1212,7 +1215,7 @@ enum Settlement {
     Card {
         last4: String,
     },
-    #[deprecated]
+    #[deprecated(since = "1.0.0")]
     Cheque,
 }
 
@@ -1220,7 +1223,7 @@ enum Settlement {
 #[derive(Schema, serde::Serialize)]
 enum Channel {
     Web,
-    #[deprecated]
+    #[deprecated(since = "1.0.0")]
     Fax,
 }
 
@@ -5110,7 +5113,7 @@ fn a_transparent_tuple_struct_is_described_by_its_one_described_member() {
 #[serde(transparent)]
 struct Nickname {
     /// What a person goes by.
-    #[deprecated]
+    #[deprecated(since = "1.0.0")]
     value: String,
 }
 
@@ -5809,7 +5812,7 @@ enum Measure {
 #[derive(Schema, serde::Serialize)]
 struct Motto(
     /// What the team says.
-    #[deprecated]
+    #[deprecated(since = "1.0.0")]
     String,
 );
 
@@ -6056,7 +6059,7 @@ enum Command {
 #[derive(Schema, serde::Serialize, serde::Deserialize)]
 enum Retiring {
     Web,
-    #[deprecated]
+    #[deprecated(since = "1.0.0")]
     #[serde(skip_serializing)]
     Fax,
 }
@@ -6072,7 +6075,7 @@ enum Withdrawn {
 #[derive(Schema, serde::Serialize, serde::Deserialize)]
 enum Hidden {
     Web,
-    #[deprecated]
+    #[deprecated(since = "1.0.0")]
     #[serde(skip)]
     Fax,
 }
@@ -10068,7 +10071,7 @@ mod no_prelude {
     struct Flattened {
         #[serde(flatten)]
         stamp: Stamp,
-        #[deprecated]
+        #[deprecated(since = "1.0.0")]
         old: bool,
     }
 

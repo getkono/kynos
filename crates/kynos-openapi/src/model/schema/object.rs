@@ -408,7 +408,10 @@ pub struct SchemaObject {
     /// **Deprecated by the specification** in favour of
     /// [`examples`](SchemaObject::examples). Present so that parsed
     /// descriptions round-trip; Kynos does not emit it.
-    #[deprecated(note = "use `examples`, which the specification supersedes this with")]
+    #[deprecated(
+        since = "0.1.0",
+        note = "use `examples`, which the specification supersedes this with"
+    )]
     #[serde(
         default,
         deserialize_with = "crate::model::nullable::some",

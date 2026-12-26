@@ -9,6 +9,7 @@
 #[cfg_attr(
     feature = "time-chrono04",
     deprecated(
+        since = "0.6.1",
         note = "Kynos's `time-chrono04` feature is deprecated and may be removed in any \
                 future 0.x minor: chrono is unmaintained (RUSTSEC-2026-0543). Move to \
                 `time-jiff1`, whose types map onto the same schema shapes"

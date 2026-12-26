@@ -531,7 +531,7 @@ fn a_delivery_declares_the_fields_its_builder_adds() {
 // --- `#[deprecated]` on a handler -------------------------------------------
 
 /// Superseded by `beta`.
-#[deprecated(note = "use `beta`")]
+#[deprecated(since = "1.0.0", note = "use `beta`")]
 #[kynos::get("/retired")]
 async fn retired() -> NoContent {
     NoContent
