@@ -77,10 +77,24 @@ async fn rename(Headers(condition): Headers<IfMatch>) -> Result<NoContent, Renam
     }
 }
 
+/// Edits a note whose tag names its row version, so it is weak and the
+/// handler compares the listed versions itself.
+#[kynos::put("/note")]
+async fn edit(Headers(condition): Headers<IfMatch>) -> Result<NoContent, PreconditionFailed> {
+    if !condition.is_present()
+        || condition.is_any()
+        || condition.tags().any(|tag| tag.value == CURRENT)
+    {
+        Ok(NoContent)
+    } else {
+        Err(PreconditionFailed::new())
+    }
+}
+
 /// The client over every operation here, and the document it serves.
 fn serving() -> (TestClient<()>, Value) {
     let service = Router::<()>::new()
-        .mount(kynos::routes![replace, read, create, rename])
+        .mount(kynos::routes![replace, read, create, rename, edit])
         .build(())
         .expect("a buildable router");
     let document = serde_json::to_value(service.openapi()).expect("a document serializes");
@@ -119,6 +133,33 @@ async fn the_condition_decides_whether_the_write_proceeds() {
                 "{condition:?}: {problem}"
             );
         }
+    }
+
+    client.assert_conformance();
+}
+
+/// A handler reading the listed tags accepts the weak one `holds` refuses,
+/// still refuses another version, and does not mistake a field naming no tag
+/// for no condition.
+#[tokio::test]
+async fn a_handler_comparing_the_listed_tags_accepts_a_weak_one() {
+    let (client, _) = serving();
+
+    for (condition, status) in [
+        (Some(r#"W/"v2""#), 204),
+        (Some(r#"W/"v1", W/"v2""#), 204),
+        (Some("*"), 204),
+        (None, 204),
+        (Some(r#"W/"v1""#), 412),
+        (Some("v2"), 412),
+    ] {
+        let request = client.put("/note");
+        let request = match condition {
+            Some(condition) => request.header("if-match", condition),
+            None => request,
+        };
+
+        request.send().await.assert_status(status);
     }
 
     client.assert_conformance();

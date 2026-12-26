@@ -23,30 +23,3 @@ note: required by a bound in `RequestId::<S, H>::header`
 ...
    |     pub fn header<G: CorrelationHeaders>(self) -> RequestId<S, G> {
    |                      ^^^^^^^^^^^^^^^^^^ required by this bound in `RequestId::<S, H>::header`
-
-error[E0277]: the trait bound `TraceId: CorrelationHeaders` is not satisfied
-  --> tests/ui/antipattern/request_id_header_that_cannot_carry_one.rs:29:43
-   |
-29 |     let _ = Router::<()>::new().intercept(RequestId::new().header::<TraceId>());
-   |                                 --------- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
-   |                                 |
-   |                                 required by a bound introduced by this call
-   |
-help: the trait `CorrelationHeaders` is not implemented for `TraceId`
-  --> tests/ui/antipattern/request_id_header_that_cannot_carry_one.rs:16:1
-   |
-16 | struct TraceId(HeaderValue);
-   | ^^^^^^^^^^^^^^
-help: the trait `CorrelationHeaders` is implemented for `XRequestId`
-  --> src/middleware/request_id.rs
-   |
-   | impl CorrelationHeaders for XRequestId {
-   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   = note: required for `RequestId<Counter, TraceId>` to implement `Interceptor<()>`
-note: required by a bound in `kynos::Router::<C, P, I, S>::intercept`
-  --> src/router/mod.rs
-   |
-   | impl<C, P: PanicPolicy, I, S> Router<C, P, I, S> {
-...
-   |     pub fn intercept<N: Interceptor<C>>(self, interceptor: N) -> Router<C, P, Cons<N, I>, S>
-   |                         ^^^^^^^^^^^^^^ required by this bound in `Router::<C, P, I, S>::intercept`

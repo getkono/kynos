@@ -6,6 +6,9 @@ error[E0080]: evaluation panicked: `#[kynos::public]` declares that an operation
   |
  ::: src/__private/endpoint.rs
   |
+  |   pub fn from_meta<C, M, H, A>(handler: H) -> EndpointBuilder<C, H, A, M::PanicPolicy>
+...
+  |       const {
   | /         assert!(
   | |             !(M::PUBLIC && H::__GUARDED),
   | |             "`#[kynos::public]` declares that an operation takes no guard, and this handler \

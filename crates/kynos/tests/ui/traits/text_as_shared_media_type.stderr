@@ -1,6 +1,7 @@
 error[E0080]: evaluation panicked: a `TextAs` marker is offered requests the body beside it in `OneOf` is offered too
  --> src/extract/body/alternative/pairs.rs
   |
+  | impl<M: MediaType, N: MediaType> Alternative<TextAs<N>> for TextAs<M> {
   |     const DISTINCT: () = distinct_text(M::MEDIA_TYPE, N::MEDIA_TYPE);
   |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `kynos::extract::body::alternative::pairs::<impl kynos::extract::body::alternative::Alternative<kynos::extract::body::text_as::TextAs<HeaderedCsv>> for kynos::extract::body::text_as::TextAs<Csv>>::DISTINCT` failed inside this call
   |

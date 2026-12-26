@@ -6,6 +6,10 @@ error[E0080]: evaluation panicked: a `TextAs` marker declares a charset other th
   |
  ::: src/extract/body/text_as.rs
   |
+  |   impl<M: MediaType> TextAs<M> {
+...
+  |       pub(crate) const TEXT: () = {
+...
   | /         assert!(
   | |             is_utf8_or_unstated(M::MEDIA_TYPE),
   | |             "a `TextAs` marker declares a charset other than `utf-8`, and its body is decoded \

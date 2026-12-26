@@ -6,6 +6,8 @@ error[E0080]: evaluation panicked: a `MediaType` marker's `MEDIA_TYPE` is not a 
   |
  ::: src/http/media.rs
   |
+  |   pub(crate) trait WellFormed: MediaType {
+  |       /// The check, read as `let () = <M as WellFormed>::WELL_FORMED;`.
   |       const WELL_FORMED: () = assert!(
   |  _____________________________-
   | |         is_media_type(Self::MEDIA_TYPE),

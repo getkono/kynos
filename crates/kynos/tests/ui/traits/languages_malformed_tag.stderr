@@ -6,6 +6,9 @@ error[E0080]: evaluation panicked: an offered language is not a well-formed RFC 
   |
  ::: src/response/language/offer.rs
   |
+  |   impl<L: Languages> CheckedOffer for L {
+  |       const CHECK: () = {
+...
   | /         assert!(
   | |             every_tag_is_well_formed(L::TAGS),
   | |             "an offered language is not a well-formed RFC 5646 tag"

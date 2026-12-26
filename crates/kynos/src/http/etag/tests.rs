@@ -1,5 +1,6 @@
 use super::{
-    ANY, if_match, matches, matches_strongly, names_strongly, split, strong_match, weak_match,
+    ANY, if_match, matches, matches_strongly, names_strongly, parse, split, strong_match,
+    weak_match,
 };
 use crate::http::{HeaderMap, HeaderValue, header};
 
@@ -289,6 +290,46 @@ fn a_tag_renders_exactly_when_every_character_is_an_etagc() {
             is_etagc(character),
             "{character:?} inside a tag"
         );
+    }
+}
+
+/// A member parses to the tag that encodes to it, strong or weak, and every
+/// other spelling is no `entity-tag`: a missing quote, a quote inside, a
+/// lowercase or detached marker (section 8.8.3 makes `W/` case-sensitive), and
+/// a character no `etagc` is.
+#[test]
+fn a_member_parses_to_the_tag_that_encodes_to_it() {
+    for tag in [
+        super::ETag::strong("r3"),
+        super::ETag::weak("r3"),
+        super::ETag::strong("a,b"),
+        super::ETag::weak("W/"),
+        super::ETag::strong(""),
+        super::ETag::weak(""),
+    ] {
+        let field = tag.encode().expect("a sendable tag");
+        assert_eq!(parse(field.to_str().expect("visible ASCII")), Some(tag));
+    }
+
+    for member in [
+        "",
+        "*",
+        "r3",
+        "W/",
+        "W/r3",
+        "\"",
+        "\"r3",
+        "r3\"",
+        "\"r3\"x",
+        "\"a\"b\"",
+        "w/\"r3\"",
+        "W/ \"r3\"",
+        "W/W/\"r3\"",
+        "\"a b\"",
+        "\"a\tb\"",
+        "\"\u{e9}\"",
+    ] {
+        assert_eq!(parse(member), None, "`{member}`");
     }
 }
 

@@ -6,6 +6,10 @@ error[E0080]: evaluation panicked: a `TextAs` marker names neither a `text/*` ty
   |
  ::: src/extract/body/text_as.rs
   |
+  |   impl<M: MediaType> TextAs<M> {
+...
+  |       pub(crate) const TEXT: () = {
+  |           let () = <M as WellFormed>::WELL_FORMED;
   | /         assert!(
   | |             is_text(M::MEDIA_TYPE) || declares_utf8(M::MEDIA_TYPE),
   | |             "a `TextAs` marker names neither a `text/*` type nor `charset=utf-8`, and its body \

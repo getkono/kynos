@@ -32,7 +32,8 @@ use crate::{
 // Ungated, beside the field it reads: its callers (`conditional` behind `cache`,
 // `assets`, and ungated `response::range`) share no feature.
 
-/// An entity tag a handler attaches to its own response.
+/// An entity tag: one a handler attaches to its own response, or one a
+/// request's [`IfMatch`](crate::http::if_match::IfMatch::tags) lists.
 ///
 /// A [`HeaderParams`] group, so attaching one is *declaring* one and the
 /// conflict check sees it. Return it through
@@ -170,6 +171,31 @@ pub(crate) fn split(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// Whether one field line is `*`. A line that is not visible ASCII is not.
+#[must_use]
+pub(crate) fn is_any(field: &HeaderValue) -> bool {
+    field.to_str().is_ok_and(|text| text.trim() == ANY)
+}
+
+/// The entity tags one field line lists, parsed. A member that is no
+/// `entity-tag`, `*` among them, is dropped, and a line that is not visible
+/// ASCII lists nothing.
+pub(crate) fn tags(field: &HeaderValue) -> impl Iterator<Item = ETag> {
+    field.to_str().into_iter().flat_map(split).filter_map(parse)
+}
+
+/// The tag a list member spells, or `None` where it is no `entity-tag` (RFC
+/// 9110 section 8.8.3): exactly the members some tag [encodes](ETag::encode)
+/// to.
+fn parse(member: &str) -> Option<ETag> {
+    let value = opaque(member).strip_prefix('"')?.strip_suffix('"')?;
+
+    value.bytes().all(is_etagc).then(|| ETag {
+        value: value.to_owned(),
+        weak: is_weak(member),
+    })
+}
+
 /// Whether `tag` is a strong `entity-tag` that [`matches`] can ever match.
 ///
 /// RFC 9110 section 8.8.3 without `W/`, and without `obs-text`: preconditions
@@ -275,7 +301,7 @@ pub(crate) fn if_none_match_lines<'a, S: AsRef<str>>(
     let current = current.as_ref().map(AsRef::as_ref);
     Some(lines.any(|line| match current {
         Some(current) => matches(line, current),
-        None => line.to_str().is_ok_and(|text| listed(text).is_none()),
+        None => is_any(line),
     }))
 }
 

@@ -6,6 +6,10 @@ error[E0080]: evaluation panicked: a `QueryString` marker names neither `applica
   |
  ::: src/extract/params/querystring.rs
   |
+  |   impl<T, M: MediaType> QueryString<T, M> {
+...
+  |       const JSON: () = {
+  |           let () = <M as WellFormed>::WELL_FORMED;
   | /         assert!(
   | |             is_json(M::MEDIA_TYPE),
   | |             "a `QueryString` marker names neither `application/json` nor a `+json` type, and \

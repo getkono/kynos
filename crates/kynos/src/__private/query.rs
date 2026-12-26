@@ -91,10 +91,9 @@ pub(crate) fn with_default(schema: OpenApiSchema, text: String) -> OpenApiSchema
     let typed = match text.as_str() {
         "true" if boolean => serde_json::Value::Bool(true),
         "false" if boolean => serde_json::Value::Bool(false),
-        _ if numeric => text.parse::<serde_json::Number>().map_or_else(
-            |_| serde_json::Value::String(text),
-            serde_json::Value::Number,
-        ),
+        _ if numeric => text
+            .parse::<serde_json::Number>()
+            .map_or(serde_json::Value::String(text), serde_json::Value::Number),
         _ => serde_json::Value::String(text),
     };
     object.default = Some(typed);

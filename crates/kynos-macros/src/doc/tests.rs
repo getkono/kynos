@@ -1,7 +1,7 @@
 use quote::quote;
 use syn::DeriveInput;
 
-use super::doc_string;
+use super::{doc_string, is_deprecated};
 
 fn item(declaration: proc_macro2::TokenStream) -> DeriveInput {
     syn::parse2(declaration).expect("an item")
@@ -50,6 +50,19 @@ fn another_attributes_text_is_no_documentation() {
     });
 
     assert_eq!(doc_string(&input.attrs).as_deref(), Some("A user."));
+}
+
+/// Each form Rust gives the attribute counts. The integration tests write only
+/// the last, since Clippy asks every compiled `#[deprecated]` for its version.
+#[test]
+fn every_form_of_the_deprecated_attribute_is_read() {
+    for attribute in [
+        quote!(#[deprecated]),
+        quote!(#[deprecated = "use `Account`"]),
+        quote!(#[deprecated(since = "1.0.0")]),
+    ] {
+        assert!(is_deprecated(&item(quote!(#attribute struct User;)).attrs));
+    }
 }
 
 /// Indentation is removed only where every line shares it: a doc attribute

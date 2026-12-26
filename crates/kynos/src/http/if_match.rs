@@ -27,6 +27,11 @@
 //!     Ok(NoContent)
 //! }
 //! ```
+//!
+//! [`holds`](IfMatch::holds) takes the strong comparison, which no weak tag
+//! passes. A handler whose tags are weak because they name a version rather
+//! than bytes reads the listed ones through [`IfMatch::tags`] and compares
+//! them itself.
 
 use kynos_openapi::model::schema::types::SchemaType;
 
@@ -43,8 +48,8 @@ use crate::{
 
 /// A request's `If-Match` field lines, or their absence.
 ///
-/// Every line is kept as sent and read only by [`holds`](Self::holds), so a
-/// request pays for no copy of its tags. Two are equal when they hold the same
+/// Every line is kept as sent and read only when asked, so a request pays for
+/// no copy of its tags until [`tags`](Self::tags) yields one. Two are equal when they hold the same
 /// lines.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IfMatch {
@@ -65,6 +70,50 @@ impl IfMatch {
         self.first.is_some()
     }
 
+    /// Whether the field is `*`, which asks only that the resource have a
+    /// current representation.
+    ///
+    /// Any field line that is `*` makes it so. A `*` listed among tags is no
+    /// `entity-tag` and does not. An absent field is not `*`.
+    #[must_use]
+    pub fn is_any(&self) -> bool {
+        self.lines().any(etag::is_any)
+    }
+
+    /// The entity tags the field lists, in the order sent, weak ones included.
+    ///
+    /// For a handler that compares them itself, as one whose tags are weak
+    /// version validators does, perhaps under its own lock. That departs from
+    /// RFC 9110 section 13.1.1, which has `If-Match` compared strongly;
+    /// [`holds`](Self::holds) is that comparison. Matching on
+    /// [`value`](ETag::value) alone is the weak comparison of section 8.8.3.2.
+    ///
+    /// Every field line is read as one list. A member that is no `entity-tag`
+    /// is dropped, and a line that is not visible ASCII lists nothing. No tags
+    /// is therefore not the same as no condition: check
+    /// [`is_present`](Self::is_present) and [`is_any`](Self::is_any) first,
+    /// and refuse where the field is present and names nothing current.
+    ///
+    /// ```
+    /// use kynos::http::if_match::IfMatch;
+    ///
+    /// /// Whether the write may proceed against an existing row at `version`.
+    /// fn names_version(condition: &IfMatch, version: &str) -> bool {
+    ///     !condition.is_present()
+    ///         || condition.is_any()
+    ///         || condition.tags().any(|tag| tag.value == version)
+    /// }
+    /// # assert!(names_version(&IfMatch::default(), "v1"));
+    /// ```
+    pub fn tags(&self) -> impl Iterator<Item = ETag> {
+        self.lines().flat_map(etag::tags)
+    }
+
+    /// The field lines, in the order sent.
+    fn lines(&self) -> impl Iterator<Item = &HeaderValue> {
+        self.first.iter().chain(&self.rest)
+    }
+
     /// Whether the condition holds for the target resource, whose current
     /// representation is tagged `current`, or which has none where `current`
     /// is `None`.
@@ -81,14 +130,14 @@ impl IfMatch {
     /// `*` does not hold for.
     #[must_use]
     pub fn holds(&self, current: Option<&ETag>) -> bool {
-        let Some(first) = &self.first else {
+        if !self.is_present() {
             return true;
-        };
+        }
         let Some(current) = current else {
             return false;
         };
 
-        core::iter::once(first).chain(&self.rest).any(|line| {
+        self.lines().any(|line| {
             etag::line_holds(line, |candidate| etag::names_strongly(candidate, current))
         })
     }
