@@ -277,6 +277,13 @@ which `*` does not hold for, and an absent field holds for anything, so a
 handler requiring the condition checks `is_present` and answers its absence
 itself.
 
+`holds` compares strongly, as §13.1.1 requires, so no weak tag passes it. A
+handler whose tags are weak because they name a row version rather than bytes
+reads the condition instead: `is_any` for `*`, and `tags` for the listed tags,
+which it can compare under its own lock. That comparison is then the handler's
+to justify, and so is refusing a field that is present and lists nothing it can
+read.
+
 ## Rules
 
 The normative home for four of the [anti-patterns](../README.md#anti-patterns).

@@ -103,3 +103,47 @@ fn an_unencodable_tag_is_never_named() {
     assert!(!sent(&[br#""a"b""#]).holds(Some(&quoted)));
     assert!(sent(&[b"*"]).holds(Some(&quoted)));
 }
+
+/// The listed tags come back parsed, in the order sent across every field
+/// line, weak ones marked, and without the members that are no `entity-tag`.
+#[test]
+fn the_listed_tags_are_read_across_every_line() {
+    let condition = sent(&[
+        br#"W/"r1", "a,b""#,
+        b"\"r9\", \"\xe9\"",
+        br#"*, r2, "r3"x"#,
+        br#""r4""#,
+    ]);
+
+    assert_eq!(
+        condition.tags().collect::<Vec<_>>(),
+        [ETag::weak("r1"), ETag::strong("a,b"), ETag::strong("r4")]
+    );
+    assert!(!condition.is_any());
+}
+
+/// `*` is read from any line, beside the tags of the others, and never from a
+/// list it is a member of.
+#[test]
+fn the_wildcard_is_a_whole_line() {
+    let any = sent(&[b" * "]);
+    assert!(any.is_any());
+    assert_eq!(any.tags().count(), 0);
+
+    let beside = sent(&[br#"W/"r1""#, b"*"]);
+    assert!(beside.is_any());
+    assert_eq!(beside.tags().collect::<Vec<_>>(), [ETag::weak("r1")]);
+
+    assert!(!sent(&[br#""r1", *"#]).is_any());
+}
+
+/// An absent field and an unreadable one both list nothing and are not `*`, so
+/// only `is_present` tells no condition from one nothing satisfies.
+#[test]
+fn only_presence_tells_no_condition_from_one_naming_nothing() {
+    for (condition, present) in [(sent(&[]), false), (sent(&[b"\"\xe9\""]), true)] {
+        assert_eq!(condition.is_present(), present);
+        assert!(!condition.is_any());
+        assert_eq!(condition.tags().count(), 0);
+    }
+}

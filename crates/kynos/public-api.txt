@@ -3399,7 +3399,9 @@ pub mod kynos::http::if_match
 pub struct kynos::http::if_match::IfMatch
 impl kynos::http::if_match::IfMatch
 pub fn kynos::http::if_match::IfMatch::holds(&self, core::option::Option<&kynos::http::etag::ETag>) -> bool
+pub fn kynos::http::if_match::IfMatch::is_any(&self) -> bool
 pub fn kynos::http::if_match::IfMatch::is_present(&self) -> bool
+pub fn kynos::http::if_match::IfMatch::tags(&self) -> impl core::iter::traits::iterator::Iterator<Item = kynos::http::etag::ETag>
 impl core::clone::Clone for kynos::http::if_match::IfMatch
 pub fn kynos::http::if_match::IfMatch::clone(&self) -> kynos::http::if_match::IfMatch
 impl core::cmp::Eq for kynos::http::if_match::IfMatch
