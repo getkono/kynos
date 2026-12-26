@@ -1,0 +1,45 @@
+# vibe-check configuration, a side-by-side trial of what `ci.yml` checks on
+# every pull request. Every key is documented by `vibe-check schema`.
+version = 1
+
+# `fuzz/` is its own nightly workspace, built only by `fuzz.yml` and
+# `full.yml`'s corpus replay; `ci.yml` never compiles it.
+ignore-paths = ["fuzz"]
+
+[rust]
+# `format:check`
+fmt = true
+# `lint`: clippy --workspace --all-targets --all-features -D warnings
+clippy = true
+# `test` (nextest, all features) and `test:doc` (doctests)
+test = "nextest"
+features = "all"
+# `docs:check`: rustdoc --all-features with RUSTDOCFLAGS=-D warnings
+docs = true
+# `deny:check`: cargo deny --locked check, split into its two halves
+deny = true
+advisories = true
+# Off, though `ci.yml` runs `msrv:check` on every pull request: that task
+# builds a throwaway consumer of `kynos` with every feature, resolved afresh
+# under MSRV-aware resolution. `rust.msrv` checks the workspace's own
+# `Cargo.lock` with `--all-targets`, so dev-dependencies (rcgen 0.14.10 needs
+# rustc 1.88) fail it at the declared 1.85. Not the same promise.
+msrv = false
+# `semver:check` runs only in `full.yml`, advisory outside a release branch,
+# against the last published release rather than the merge base.
+semver = false
+# `features:check` runs a depth-2 powerset with exclusions in `full.yml` only;
+# an unbounded powerset is not its equivalent.
+powerset = false
+unused-deps = false
+
+[repo]
+# `commits:check`: convco over the pull request's range
+commits = "conventional"
+# None of the following runs in the existing CI.
+actions = []
+shell = []
+toml = "none"
+typos = false
+# Advisories are already `rust.advisories`, as `deny:check` covers them.
+deps = "none"
