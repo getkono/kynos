@@ -11,7 +11,7 @@ hk = "1.53.0"
 "github:taiki-e/cargo-llvm-cov" = "0.8.7"
 "github:taiki-e/cargo-hack" = "0.6.47"
 # nextest tags releases `cargo-nextest-<version>`, so the tag is the version.
-"github:nextest-rs/nextest" = { version = "cargo-nextest-0.9.140", exe = "cargo-nextest" }
+"github:nextest-rs/nextest" = "cargo-nextest-0.9.140"
 "github:convco/convco" = "0.7.0"
 "github:obi1kenobi/cargo-semver-checks" = "0.50.0"
 "github:EmbarkStudios/cargo-deny" = "0.20.2"
