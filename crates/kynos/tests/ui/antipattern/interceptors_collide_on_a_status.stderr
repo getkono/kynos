@@ -6,6 +6,10 @@ error[E0080]: evaluation panicked: two interceptors covering this route answer w
   |
  ::: src/middleware/stack.rs
   |
+  |   impl<N, H, T, C> CompatibleWith<N, C> for Cons<H, T>
+...
+  |       const CHECK: () = {
+...
   | /             assert!(
   | |                 statuses_disjoint(
   | |                     <N::Short as ShortCircuit>::STATUSES,

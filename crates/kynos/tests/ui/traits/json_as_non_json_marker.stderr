@@ -6,6 +6,10 @@ error[E0080]: evaluation panicked: a `JsonAs` marker names neither `application/
   |
  ::: src/extract/body/json_as.rs
   |
+  |   impl<M: MediaType, T> JsonAs<M, T> {
+...
+  |       pub(crate) const JSON: () = {
+  |           let () = <M as WellFormed>::WELL_FORMED;
   | /         assert!(
   | |             is_json(M::MEDIA_TYPE),
   | |             "a `JsonAs` marker names neither `application/json` nor a `+json` type, and its \

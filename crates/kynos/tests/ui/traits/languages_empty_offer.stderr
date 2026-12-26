@@ -6,6 +6,8 @@ error[E0080]: evaluation panicked: an offer with no languages has no default to 
   |
  ::: src/response/language/offer.rs
   |
+  |   impl<L: Languages> CheckedOffer for L {
+  |       const CHECK: () = {
   | /         assert!(
   | |             !L::TAGS.is_empty(),
   | |             "an offer with no languages has no default to serve"

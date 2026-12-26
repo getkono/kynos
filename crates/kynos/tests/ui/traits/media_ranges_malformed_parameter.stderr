@@ -6,6 +6,10 @@ error[E0080]: evaluation panicked: a `MediaRanges` entry is not a `*/*`, `type/*
   |
  ::: src/http/media.rs
   |
+  |   pub(crate) trait WellFormedRanges: MediaRanges {
+  |       /// The check, read as `let () = <M as WellFormedRanges>::WELL_FORMED;`.
+  |       const WELL_FORMED: () = {
+...
   | /             assert!(
   | |                 is_media_range(range),
   | |                 "a `MediaRanges` entry is not a `*/*`, `type/*` or `type/subtype` of tokens with \

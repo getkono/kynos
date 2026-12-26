@@ -13,5 +13,7 @@ error[E0599]: no method named `with_headers` found for struct `Continued<Stamp>`
 help: there is a method `headers` with a similar name, but with different arguments
   --> src/middleware/mod.rs
    |
+   | impl<H> Continued<H> {
+...
    |     pub fn headers(&self) -> &crate::http::HeaderMap {
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

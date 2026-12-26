@@ -6,6 +6,8 @@ error[E0080]: evaluation panicked: a `BodyCodec`'s `MEDIA_TYPE` is not a `type/s
   |
  ::: src/extract/body/codec.rs
   |
+  |   impl<C: BodyCodec<T>, T> Encoded<C, T> {
+...
   |       pub(crate) const WELL_FORMED: () = assert!(
   |  ________________________________________-
   | |         is_media_type(C::MEDIA_TYPE),

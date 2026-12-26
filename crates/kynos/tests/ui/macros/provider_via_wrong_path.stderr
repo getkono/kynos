@@ -14,5 +14,13 @@ error[E0308]: mismatched types
 note: method defined here
   --> src/di/mod.rs
    |
+   | pub trait Provides<T> {
+   |     /// Supplies the value for one request.
    |     fn provide(&self) -> T;
    |        ^^^^^^^
+note: method provided through this `impl`
+  --> tests/ui/macros/provider_via_wrong_path.rs:12:10
+   |
+12 | #[derive(kynos::Provider)]
+   |          ^^^^^^^^^^^^^^^
+   = note: this error originates in the derive macro `kynos::Provider` (in Nightly builds, run with -Z macro-backtrace for more info)

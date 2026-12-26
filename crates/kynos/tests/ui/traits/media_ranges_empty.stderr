@@ -6,6 +6,9 @@ error[E0080]: evaluation panicked: a `MediaRanges` set is empty, and a delivery'
   |
  ::: src/http/media.rs
   |
+  |   pub(crate) trait WellFormedRanges: MediaRanges {
+  |       /// The check, read as `let () = <M as WellFormedRanges>::WELL_FORMED;`.
+  |       const WELL_FORMED: () = {
   | /         assert!(
   | |             !Self::RANGES.is_empty(),
   | |             "a `MediaRanges` set is empty, and a delivery's 200 and 206 are described by its \
