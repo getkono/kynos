@@ -6,8 +6,8 @@ name: Accept cost
 # it measured, described by a digest of what moved. Merging that pull request
 # accepts the cost; closing it sends the cost back.
 #
-# Under `GITHUB_TOKEN`, as `release-plz.yml` is, so the pull request it opens
-# starts no checks by itself: a human closes and reopens it.
+# The release app opens the pull request, as in `release-plz.yml`, so its
+# checks start by themselves.
 on:
   workflow_dispatch:
     inputs:
@@ -30,16 +30,23 @@ jobs:
   accept:
     name: Accept cost
     # The script and the baselines it compares against are `master`'s.
-    if: github.repository_owner == 'getkono' && github.ref == 'refs/heads/master'
+    if: github.repository_owner == 'getkono' && github.ref == 'refs/heads/master' && vars.RELEASE_APP_CLIENT_ID != ''
     runs-on: ubuntu-latest
     permissions:
       # The run's jobs and its `cost-report` artifact.
       actions: read
-      # The new branch, and the commit on it.
-      contents: write
-      # The release pull request, read, and the one this opens.
-      pull-requests: write
+      contents: read
+      # The release pull request.
+      pull-requests: read
     steps:
+      - name: Get a token for the release app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: app
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
@@ -163,7 +170,7 @@ jobs:
       - name: Open the pull request
         if: steps.prepare.outputs.request != ''
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
           BRANCH: ${{ steps.prepare.outputs.branch }}
           TITLE: ${{ steps.prepare.outputs.title }}
           REQUEST: ${{ steps.prepare.outputs.request }}
@@ -186,9 +193,9 @@ jobs:
           fi
           url="$(gh pr create --repo "$GITHUB_REPOSITORY" --base master \
             --head "$BRANCH" --title "$TITLE" --body-file "$BODY")"
-          echo "::notice::opened $url; close and reopen it to run its CI"
+          echo "::notice::opened $url"
           {
-            echo "Opened $url. Close and reopen it to run its CI, then review it:"
+            echo "Opened $url. Review it once its CI has run:"
             echo
             cat "$BODY"
           } >> "$GITHUB_STEP_SUMMARY"

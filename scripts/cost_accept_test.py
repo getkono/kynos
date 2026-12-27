@@ -296,7 +296,6 @@ class Digest(unittest.TestCase):
             {name: recorded(name, OLD, TABLES[name]) for name in cost.KINDS}
         )
         self.assertIn("**Merging accepts the cost. Closing sends it back**", said)
-        self.assertIn("close and reopen this pull request to run CI", said)
         self.assertIn("Release-plz refreshes #12", said)
         self.assertIn("(https://example.invalid/run/7)", said)
 

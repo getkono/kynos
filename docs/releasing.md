@@ -18,12 +18,9 @@ releases under. Nothing else here is normative for implementation work.
 1. **Commits land on `master`.** `release-plz-pr` recomputes the release pull
    request from the Conventional Commits since the last tag: the version bump in
    `[workspace.package]`, and a changelog entry per crate.
-2. **Ask that pull request for its CI.** It arrives with no checks. GitHub does
-   not let a pull request opened with `secrets.GITHUB_TOKEN` start workflow runs
-   unattended, so a human has to either approve the held runs or close and
-   reopen the pull request, which re-attributes the event to a person. Do this
-   before reading the changelog, not after: this is the one merge here that
-   publishes to crates.io, and it is the one whose CI does not start itself.
+2. **Let its CI finish.** The release app opens and refreshes the pull request,
+   so its checks start by themselves. Read them before the changelog, not
+   after: this is the one merge here that publishes to crates.io.
    That CI is the whole of `full.yml`, which an ordinary pull request skips:
    the release is where the other platforms, the feature matrix, coverage, the
    MSRV, packaging and the API's compatibility at every feature are held,
@@ -47,14 +44,11 @@ releases under. Nothing else here is normative for implementation work.
       `master`, with no input. It takes the release pull request's newest
       `Comprehensive` run, and opens a pull request recording the three
       `cost-*.tsv` tables that run measured.
-   2. Close and reopen that pull request so its CI runs, for the reason step 2
-      gives.
-   3. Read its description, which is the whole review: why the gate refused,
+   2. Read its description, which is the whole review: why the gate refused,
       every number that moved and against what, and what merging decides.
       Merge it to accept the cost; close it to send the cost back, which makes
       an increase nobody meant a fix on `master`.
-   4. Merging refreshes the release pull request, whose CI then has to be
-      asked for again.
+   3. Merging refreshes the release pull request, whose CI then runs again.
 
    A release that moved nothing passes as it is. The job summary of
    `Cost trend` is the full report behind that digest, with per-function
@@ -86,7 +80,7 @@ releases under. Nothing else here is normative for implementation work.
 4. **The fuzz lockfile follows by itself.** Release-plz updates the root
    `Cargo.lock` and not `fuzz/Cargo.lock`, a separate workspace's, which records
    the three crates' versions too. The `Release PR` job commits that file to the
-   release branch after each refresh, as `github-actions[bot]`: release-plz
+   release branch after each refresh, as the release app: release-plz
    rewrites a branch only bots have added commits to, and closes one a person
    has, opening another. Where the job cannot commit it, the job fails, the pull
    request stays as release-plz left it, and `Fuzz corpus replay` refuses it.
@@ -94,11 +88,9 @@ releases under. Nothing else here is normative for implementation work.
    `mise run fuzz:lock` writes to the branch as the last step before merging,
    since a later push to `master` discards it with the pull request.
 
-   A check belongs to one commit, and neither release-plz's refresh nor this
-   commit starts any, so each leaves the pull request without the checks the
-   ruleset requires until a human asks again, as in step 2. A stale head is
-   therefore held twice: it has no checks, and asking for them fails
-   `Comprehensive`. Only an administrator's bypass merges it. The next release
+   A check belongs to one commit. Release-plz's refresh and this commit each
+   start the checks again on the new head, so wait for the newest head's. Only
+   an administrator's bypass merges a head without them. The next release
    pull request then brings the file up to date, and until then `fuzz:check`
    fails on `master`.
 5. **Merging it publishes.** `release-plz-release` publishes `kynos-openapi`,
@@ -273,13 +265,10 @@ environment, so a secret wired in for an occasion like the one above — or left
 empty, or forgotten afterwards — could silently disable trusted publishing for
 every release after it.
 
-No other secret is part of this pipeline either. `release-plz.yml` authenticates
-with `secrets.GITHUB_TOKEN`, which every run already has, so there is no App to
-create, no key to rotate and no repository secret this pipeline reads. What that
-costs is step 2 of [the loop](#the-loop), where a human asks the release pull
-request for its CI. Closing *that* gap later means a GitHub App or a fine-grained
-personal access token in place of `secrets.GITHUB_TOKEN` in both jobs.
-Repository-wide Actions permission to create pull requests does not close it:
-that setting grants the right to open the pull request, not the ability of the
-pull request to trigger runs — release PR #17 sat with zero checks while the
-setting was on.
+One other secret is part of this pipeline: `RELEASE_APP_PRIVATE_KEY`, the key of
+a GitHub App installed on this repository only, with contents and pull requests
+write. Its client ID is the variable `RELEASE_APP_CLIENT_ID`. The app opens the
+release pull request and `cost-accept.yml`'s, and commits to their branches,
+because a pull request opened with `secrets.GITHUB_TOKEN` starts no runs. The
+`Release` job, which publishes, still uses `secrets.GITHUB_TOKEN`. The repository
+setting that lets GitHub Actions open pull requests stays off: nothing needs it.

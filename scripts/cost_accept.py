@@ -200,9 +200,6 @@ def digest(tables, committed, context, bridge=None):
         "**Merging accepts the cost. Closing sends it back**: an increase "
         "nobody meant is then a fix on `master`, and the gate asks again.",
         "",
-        "> Opened by `github-actions[bot]`, so no check starts by itself: "
-        "close and reopen this pull request to run CI.",
-        "",
         "## Why the gate refused",
         "",
     ]
@@ -354,8 +351,8 @@ def digest(tables, committed, context, bridge=None):
         "",
         "## After merging",
         "",
-        f"1. Release-plz refreshes #{context['RELEASE_PR']}. Close and reopen "
-        "it so its CI runs again.",
+        f"1. Release-plz refreshes #{context['RELEASE_PR']}, "
+        "and its CI runs again.",
         "2. Its `Cost trend` passes. If a merge to `master` moved a cost "
         "meanwhile, it refuses again: run **Accept cost** again against the "
         "new run.",

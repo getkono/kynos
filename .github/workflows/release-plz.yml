@@ -62,22 +62,27 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  # Open or refresh the release pull request. Under `GITHUB_TOKEN` it starts no
-  # checks by itself (`docs/releasing.md`).
+  # Open or refresh the release pull request, as the release app: one opened
+  # under `GITHUB_TOKEN` starts no checks by itself (`docs/releasing.md`).
   release-pr:
     name: Release PR
-    if: github.repository_owner == 'getkono'
+    if: github.repository_owner == 'getkono' && vars.RELEASE_APP_CLIENT_ID != ''
     runs-on: ubuntu-latest
     permissions:
-      # The `release-plz-` branch.
-      contents: write
-      # Open the release pull request, and label it `release`.
-      pull-requests: write
+      contents: read
     # A superseded run loses nothing: the next push recomputes the pull request.
     concurrency:
       group: release-plz-${{ github.ref }}
       cancel-in-progress: false
     steps:
+      - name: Get a token for the release app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: app
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
       - *checkout
       - *setup
       - *git-user
@@ -85,7 +90,7 @@ jobs:
         id: release-plz
         run: mise run release:pr
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
       # Release-plz leaves `fuzz/Cargo.lock` behind (`docs/releasing.md`). What
       # this executes is master's; from the release branch it reads manifests
       # and lockfiles only, and it hands no token to what reads them.
@@ -98,12 +103,12 @@ jobs:
           BRANCH: ${{ fromJSON(steps.release-plz.outputs.pr || '{}').head_branch }}
         run: mise run fuzz:lock:release
       # Through the API, so no credential goes on disk and the author is
-      # `github-actions[bot]`, whose commits release-plz overwrites rather than
+      # the app's bot, whose commits release-plz overwrites rather than
       # closing the pull request to keep. `gh` fails on a GraphQL error.
       - name: Commit the fuzz lockfile
         if: steps.fuzz-lock.outputs.request != ''
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
           REQUEST: ${{ steps.fuzz-lock.outputs.request }}
         run: |
           oid="$(gh api graphql --input "$REQUEST" \
